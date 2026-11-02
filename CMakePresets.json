@@ -1,0 +1,72 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_CXX_STANDARD": "20" }
+    },
+    {
+      "name": "mac-debug",
+      "displayName": "macOS Debug (clang, no sanitizers) — local iteration",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "mac-debug-asan",
+      "displayName": "macOS Debug + ASan/UBSan — CI default (gating)",
+      "inherits": "mac-debug",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_INIT": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS_INIT": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS_INIT": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "mac-tsan",
+      "displayName": "macOS Debug + TSan — concurrency suites (scripts/ci.sh --tsan)",
+      "inherits": "mac-debug",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_INIT": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS_INIT": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS_INIT": "-fsanitize=thread"
+      }
+    },
+    {
+      "name": "mac-release",
+      "displayName": "macOS Release (-O2)",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "ubuntu-gcc-debug-asan",
+      "displayName": "Ubuntu gcc Debug + ASan/UBSan — best-effort (dec. #19c)",
+      "inherits": "mac-debug-asan",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "g++" }
+    },
+    {
+      "name": "ubuntu-gcc-tsan",
+      "displayName": "Ubuntu gcc Debug + TSan — best-effort",
+      "inherits": "mac-tsan",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "g++" }
+    },
+    {
+      "name": "ubuntu-gcc-release",
+      "displayName": "Ubuntu gcc Release — best-effort",
+      "inherits": "mac-release",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "g++" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "mac-debug", "configurePreset": "mac-debug" },
+    { "name": "mac-debug-asan", "configurePreset": "mac-debug-asan" },
+    { "name": "mac-tsan", "configurePreset": "mac-tsan" },
+    { "name": "mac-release", "configurePreset": "mac-release" },
+    { "name": "ubuntu-gcc-debug-asan", "configurePreset": "ubuntu-gcc-debug-asan" },
+    { "name": "ubuntu-gcc-tsan", "configurePreset": "ubuntu-gcc-tsan" },
+    { "name": "ubuntu-gcc-release", "configurePreset": "ubuntu-gcc-release" }
+  ]
+}

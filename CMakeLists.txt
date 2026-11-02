@@ -1,0 +1,120 @@
+# llmp — zero-dependency LLM proxy for heterogeneous llama.cpp backends.
+# Build-system contract: docs/spec/llmp/modules/00-infra.md §2.
+# Link edges MUST match the dependency graph in docs/spec/llmp/llmp-spec.md §10
+# — "violations fail review".
+
+cmake_minimum_required(VERSION 3.25)
+project(llmp VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(warnings)
+
+# Sanitizer selection comes from presets only; runtime behavior is CLI-only.
+find_package(Threads REQUIRED)
+
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/version.hpp.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/llmp/version.hpp")
+
+# ---------------------------------------------------------------- modules ---
+add_library(llmp_util STATIC)
+target_include_directories(llmp_util PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/util/include"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(llmp_util PUBLIC Threads::Threads)
+
+add_library(llmp_json STATIC)
+target_include_directories(llmp_json PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/json/include")
+# pure module (shared seam 00-infra §1.1) — depends on nothing
+
+add_library(llmp_status STATIC)
+target_include_directories(llmp_status PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/status/include")
+target_link_libraries(llmp_status PUBLIC llmp_util llmp_json)
+
+add_library(llmp_http STATIC)
+target_include_directories(llmp_http PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/http/include")
+target_link_libraries(llmp_http PUBLIC llmp_util Threads::Threads)
+
+add_library(llmp_core STATIC)
+target_include_directories(llmp_core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/include")
+target_link_libraries(llmp_core PUBLIC llmp_util llmp_json llmp_status)
+
+add_library(llmp_llamacpp STATIC)
+target_include_directories(llmp_llamacpp PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/llamacpp/include")
+target_link_libraries(llmp_llamacpp PUBLIC
+  llmp_util llmp_http llmp_core llmp_status)
+
+add_library(llmp_proxy STATIC)
+target_include_directories(llmp_proxy PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/include")
+target_link_libraries(llmp_proxy PUBLIC
+  llmp_util llmp_json llmp_http llmp_core llmp_status llmp_llamacpp)
+
+foreach(mod util json status http core llamacpp proxy)
+  file(GLOB ${mod}_srcs CONFIGURE_DEPENDS
+       "${CMAKE_CURRENT_SOURCE_DIR}/src/${mod}/src/*.cpp")
+  target_sources(llmp_${mod} PRIVATE ${${mod}_srcs})
+endforeach()
+
+foreach(tgt llmp_util llmp_json llmp_status llmp_http llmp_core
+            llmp_llamacpp llmp_proxy)
+  llmp_warnings(${tgt})
+endforeach()
+
+# ------------------------------------------------------------- binaries ----
+add_executable(llmp src/app/main.cpp)
+target_link_libraries(llmp PRIVATE
+  llmp_proxy llmp_llamacpp llmp_core llmp_http llmp_status llmp_json llmp_util)
+llmp_warnings(llmp)
+
+add_executable(mockllama tools/mockllama/main.cpp)
+target_link_libraries(mockllama PRIVATE llmp_http llmp_json llmp_util)
+llmp_warnings(mockllama)
+
+# ---------------------------------------------------------------- tests ----
+enable_testing()
+
+add_library(testkit INTERFACE)
+target_include_directories(testkit INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/testkit")
+target_link_libraries(testkit INTERFACE Threads::Threads)
+
+foreach(mod util json status http core llamacpp proxy)
+  file(GLOB mod_tests CONFIGURE_DEPENDS
+       "${CMAKE_CURRENT_SOURCE_DIR}/tests/${mod}/test_*.cpp")
+  foreach(tsrc ${mod_tests})
+    get_filename_component(tname ${tsrc} NAME_WE)
+    add_executable(${tname} ${tsrc})
+    target_link_libraries(${tname} PRIVATE testkit llmp_${mod})
+    llmp_warnings(${tname})
+    add_test(NAME ${tname} COMMAND ${tname})
+    set_tests_properties(${tname} PROPERTIES
+      ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}"
+      LABELS "${mod}")
+  endforeach()
+endforeach()
+
+# Purity: every public header must compile standalone (00-infra §4).
+add_test(NAME header_purity
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/header-purity.sh
+          ${CMAKE_CXX_COMPILER}
+          ${CMAKE_CURRENT_BINARY_DIR}/generated
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/util/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/json/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/status/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/http/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/core/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/llamacpp/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/include)

@@ -1,0 +1,65 @@
+#pragma once
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <llmp/util/log.hpp>
+#include <llmp/util/time.hpp>
+
+namespace llmp::util {
+
+// llmp-spec §5.1 — the ONLY configuration representation in the system.
+// Values here are the pinned defaults (llmp-spec §9); spec prose spells them
+// as chrono literals — spelled out here to keep headers using-free.
+enum class BoundFullPolicy { Wait, Spill, Reject };
+
+struct BackendOpt {
+  std::string name;              // "jaguar"
+  std::string host;              // parsed from URL (v1: http only)
+  uint16_t    port;
+  int         slots = 1;         // mirrors llama-server -np
+  double      speed = 1.0;       // relative tok/s weight
+  std::string model;             // optional; informational in v1
+};
+
+struct Options {                 // default-constructible; every field defaulted
+  std::string listen_host = "127.0.0.1";
+  uint16_t    listen_port = 8108;
+  std::vector<BackendOpt> backends;
+  Duration queue_timeout   = std::chrono::seconds(120);      // Duration supports INDEFINITE sentinel
+  BoundFullPolicy bound_full_policy = BoundFullPolicy::Wait;  // Wait|Spill|Reject
+  Duration cache_reserve   = std::chrono::seconds(600);      // keep freed backend reserved for last session
+  Duration session_ttl     = std::chrono::seconds(1800);     // binding lifetime without a hit
+  size_t   max_bindings    = 1024;      // LRU cap on affinity bindings
+  size_t   prefix_block    = 1024;      // bytes per affinity checkpoint block
+  double   warm_penalty    = 0.25;      // multiplier for warm-for-other-session backend
+  bool     warm_penalty_enabled = true;
+  int      retries         = 2;         // attempts total on connect-failure-before-head
+  Duration health_interval = std::chrono::seconds(15);       // healthy-backends probe; 0 disables all
+  Duration offline_probe_interval = std::chrono::seconds(60); // unhealthy-backends re-probe cadence
+  Duration probe_timeout = std::chrono::seconds(5);          // bounds the ENTIRE probe transaction
+                                        // (connect + head + body) per probe per
+                                        // backend, on a dedicated non-pooled
+                                        // connection (llamacpp §2, §8)
+  Duration idle_conn_reap  = std::chrono::seconds(120);
+  Duration tick_interval   = std::chrono::seconds(1);
+  bool     erase_on_evict  = false;
+  size_t   max_body_bytes  = 64ull << 20;
+  int      max_clients     = 128;
+  std::vector<std::string> api_keys;    // empty = no auth
+  LogLevel log_level = LogLevel::Info;
+  std::string log_file;                 // empty = stderr
+  bool     log_json = false;
+  Duration status_interval = std::chrono::seconds(10);       // console status line; 0 disables
+  bool     request_log = true;          // --no-request-log suppresses done lines
+  bool     send_backend_header = true;  // --no-backend-header opt-out (§8)
+  Duration client_idle_timeout = std::chrono::seconds(3600); // server-side keep-alive idle (§8)
+  Duration connect_timeout     = std::chrono::seconds(5);    // client-side (§8)
+};
+
+// Returns "" if OK: e.g. backends non-empty, unique names, ports in range,
+// speed > 0, slots ≥ 1 (util.md §1).
+std::string validate(const Options&);
+
+}  // namespace llmp::util
