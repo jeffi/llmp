@@ -1,18 +1,306 @@
 #include <llmp/status/model.hpp>
 
-#include <stdexcept>
+#include "status_internal.hpp"
+
+#include <llmp/util/time.hpp>
+
+#include <algorithm>
+#include <cstdlib>
 #include <utility>
 
 namespace llmp::status {
+namespace {
 
-void StatusModel::emit(const StatusEvent& /*ev*/) {
-  throw std::logic_error("unimplemented: llmp::status::StatusModel::emit");
+// L4 held-set pin (llmp-spec §4.4 "DEBUG_LOCK_ORDER … held-set assertion
+// that L4 is never held across a gauge callback"). Thread-local: set while
+// this thread holds L4; snapshot() checks it immediately before invoking the
+// pull-gauge callback — the only legal unlocked-call window. A violation is
+// the AB-BA deadlock against emit() in progress; fail loud instead.
+thread_local bool t_l4_held = false;
+
+struct HeldGuard {
+  HeldGuard() { t_l4_held = true; }
+  ~HeldGuard() { t_l4_held = false; }
+};
+
+}  // namespace
+
+void StatusModel::TpsEstimator::add(util::TimePoint t, uint64_t tokens) {
+  samples.push_back(Sample{t, tokens});
+  const auto cutoff = t - std::chrono::seconds(2);
+  while (samples.size() > 2 && samples.front().t < cutoff) samples.pop_front();
+  if (samples.size() > static_cast<size_t>(kLiveSamples)) samples.pop_front();
+  if (samples.size() < 2) return;
+  const auto& front = samples.front();
+  const double dt = std::chrono::duration<double>(t - front.t).count();
+  double rate = 0.0;
+  if (dt > 0.0) {
+    rate = (static_cast<double>(tokens) - static_cast<double>(front.tokens)) / dt;
+    if (rate < 0.0) rate = 0.0;  // defensive: cumulative counters never shrink
+  }
+  // EWMA α = 0.3 (status.md §4). Warm start: the FIRST windowed rate is the
+  // seed — constant rates read true after 2 samples instead of asymptoting
+  // for minutes at the 1 s progress cadence (test_tps_estimator pins ±10%
+  // at 3 simulated seconds; "approximation is explicitly acceptable" §4).
+  if (est == 0.0) est = rate;
+  else est += 0.3 * (rate - est);
+  if (est < 0.0) est = 0.0;
 }
-StatusModel::Snapshot StatusModel::snapshot(util::TimePoint /*now*/) const {
-  throw std::logic_error("unimplemented: llmp::status::StatusModel::snapshot");
+
+// L4 — status::StatusModel::mtx_ (llmp-spec §4.4): leaf; protects Impl state
+// and pull_gauges_. emit() copy-in under short hold + condvar notify inside
+// the lock (status.md §4). snapshot() runs gauge callbacks BEFORE acquiring
+// L4 and merges under it (never a callback under L4).
+void StatusModel::emit(const StatusEvent& ev) {
+  std::lock_guard<std::mutex> g(impl_.mtx);
+  HeldGuard held;
+  auto& s = impl_;
+  // NOTE (judgment): the frozen emit() signature (events.hpp) carries no time
+  // parameter and events have no timestamp field — arrival stamping via
+  // util::now() here is the only channel. Doctrine #4 injection is honored
+  // wherever the API injects time (snapshot/render take `now`).
+  const util::TimePoint t = util::now();
+
+  // Deliver to Views first (bounded ring, drop-oldest): a same-thread
+  // emit→snapshot must not leave the event already aged out of the delivery
+  // ring while its Record sits in `recent` (done-line double-suppression).
+  s.events.push_back(IndexedEvent{s.seq_next, ev});
+  s.seq_next += 1;
+  if (s.events.size() > kEventRingCap) {
+    s.events.pop_front();
+    s.seq_dropped += 1;
+  }
+
+  std::visit(
+      [&, t](auto&& e) {
+        auto mirror_for =
+            [&](const std::string& name) -> BackendMirror& {
+          auto it = s.backends.find(name);
+          if (it != s.backends.end()) return it->second;
+          auto res = s.backends.emplace(name, BackendMirror{});
+          res.first->second.name = name;
+          return res.first->second;
+        };
+        using E = std::decay_t<decltype(e)>;
+        if constexpr (std::is_same_v<E, EvBackendState>) {
+          auto& b = mirror_for(e.name);
+          b.healthy = e.healthy;
+          b.healthy_seen = true;
+          if (e.healthy) {
+            b.last_ok = t;
+            b.last_down_since = util::TimePoint{};  // epoch if up (model.hpp)
+            b.last_error.clear();
+          } else {
+            if (b.last_down_since == util::TimePoint{}) b.last_down_since = t;
+            b.last_error = e.detail;  // "backend taddy-2 DOWN (connect refused)"
+          }
+        } else if constexpr (std::is_same_v<E, EvRequestStart>) {
+          mirror_for(e.backend).active += 1;
+          auto& lr = s.live[e.session];  // Start replaces any stale entry
+          lr.session = e.session;
+          lr.backend = e.backend;
+          lr.tokens = 0;
+          lr.req_bytes = e.req_bytes;
+          lr.start = t;
+          lr.last_progress = t;
+          lr.tps = TpsEstimator{};
+        } else if constexpr (std::is_same_v<E, EvRequestProgress>) {
+          auto it = s.live.find(e.session);
+          if (it == s.live.end()) {  // out-of-order tolerance (no Start → create)
+            auto& lr = s.live[e.session];
+            lr.session = e.session;
+            lr.backend = e.backend;
+            lr.start = t;
+            lr.last_progress = t;
+            it = s.live.find(e.session);
+          }
+          it->second.tokens = e.tokens;  // cumulative SSE events
+          it->second.last_progress = t;
+          it->second.tps.add(t, e.tokens);
+        } else if constexpr (std::is_same_v<E, EvRequestDone>) {
+          auto it = s.live.find(e.session);
+          const util::TimePoint start =
+              it != s.live.end() ? it->second.start : t - e.dur;  // Done-without-
+          const uint64_t req_bytes =
+              it != s.live.end() ? it->second.req_bytes : 0;  // Start-carried
+          if (it != s.live.end()) s.live.erase(it);               // Start creates
+          auto& b = mirror_for(e.backend);                        // + closes an
+          if (b.active > 0) b.active -= 1;                        // ephemeral
+          if (e.tps > 0.0)
+            b.tok_ewma =
+                b.tok_ewma == 0.0 ? e.tps : b.tok_ewma + 0.3 * (e.tps - b.tok_ewma);
+          Record r{};
+          r.t_start = start;
+          r.t_head = start + e.ttft;
+          r.t_first_token = start + e.ttft;  // no separate first-token stamp in
+          r.t_end = t;                       // EvRequestDone (C8); proxy-owned
+          r.session = trunc8(e.session);     // Record owns TRUNCATED session
+          r.backend = e.backend;             // (§5.3 + model.hpp); JSONL done
+          r.req_bytes = req_bytes;           // carried via Start→live mirror
+          r.resp_bytes = 0;                  // (Done has no req_bytes field);
+          r.sse_events = e.tokens;           // resp_bytes arrives with an
+                                             // additive Done field in M4
+          r.status = e.status;               // field amendment in M4 (report)
+          r.client_aborted = e.client_aborted;
+          r.retried = e.retried;
+          r.upstream_failed = e.upstream_failed;
+          r.tps = e.tps;
+          s.recent.push_back(r);  // ring 256, overwrites oldest (§4)
+        } else if constexpr (std::is_same_v<E, EvQueue>) {
+          if (e.backend.empty()) {  // "" = global FIFO (events.hpp)
+            s.global_queue = e.depth;
+            s.have_global_queue = true;
+          } else {
+            mirror_for(e.backend).queued = e.depth;
+          }
+        } else if constexpr (std::is_same_v<E, EvQueueTimeout>) {
+          static_cast<void>(e);  // transient: delivery ring → console "timeout"
+                                 // line / JSONL; no durable store (§4.4 hygiene)
+        } else if constexpr (std::is_same_v<E, EvAlert>) {
+          static_cast<void>(e);  // transient: "warn <code> <detail>" via ring
+        } else if constexpr (std::is_same_v<E, EvSessionBound>) {
+          auto& bd = s.bindings[e.session];
+          bd.session = e.session;
+          bd.backend = e.backend;
+          bd.last_seen = t;
+          while (s.bindings.size() > kBindingCap) {  // mirror ≤ --max-bindings
+            auto lru = s.bindings.begin();           // (LRU drop-oldest; core
+            for (auto it = s.bindings.begin(); it != s.bindings.end(); ++it)
+              if (it->second.last_seen < lru->second.last_seen) lru = it;
+            s.bindings.erase(lru);  // is the binding truth — gauge, C18)
+          }
+        } else if constexpr (std::is_same_v<E, EvSessionEvicted>) {
+          s.bindings.erase(e.session);
+        }
+      },
+      ev);
+  // live map ≤ --max-clients (§4) — enforced after ANY insertion path
+  // (Start, and Progress-without-Start's ephemeral create above).
+  while (s.live.size() > kLiveCap) {
+    auto oldest = s.live.begin();
+    for (auto it = s.live.begin(); it != s.live.end(); ++it)
+      if (it->second.start < oldest->second.start) oldest = it;
+    s.live.erase(oldest);
+  }
+  detail::notify_view_wake(this);  // notify inside the lock (status.md §4)
 }
+
+StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
+  // 1) Pull gauges BEFORE acquiring L4 (llmp-spec §4.4 snapshot protocol;
+  //    callbacks may take L1/L3). Held-set assertion: L4 must not be held on
+  //    this thread across a gauge callback — the inversion is the AB-BA
+  //    deadlock vs emit(), pinned by test_snapshot_vs_emit_deadlock.
+  Snapshot s;
+  s.clients_active = 0;
+  s.queue_depth = -1;       // sentinels: gauge-owned values overwrite; the
+  s.bindings_total = -1;    // merge below supplies model truth for the rest.
+  s.queued_oldest_age_s = 0.0;
+  std::function<void(Snapshot&)> gauges;
+  {  // copy the callback out, invoke it unlocked (also immune to a setter
+    std::lock_guard<std::mutex> g(impl_.mtx);  // racing the pull)
+    gauges = pull_gauges_;
+  }
+  if (gauges) {
+    // Permanent deadlock tripwire, NOT the §4.4 DEBUG_LOCK_ORDER held-set
+    // assert (which is test-only/off-in-release). Invoking the gauge callback
+    // while L4 is held is the AB-BA inversion vs emit(); a violation is an
+    // uncorrectable logic bug that would WEDGE the whole process (ticker + all
+    // status consumers), so a deterministic fast abort is strictly safer than
+    // the deadlock. O(1) thread-local read, so it stays on in release.
+    if (t_l4_held) std::abort();
+    gauges(s);
+  }
+
+  // 2) Merge model state into the snapshot under L4 (§4.4).
+  std::lock_guard<std::mutex> g(impl_.mtx);
+  HeldGuard held;
+  const auto& st = impl_;
+
+  for (const auto& [name, m] : st.backends) {
+    BackendSnap* bs = nullptr;
+    for (auto& b : s.backends)
+      if (b.name == name) { bs = &b; break; }
+    if (bs == nullptr) {  // event-only backend: mirror supplies every field
+      s.backends.emplace_back();
+      bs = &s.backends.back();
+      bs->name = name;
+      bs->url = m.url;
+      bs->slots = m.slots;
+      bs->active = m.active;
+      bs->queued = m.queued;
+      bs->warm_holder = m.warm_holder;
+      bs->erase_count = 0;             // gauge pull (C18) — none supplied
+      bs->oldest_lease_age_s = 0.0;    // gauge pull (C18) — none supplied
+      bs->tps_now = 0.0;
+    }  // gauge-owned entry keeps url/slots/active/queued/warm_holder/
+    // erase_count/oldest_lease_age_s from C18. Event-bus-owned fields always
+    // win — health truth flows via C9 only:
+    bs->healthy = m.healthy_seen ? m.healthy : false;  // Unknown → unhealthy
+    bs->last_error = m.last_error;                     // (§7.4 not a candidate)
+    bs->last_ok = m.last_ok;
+    bs->last_down_since = m.last_down_since;
+    bs->tok_per_s_ewma = m.tok_ewma;
+  }
+  std::sort(s.backends.begin(), s.backends.end(),
+            [](const BackendSnap& a, const BackendSnap& b) { return a.name < b.name; });
+
+  s.live.clear();
+  s.live.reserve(st.live.size());
+  for (const auto& [session, lr] : st.live)
+    s.live.push_back(
+        LiveReq{lr.session, lr.backend, lr.tokens, lr.tps.est, lr.start, lr.last_progress});
+  std::sort(s.live.begin(), s.live.end(),
+            [](const LiveReq& a, const LiveReq& b) { return a.start < b.start; });
+  for (auto& b : s.backends) {  // tps_now = sum of its live requests (§5.3)
+    double sum = 0.0;
+    for (const auto& lr : s.live)
+      if (lr.backend == b.name) sum += lr.est_tps;
+    b.tps_now = sum;
+  }
+
+  std::vector<BindingInfo> all;
+  all.reserve(st.bindings.size());
+  for (const auto& [session, bd] : st.bindings)
+    all.push_back(BindingInfo{trunc8(session), bd.backend, bd.depth, bd.last_seen});
+  std::sort(all.begin(), all.end(),
+            [](const BindingInfo& a, const BindingInfo& b) { return a.last_seen > b.last_seen; });
+  if (all.size() > kBindViewCap) all.resize(kBindViewCap);  // cap 64 (§2)
+  s.bindings = std::move(all);
+  if (s.bindings_total < 0)  // gauge (AffinityIndex::size, C18) wins when set
+    s.bindings_total = static_cast<int>(st.bindings.size());
+
+  s.in_flight = static_cast<int>(st.live.size());
+  if (s.queue_depth < 0)  // gauge total wins; else global-FIFO mirror
+    s.queue_depth = st.have_global_queue ? st.global_queue : 0;
+
+  s.recent.clear();
+  s.recent.reserve(st.recent.size());
+  for (const auto& r : st.recent) s.recent.push_back(r);  // ring iterates
+  std::reverse(s.recent.begin(), s.recent.end());         // newest first (§2)
+  s.t = now;
+  return s;
+}
+
 void StatusModel::set_pull_gauges(std::function<void(Snapshot&)> f) {
+  std::lock_guard<std::mutex> g(impl_.mtx);
   pull_gauges_ = std::move(f);
+}
+
+std::vector<StatusModel::IndexedEvent> StatusModel::events_since(uint64_t seq) const {
+  std::lock_guard<std::mutex> g(impl_.mtx);
+  HeldGuard held;
+  std::vector<IndexedEvent> out;
+  const auto& q = impl_.events;
+  if (q.empty()) return out;
+  const uint64_t oldest = impl_.seq_dropped + 1;
+  const uint64_t newest = impl_.seq_next - 1;
+  uint64_t from = seq == 0 ? oldest : (seq + 1 > oldest ? seq + 1 : oldest);
+  if (from > newest) return out;
+  const size_t skip = static_cast<size_t>(from - oldest);
+  if (skip >= q.size()) return out;
+  out.reserve(q.size() - skip);
+  for (size_t i = skip; i < q.size(); ++i) out.push_back(q[i]);
+  return out;
 }
 
 }  // namespace llmp::status

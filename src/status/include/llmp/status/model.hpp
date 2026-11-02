@@ -1,9 +1,15 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <llmp/status/events.hpp>
+#include <llmp/util/ring.hpp>
 #include <llmp/util/time.hpp>
 
 namespace llmp::status {
@@ -45,8 +51,69 @@ class StatusModel : public StatusSink {          // thread-safe
   // gauges pulled (not pushed) at snapshot time — app wires providers:
   void set_pull_gauges(std::function<void(Snapshot&)>);
 
+  // ADDITIVE (M2, judgment call — report): per-event delivery for Views.
+  // §3 console lines (done/backend/bind/timeout/alert) and §3 JSONL records
+  // are PER-EVENT and exactly-once per View; the converging Snapshot cannot
+  // express transients (queue timeouts, alerts, bind reasons), so Views read
+  // a bounded delivery ring here instead of a second read path (snapshot()
+  // stays the only STATE read path, status.md §4). Each View keeps its own
+  // cursor (last seq seen; 0 = "from the beginning"); ring drops oldest
+  // under pressure (bounded memory). Returned oldest→newest.
+  struct IndexedEvent { uint64_t seq; StatusEvent ev; };
+  std::vector<IndexedEvent> events_since(uint64_t seq) const;
+
  private:
+  // Real mutable state (L4-guarded). NOTE(m0): placeholder comment superseded
+  // at M2 — the model needs event-mirror state to answer snapshot() at all;
+  // public signatures unchanged (private storage only).
+  struct BackendMirror {
+    std::string name;
+    std::string url;                  // gauge-owned (C18)
+    int slots = 0;                    // gauge-owned
+    int active = 0;                   // mirror of Start/Done; gauge wins when
+    int queued = 0;                   // it owns the entry; mirror used otherwise
+    bool healthy = false;             // §7.4 Unknown until EvBackendState —
+    bool healthy_seen = false;        // rendered as unhealthy (not a candidate)
+    std::string warm_holder;          // gauge-owned
+    std::string last_error;
+    util::TimePoint last_ok{};
+    util::TimePoint last_down_since{};  // epoch while up (contract above)
+    double tok_ewma = 0.0;            // EWMA (α=0.3) over done-record tps
+  };
+  struct Sample { util::TimePoint t; uint64_t tokens; };
+  struct TpsEstimator {               // status.md §4: 2 s sliding window,
+    std::deque<Sample> samples;       // EWMA α=0.3, event-driven
+    double est = 0.0;
+    void add(util::TimePoint t, uint64_t tokens);
+  };
+  struct LiveMirror {
+    std::string session, backend;     // FULL ids (views truncate for console)
+    uint64_t tokens = 0;
+    uint64_t req_bytes = 0;           // from EvRequestStart (Done has no
+                                      // req_bytes field — carried to Record)
+    util::TimePoint start{}, last_progress{};
+    TpsEstimator tps;
+  };
+  struct BindingMirror {
+    std::string session, backend;
+    size_t depth = 1;
+    util::TimePoint last_seen{};
+  };
+  struct Impl {                       // everything below guarded by mtx (L4)
+    std::mutex mtx;
+    std::unordered_map<std::string, BackendMirror> backends;  // key = name
+    std::unordered_map<std::string, LiveMirror> live;         // key = session
+    std::unordered_map<std::string, BindingMirror> bindings;  // key = session
+    util::FixedRing<Record, 256> recent;  // status.md §4: recent ring 256
+    std::deque<IndexedEvent> events;      // delivery ring, cap 1024,
+                                          // drop-oldest
+    uint64_t seq_next = 1;                // next event seq to assign
+    uint64_t seq_dropped = 0;             // events dropped from ring front
+    int global_queue = 0;                 // EvQueue backend == ""
+    bool have_global_queue = false;
+  };
   std::function<void(Snapshot&)> pull_gauges_;  // M0 placeholder state
-};
+  mutable Impl impl_;                  // L4-guarded; const snapshot()/
+};                                     // events_since() lock it too
 
 }  // namespace llmp::status

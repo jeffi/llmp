@@ -1,18 +1,397 @@
 #include <llmp/status/view.hpp>
 
-#include <stdexcept>
+#include "status_internal.hpp"
+
+#include <llmp/json/json.hpp>
+#include <llmp/util/log.hpp>
+#include <llmp/util/time.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <variant>
 
 namespace llmp::status {
 
-ConsoleStatusView::ConsoleStatusView(Config /*cfg*/) {}
-void ConsoleStatusView::render(util::TimePoint /*now*/, StatusModel& /*model*/) {
-  throw std::logic_error("unimplemented: llmp::status::ConsoleStatusView::render");
+// ---------------------------------------------------------------- sink ----
+// stderr identity is the contract (status.md §3); the sink resolves stderr
+// per write so tests may freopen/dup2 capture and app may redirect. One
+// whole-string fwrite — concurrent lines never interleave, no tear
+// (same discipline as util/log.cpp).
+void sink_write(const std::string& data) {
+  if (!data.empty()) std::fwrite(data.data(), 1, data.size(), stderr);
 }
-void JsonlEventView::render(util::TimePoint /*now*/, StatusModel& /*model*/) {
-  throw std::logic_error("unimplemented: llmp::status::JsonlEventView::render");
+void sink_flush() { std::fflush(stderr); }
+
+namespace {
+
+const char* level_name(util::LogLevel l) {  // same spelling as util/log.cpp
+  switch (l) {
+    case util::LogLevel::Error: return "error";
+    case util::LogLevel::Warn:  return "warn";
+    case util::LogLevel::Info:  return "info";
+    case util::LogLevel::Debug: return "debug";
+    case util::LogLevel::Trace: return "trace";
+  }
+  return "info";
 }
-json::Value render_stats(const StatusModel::Snapshot& /*snap*/) {
-  throw std::logic_error("unimplemented: llmp::status::render_stats");
+
+}  // namespace
+
+// ------------------------------------------------------------ formatters ---
+std::string wall_hhmmss() {
+  // Wall clock is legal in OUTPUT only (llmp-spec §5). util::wall_clock_iso8601
+  // yields "YYYY-MM-DDTHH:MM:SSZ" → take the time field.
+  const std::string iso = util::wall_clock_iso8601();
+  return iso.size() >= 19 ? iso.substr(11, 8) : std::string("00:00:00");
+}
+
+std::string fmt_secs(double secs) {
+  if (!(secs > 0.0)) secs = 0.0;  // NaN/negative → "0s" (defensive)
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%g", std::round(secs * 100.0) / 100.0);
+  std::string o(buf);
+  o += 's';
+  return o;  // 0.84s / 12.3s / 120s — all three §3 spellings
+}
+
+std::string fmt_down_duration(util::Duration d) {
+  if (d < util::Duration(0)) d = util::Duration(0);
+  const auto total = std::chrono::duration_cast<std::chrono::seconds>(d).count();
+  char buf[64];
+  if (total < 60) return fmt_secs(static_cast<double>(total));
+  if (total < 3600) {
+    std::snprintf(buf, sizeof buf, "%lldm%02llds",
+                  static_cast<long long>(total / 60),
+                  static_cast<long long>(total % 60));
+  } else {
+    std::snprintf(buf, sizeof buf, "%lldh%02lldm",
+                  static_cast<long long>(total / 3600),
+                  static_cast<long long>((total % 3600) / 60));
+  }
+  return std::string(buf);
+}
+
+std::string trunc8(std::string_view s) {
+  constexpr size_t kChars = 8;
+  if (s.size() <= kChars) return std::string(s);
+  size_t i = 0, n = 0;
+  while (i < s.size() && n < kChars) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t len = 1;
+    if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len > s.size()) break;  // malformed tail — stop at boundary
+    i += len;
+    ++n;
+  }
+  return std::string(s.substr(0, i));
+}
+
+std::string fmt_1dp(double v) {
+  if (!std::isfinite(v) || (v < 0.0 && v > -0.05)) v = 0.0;  // no "-0.0"
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%.1f", v);
+  return std::string(buf);
+}
+
+// --------------------------------------------------------------- JSONL -----
+std::string jsonl_line(std::string_view ts, const StatusEvent& ev) {
+  json::Value o = json::Value::object();
+  o["ts"] = json::Value(std::string(ts));  // ts/ev first — pinned example
+  std::visit(
+      [&o](const auto& e) {
+        using E = std::decay_t<decltype(e)>;
+        if constexpr (std::is_same_v<E, EvBackendState>) {
+          o["ev"] = json::Value(std::string("backend"));
+          o["name"] = json::Value(e.name);
+          o["healthy"] = json::Value(e.healthy);
+          o["detail"] = json::Value(e.detail);
+        } else if constexpr (std::is_same_v<E, EvRequestStart>) {
+          o["ev"] = json::Value(std::string("start"));
+          o["session"] = json::Value(e.session);
+          o["backend"] = json::Value(e.backend);
+          o["kind"] = json::Value(e.kind);
+          o["stream"] = json::Value(e.stream);
+          o["req_bytes"] = json::Value(static_cast<int64_t>(e.req_bytes));
+        } else if constexpr (std::is_same_v<E, EvRequestProgress>) {
+          o["ev"] = json::Value(std::string("progress"));
+          o["session"] = json::Value(e.session);
+          o["backend"] = json::Value(e.backend);
+          o["tokens"] = json::Value(static_cast<int64_t>(e.tokens));
+        } else if constexpr (std::is_same_v<E, EvRequestDone>) {
+          o["ev"] = json::Value(std::string("done"));
+          o["session"] = json::Value(e.session);  // FULL session id (§3)
+          o["backend"] = json::Value(e.backend);
+          o["status"] = json::Value(static_cast<int64_t>(e.status));
+          o["ttft_ms"] = json::Value(static_cast<int64_t>(e.ttft.count()));
+          o["dur_ms"] = json::Value(static_cast<int64_t>(e.dur.count()));
+          o["tokens"] = json::Value(static_cast<int64_t>(e.tokens));
+          o["tps"] = json::Value(e.tps);
+          o["client_aborted"] = json::Value(e.client_aborted);
+          o["upstream_failed"] = json::Value(e.upstream_failed);
+          o["retried"] = json::Value(e.retried);
+        } else if constexpr (std::is_same_v<E, EvQueue>) {
+          o["ev"] = json::Value(std::string("queue"));
+          o["backend"] = json::Value(e.backend);  // "" = global (events.hpp)
+          o["depth"] = json::Value(static_cast<int64_t>(e.depth));
+        } else if constexpr (std::is_same_v<E, EvQueueTimeout>) {
+          o["ev"] = json::Value(std::string("timeout"));
+          o["session"] = json::Value(e.session);
+          o["backend"] = json::Value(e.backend);
+          o["waited_ms"] = json::Value(static_cast<int64_t>(e.waited.count()));
+        } else if constexpr (std::is_same_v<E, EvAlert>) {
+          o["ev"] = json::Value(std::string("alert"));
+          o["code"] = json::Value(e.code);
+          o["severity"] = json::Value(std::string(level_name(e.severity)));
+          o["detail"] = json::Value(e.detail);
+        } else if constexpr (std::is_same_v<E, EvSessionBound>) {
+          o["ev"] = json::Value(std::string("bind"));
+          o["session"] = json::Value(e.session);
+          o["backend"] = json::Value(e.backend);
+          o["reason"] = json::Value(e.reason);
+        } else if constexpr (std::is_same_v<E, EvSessionEvicted>) {
+          o["ev"] = json::Value(std::string("evict"));
+          o["session"] = json::Value(e.session);
+          o["backend"] = json::Value(e.backend);
+          o["reason"] = json::Value(e.reason);
+        }
+      },
+      ev);
+  std::string line = json::dump(o);
+  line += '\n';
+  return line;
+}
+
+// ------------------------------------------------------ ConsoleStatusView ---
+namespace {
+
+// Console keyword column is 8 wide (§3: "status  ", "done    ", "backend ",
+// "bind    ", "timeout ", "warn    "). All lines carry the "[HH:MM:SS] "
+// wall-clock prefix.
+void console_event(std::string& out, const std::string& ts, const StatusEvent& ev,
+                   bool request_log) {
+  std::visit(
+      [&](const auto& e) {
+        using E = std::decay_t<decltype(e)>;
+        std::string line;
+        if constexpr (std::is_same_v<E, EvBackendState>) {
+          if (e.healthy) {
+            line = "backend " + e.name + " UP";
+          } else {
+            line = "backend " + e.name + " DOWN";
+            if (!e.detail.empty()) line += " (" + e.detail + ")";
+          }
+        } else if constexpr (std::is_same_v<E, EvRequestDone>) {
+          if (!request_log) return;  // --no-request-log (§3)
+          line = "done    " + trunc8(e.session) + "\u2192" + e.backend + " " +
+                 std::to_string(e.status) + " ttft " +
+                 fmt_secs(static_cast<double>(e.ttft.count()) / 1000.0) + " dur " +
+                 fmt_secs(static_cast<double>(e.dur.count()) / 1000.0) + " tok " +
+                 std::to_string(e.tokens) + " tps " + fmt_1dp(e.tps);
+        } else if constexpr (std::is_same_v<E, EvSessionBound>) {
+          line = "bind    " + trunc8(e.session) + "\u2192" + e.backend + " reason:" +
+                 e.reason;
+        } else if constexpr (std::is_same_v<E, EvQueueTimeout>) {
+          line = "timeout " + trunc8(e.session) +
+                 " queue=" + (e.backend.empty() ? std::string("global") : e.backend) +
+                 " waited " + fmt_secs(static_cast<double>(e.waited.count()) / 1000.0) +
+                 " \u2192 429";
+        } else if constexpr (std::is_same_v<E, EvAlert>) {
+          // Render at the event's severity; the console shows Error/Warn/Info
+          // (no log-level query exists in the frozen View API — Debug/Trace
+          // events reach JSONL only).
+          if (e.severity > util::LogLevel::Info) return;
+          line = "warn    " + e.code;
+          if (!e.detail.empty()) line += " " + e.detail;
+        }
+        // EvRequestStart: DEBUG-only per §3 — the v1 console never renders it
+        //   (no level query in the frozen View API; JSONL carries it).
+        // EvRequestProgress/EvQueue: aggregate surface = the status line.
+        // EvSessionEvicted: no §3-pinned line exists — not invented here.
+        if (!line.empty()) out += "[" + ts + "] " + line + "\n";
+      },
+      ev);
+}
+
+}  // namespace
+
+ConsoleStatusView::ConsoleStatusView(Config cfg) : cfg_(cfg) {}
+
+void ConsoleStatusView::render(util::TimePoint now, StatusModel& model) {
+  const StatusModel::Snapshot s = model.snapshot(now);  // one snapshot/render
+  auto evs = model.events_since(last_seq_);
+  if (!evs.empty()) last_seq_ = evs.back().seq;
+
+  const std::string ts = wall_hhmmss();
+  std::string out;
+  for (const auto& ie : evs) console_event(out, ts, ie.ev, cfg_.request_log);
+
+  // Periodic status line: every --status-interval, only when dirty (any live
+  // request, queue > 0, or state change since last emission — event lines
+  // rendered this tick count as a change). Fully idle → at most one trailing
+  // line, then nothing until something changes (§3).
+  const bool dirty = !out.empty() || !s.live.empty() || s.queue_depth > 0;
+  const bool interval_due =
+      first_tick_ || util::is_indefinite(cfg_.status_interval) ||
+      (now - last_status_emit_) >= cfg_.status_interval;
+  if (cfg_.status_interval > util::Duration(0) && interval_due && dirty) {
+    std::string line = "[" + ts + "] status  ";
+    for (size_t i = 0; i < s.backends.size(); ++i) {
+      const auto& b = s.backends[i];
+      if (i != 0) line += " \u00b7 ";
+      line += b.name;
+      line += b.healthy ? " \u25cf" : " \u25cb";
+      line += std::to_string(b.active) + "/" + std::to_string(b.slots);
+      if (b.healthy) {
+        std::string live_part;
+        for (const auto& lr : s.live)
+          if (lr.backend == b.name) {
+            if (!live_part.empty()) live_part += " | ";
+            live_part += trunc8(lr.session) + " " + fmt_1dp(lr.est_tps) +
+                         "t/s\u00b7" + std::to_string(lr.tokens) + "t";
+          }
+        if (!live_part.empty())
+          line += " " + fmt_1dp(b.tps_now) + " t/s [" + live_part + "]";
+      } else if (b.last_down_since != util::TimePoint{}) {
+        line += " DOWN " + fmt_down_duration(
+                              std::chrono::duration_cast<util::Duration>(
+                                  now - b.last_down_since));  // §3 "2m11s"
+      } else {                                                          // "2m11s"
+        line += " DOWN";  // down, age unknown (no EvBackendState ever stamped)
+      }
+    }
+    line += " | q:" + std::to_string(s.queue_depth) +
+            " bind:" + std::to_string(s.bindings_total) + " clients:" +
+            std::to_string(s.clients_active);
+    line += "\n";
+    out += line;
+    last_status_emit_ = now;
+  }
+  first_tick_ = false;
+  sink_write(out);  // whole batch in one write — no tear (§3)
+  sink_flush();
+}
+
+// ------------------------------------------------------- JsonlEventView -----
+void JsonlEventView::render(util::TimePoint /*now*/, StatusModel& model) {
+  auto evs = model.events_since(last_seq_);
+  if (evs.empty()) return;
+  last_seq_ = evs.back().seq;
+  const std::string ts = util::wall_clock_iso8601();  // "…Z" full ISO8601 (§3)
+  std::string out;
+  for (const auto& ie : evs) out += jsonl_line(ts, ie.ev);
+  sink_write(out);  // whole batch in one write — no tear
+  sink_flush();
+}
+
+// ---------------------------------------------------------- render_stats ---
+namespace {
+
+json::Value seconds_value(const util::TimePoint& t) {
+  return json::Value(std::chrono::duration<double>(t.time_since_epoch()).count());
+}
+
+// The frozen json::Value API (json.md §1) exposes NO array-append — elements
+// can only come from the parser. Judgment call: arrays are composed via
+// dump→concat→parse round-trip (lossless here: dump emits valid compact JSON;
+// the parser preserves key order — json.md §2). See report; recommend adding
+// json::Value::push_back additively in M3 for core/proxy.
+json::Value array_of(const std::vector<json::Value>& elems) {
+  std::string text = "[";
+  for (size_t i = 0; i < elems.size(); ++i) {
+    if (i != 0) text += ',';
+    text += json::dump(elems[i]);
+  }
+  text += ']';
+  auto parsed = json::parse(text);
+  if (auto* v = std::get_if<json::Value>(&parsed)) return std::move(*v);
+  return json::Value::array();  // unreachable: dumps of Values always parse
+}
+
+}  // namespace
+
+json::Value render_stats(const StatusModel::Snapshot& s) {
+  json::Value root = json::Value::object();
+
+  std::vector<json::Value> backends;
+  for (const auto& b : s.backends) {
+    json::Value e = json::Value::object();
+    e["name"] = json::Value(b.name);
+    e["url"] = json::Value(b.url);
+    e["slots"] = json::Value(static_cast<int64_t>(b.slots));
+    e["active"] = json::Value(static_cast<int64_t>(b.active));
+    e["queued"] = json::Value(static_cast<int64_t>(b.queued));
+    e["healthy"] = json::Value(b.healthy);
+    e["warm_holder"] = json::Value(b.warm_holder);
+    e["last_error"] = json::Value(b.last_error);
+    // §5.3 names this down_since; model.hpp pins epoch-while-up → always a
+    // NUMBER (seconds of the stamp; 0 = epoch = up) — uniform type in the
+    // pinned field list, no string/number mix.
+    e["down_since"] = seconds_value(b.last_down_since);
+    e["tps_now"] = json::Value(b.tps_now);
+    e["tok_per_s_ewma"] = json::Value(b.tok_per_s_ewma);
+    e["erase_count"] = json::Value(static_cast<int64_t>(b.erase_count));
+    e["oldest_lease_age_s"] = json::Value(b.oldest_lease_age_s);
+    backends.push_back(std::move(e));
+  }
+  root["backends"] = array_of(backends);
+
+  // totals (§5.3 pinned): {bindings, queue_depth, requests_in_flight,
+  // clients_active, queued_oldest_age_s}
+  root["bindings"] = json::Value(static_cast<int64_t>(s.bindings_total));
+  root["queue_depth"] = json::Value(static_cast<int64_t>(s.queue_depth));
+  root["requests_in_flight"] = json::Value(static_cast<int64_t>(s.in_flight));
+  root["clients_active"] = json::Value(static_cast<int64_t>(s.clients_active));
+  root["queued_oldest_age_s"] = json::Value(s.queued_oldest_age_s);
+
+  std::vector<json::Value> bview;
+  for (const auto& bd : s.bindings) {
+    json::Value e = json::Value::object();
+    e["session"] = json::Value(bd.session);
+    e["backend"] = json::Value(bd.backend);
+    e["depth"] = json::Value(static_cast<int64_t>(bd.depth));
+    e["last_seen"] = seconds_value(bd.last_seen);
+    bview.push_back(std::move(e));
+  }
+  root["bindings_view"] = array_of(bview);
+
+  std::vector<json::Value> recent;
+  for (const auto& r : s.recent) {
+    json::Value e = json::Value::object();
+    e["t_start"] = seconds_value(r.t_start);
+    e["t_head"] = seconds_value(r.t_head);
+    e["t_first_token"] = seconds_value(r.t_first_token);
+    e["t_end"] = seconds_value(r.t_end);
+    e["session"] = json::Value(r.session);
+    e["backend"] = json::Value(r.backend);
+    e["req_bytes"] = json::Value(static_cast<int64_t>(r.req_bytes));
+    e["resp_bytes"] = json::Value(static_cast<int64_t>(r.resp_bytes));
+    e["sse_events"] = json::Value(static_cast<int64_t>(r.sse_events));
+    e["status"] = json::Value(static_cast<int64_t>(r.status));
+    e["client_aborted"] = json::Value(r.client_aborted);
+    e["upstream_failed"] = json::Value(r.upstream_failed);
+    e["retried"] = json::Value(r.retried);
+    // tps: model.hpp Record pins the field; §5.3's "Derived … est_tok_per_s"
+    // arrives VERBATIM from the record — proxy resolves it preferring
+    // llama.cpp timings.predicted_per_second (status.md §4); status does NOT
+    // re-derive from its lossy sse/(t_end−t_first_token) pair.
+    e["tps"] = json::Value(r.tps);
+    recent.push_back(std::move(e));
+  }
+  root["recent"] = array_of(recent);
+
+  // One final dump→parse canonicalization pass: the json parser collapses
+  // integral-valued number literals to Int (json.md §2 — the canonical
+  // numeric spelling). Round-tripping the ROOT (not just arrays) makes every
+  // number in /stats render canonically and uniformly (25, not 25.0; 2.5
+  // stays 2.5) — a pinned-list contract should not leak Double-vs-Int
+  // construction accidents. Values are numerically identical either way.
+  auto canonical = json::parse(json::dump(root));
+  if (auto* v = std::get_if<json::Value>(&canonical)) return std::move(*v);
+  return root;  // unreachable: our own dumps always parse
 }
 
 }  // namespace llmp::status

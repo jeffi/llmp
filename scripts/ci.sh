@@ -44,7 +44,11 @@ if [[ $RUN_TSAN == 1 ]]; then
   cmake --preset "${preset}"
   cmake --build --preset "${preset}" --parallel
   # concurrency-labeled suites only, 10 s deadlock watchdog per test
-  if ctest --test-dir "build/${preset}" -N -L concurrency | grep -q 'Test *#'; then
+  # NOTE(M2): capture the list first — `ctest -N | grep -q` under
+  # `set -o pipefail` false-negatives when grep exits early and ctest gets
+  # SIGPIPE (latent at M0: no concurrency tests existed to trigger it).
+  tsan_list=$(ctest --test-dir "build/${preset}" -N -L concurrency 2>/dev/null || true)
+  if printf '%s\n' "${tsan_list}" | grep -q 'Test *#'; then
     LLMP_TEST_SLACK=4 ctest --test-dir "build/${preset}" -L concurrency \
       --timeout 10 --output-on-failure
   else
