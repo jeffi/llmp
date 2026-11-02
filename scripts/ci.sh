@@ -52,4 +52,13 @@ if [[ $RUN_TSAN == 1 ]]; then
   fi
 fi
 
+# GCC portability sweep (M1 "clang & gcc" gate support). Self-skips when no
+# real g++ is present, so it is safe to always run; when a real GCC IS present
+# it gates on clang-vs-gcc divergence. Non-substitute for Ubuntu gcc-13
+# build+run (--docker, when a host exists).
+if [[ $RUN_DOCKER == 0 ]]; then
+  echo "==> gcc portability sweep"
+  scripts/gcc-portability.sh
+fi
+
 echo "ci: OK"
