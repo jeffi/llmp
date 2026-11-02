@@ -1,0 +1,1 @@
+user\x00t\x01u\x02\x04assistant\x00\x01[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]\x03{"tools":[{"type":"function"}]}

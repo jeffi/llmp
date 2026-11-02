@@ -191,9 +191,9 @@ inline int run_all(const char* filter) {
 
 #define CHECK_CONTAINS(haystack, needle)                                      \
   do {                                                                        \
-    std::string_view llmp_h = (haystack);                                     \
-    std::string_view llmp_n = (needle);                                       \
-    if (llmp_h.find(llmp_n) == std::string_view::npos)                        \
+    const std::string llmp_h = (haystack);                                    \
+    const std::string llmp_n = (needle);                                      \
+    if (llmp_h.find(llmp_n) == std::string::npos)                             \
       ::llmp::test::report(__FILE__, __LINE__,                                \
                            std::string("CHECK_CONTAINS: <") +                 \
                                ::llmp::test::show(llmp_h) +                   \
@@ -204,6 +204,15 @@ inline int run_all(const char* filter) {
   do {                                                                    \
     if (!(expr)) {                                                        \
       ::llmp::test::report(__FILE__, __LINE__, "REQUIRE(" #expr ")");     \
+      throw ::llmp::test::RequireFailed{};                                \
+    }                                                                     \
+  } while (0)
+
+#define REQUIRE_MSG(expr, msg)                                            \
+  do {                                                                    \
+    if (!(expr)) {                                                        \
+      ::llmp::test::report(__FILE__, __LINE__,                            \
+                           std::string("REQUIRE(" #expr "): ") + (msg));  \
       throw ::llmp::test::RequireFailed{};                                \
     }                                                                     \
   } while (0)
