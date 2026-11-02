@@ -1,14 +1,387 @@
+// Hand-written CLI parser for the full llmp v1 surface (llmp-spec §9).
+// Error style: in-band — one-line actionable messages naming the offending
+// token; the app prints them and exits 2 (usage/config errors, §9).
 #include <llmp/util/argparse.hpp>
 
-#include <stdexcept>
+#include <llmp/version.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <llmp/util/str.hpp>
 
 namespace llmp::util {
+namespace {
 
-ParseResult parse_args(int /*argc*/, char** /*argv*/, const Options& /*base*/) {
-  throw std::logic_error("unimplemented: llmp::util::parse_args");
+std::string quoted(std::string_view s) { return "'" + std::string(s) + "'"; }
+
+std::string help_text(std::string_view prog) {
+  std::string h;
+  h += "usage: ";
+  h += prog;
+  h += R"( [options]
+
+All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
+
+Backends (at least one required):
+  --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
+      URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
+      must be %-encoded)
+      example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
+
+Server:
+  --host HOST                     default 127.0.0.1 (IPv6 literal / :: ok)
+  --port N                        default 8108
+  --max-clients N                 default 128
+  --api-key KEY                   repeatable; empty = open proxy
+  --client-idle-timeout SEC       default 3600
+
+Routing / affinity:
+  --queue-timeout SEC|inf         default 120
+  --bound-full-policy wait|spill|reject     default wait
+  --cache-reserve SEC             default 600   (0 disables reservation)
+  --session-ttl SEC               default 1800
+  --max-bindings N                default 1024
+  --prefix-block N                default 1024 bytes
+  --warm-penalty F                default 0.25
+  --no-warm-penalty
+  --retries N                     default 2 total attempts (>= 1)
+
+llama.cpp integration:
+  --health-interval SEC           default 15 (poll Healthy backends); 0 disables
+  --offline-probe-interval SEC    default 60 (re-probe Unhealthy backends)
+  --probe-timeout SEC             default 5 (entire probe transaction)
+  --idle-conn-reap SEC            default 120
+  --connect-timeout SEC           default 5 (DNS included)
+  --erase-on-evict                default off
+  --tick-interval SEC             default 1
+
+Limits / logging / status:
+  --max-body-bytes N              default 64MiB
+  --log-level error|warn|info|debug|trace     default info
+  --log-file PATH                 default stderr; append mode; NO rotation
+  --log-json                      stderr becomes the JSONL event stream
+  --status-interval SEC           default 10; 0 disables
+  --no-request-log                suppress per-request "done" console lines
+  --no-backend-header             omit X-LLMP-Backend response header
+  -h, --help                      show this help
+  -V, --version                   show version
+)";
+  return h;
 }
-std::optional<BackendOpt> parse_backend_spec(std::string_view /*spec*/) {
-  throw std::logic_error("unimplemented: llmp::util::parse_backend_spec");
+
+std::string version_line() {
+  // llmp-spec §9: "llmp <version> (<build type>, <compiler>)"
+  return std::string("llmp ") + llmp::version() + " (" + llmp::build_type() + ", " +
+         llmp::compiler() + ")\n";
+}
+
+bool parse_u64(std::string_view sv, uint64_t& out) {
+  if (sv.empty()) return false;
+  uint64_t v = 0;
+  for (const char c : sv) {
+    if (c < '0' || c > '9') return false;
+    if (v > (0xFFFFFFFFFFFFFFFFull - 9) / 10) return false;
+    v = v * 10 + static_cast<uint64_t>(c - '0');
+  }
+  out = v;
+  return true;
+}
+
+// ---------------- backend spec ----------------
+// NAME=URL[,slots=N][,speed=F][,model=M]. Strict: every failure names what
+// was wrong inside the offending spec. Returns the error text ("" = OK).
+std::string parse_backend_into(std::string_view spec, Options& opts) {
+  const std::vector<std::string_view> fields = split(spec, ',');
+  if (fields.empty()) return "empty --backend spec";  // split never returns empty, belt & braces
+
+  // First field: NAME=URL
+  const std::string_view first = fields[0];
+  const size_t eq = first.find('=');
+  if (eq == std::string_view::npos)
+    return "expected NAME=URL, got " + quoted(spec);
+  BackendOpt b;
+  b.name = std::string(trim(first.substr(0, eq)));
+  const std::string_view url = trim(first.substr(eq + 1));
+  if (b.name.empty()) return "empty backend NAME in " + quoted(spec);
+  if (url.empty()) return "empty backend URL in " + quoted(spec);
+
+  // URL: http://host[:port][/prefix] (llmp-spec §8 grammar).
+  if (starts_with_ic(url, "https://"))
+    return quoted(spec) + ": TLS not supported; use an ssh tunnel";
+  if (!starts_with_ic(url, "http://"))
+    return quoted(spec) + ": unsupported URL scheme (expected http://host[:port][/prefix])";
+  std::string_view rest = url.substr(7);  // past "http://" (scheme already matched ic)
+
+  std::string host;
+  std::string_view port_str;
+  bool has_colon = false;
+  if (!rest.empty() && rest[0] == '[') {  // IPv6 literal: [::1]:8080
+    const size_t close = rest.find(']');
+    if (close == std::string_view::npos)
+      return quoted(spec) + ": unterminated IPv6 host literal in URL";
+    host = std::string(rest.substr(1, close - 1));
+    rest = rest.substr(close + 1);
+    if (!rest.empty() && rest[0] == ':') {
+      has_colon = true;
+      const size_t slash = rest.find('/');
+      port_str = rest.substr(1, slash == std::string_view::npos ? std::string_view::npos
+                                                                : slash - 1);
+    }
+  } else {
+    const size_t colon = rest.find(':');
+    const size_t slash = rest.find('/');
+    const size_t host_end = std::min(colon, slash);
+    host = std::string(rest.substr(0, host_end));
+    if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash)) {
+      has_colon = true;
+      const size_t port_end = slash == std::string_view::npos ? rest.size() : slash;
+      port_str = rest.substr(colon + 1, port_end - colon - 1);
+    }
+  }
+  if (host.empty()) return quoted(spec) + ": empty host in URL";
+  if (host.find_first_of(" \t") != std::string::npos)
+    return quoted(spec) + ": host must be %-encoded where needed";
+  // Commas (and any other reserved bytes) inside the URL arrive %-encoded.
+  b.host = percent_decode(host);
+
+  if (!has_colon) {
+    b.port = 80;  // §8: omitted port -> 80
+  } else {
+    uint64_t p = 0;
+    if (!parse_u64(port_str, p) || p < 1 || p > 65535)
+      return quoted(spec) + ": invalid port '" + std::string(port_str) +
+             "' in URL (must be 1-65535)";
+    b.port = static_cast<uint16_t>(p);
+  }
+  // NOTE: the optional path prefix is accepted and ignored in v1 — BackendOpt
+  // (frozen, llmp-spec §5.1) carries host+port only.
+
+  // Optional fields: slots=N, speed=F, model=M (each at most once).
+  bool have_slots = false, have_speed = false, have_model = false;
+  for (size_t i = 1; i < fields.size(); ++i) {
+    const std::string_view f = fields[i];
+    const size_t feq = f.find('=');
+    if (feq == std::string_view::npos)
+      return "unknown --backend field " + quoted(f) + " in " + quoted(spec) +
+             " (expected slots=, speed=, or model=)";
+    const std::string_view key = f.substr(0, feq);
+    const std::string_view val = f.substr(feq + 1);
+    if (key == "slots") {
+      if (have_slots) return "duplicate 'slots=' in " + quoted(spec);
+      uint64_t n = 0;
+      if (!parse_u64(val, n) || n > 0x7FFFFFFFull)
+        return "invalid slots='" + std::string(val) + "' in " + quoted(spec);
+      b.slots = static_cast<int>(n);  // >= 1 enforced by validate()
+      have_slots = true;
+    } else if (key == "speed") {
+      if (have_speed) return "duplicate 'speed=' in " + quoted(spec);
+      if (val.empty() || val.size() > 64)
+        return "invalid speed='" + std::string(val) + "' in " + quoted(spec);
+      const std::string vs(val);
+      char* end = nullptr;
+      const double d = std::strtod(vs.c_str(), &end);
+      if (end != vs.c_str() + vs.size() || !std::isfinite(d))
+        return "invalid speed='" + std::string(val) + "' in " + quoted(spec);
+      b.speed = d;  // > 0 enforced by validate()
+      have_speed = true;
+    } else if (key == "model") {
+      if (have_model) return "duplicate 'model=' in " + quoted(spec);
+      b.model = std::string(val);
+      have_model = true;
+    } else {
+      return "unknown --backend option '" + std::string(key) + "' in " + quoted(spec) +
+             " (expected slots=, speed=, or model=)";
+    }
+  }
+  opts.backends.push_back(std::move(b));
+  return "";
+}
+
+}  // namespace
+
+std::optional<BackendOpt> parse_backend_spec(std::string_view spec) {
+  Options scratch;
+  if (!parse_backend_into(spec, scratch).empty()) return std::nullopt;
+  return scratch.backends.front();
+}
+
+ParseResult parse_args(int argc, char** argv, const Options& base) {
+  Options o = base;  // phase 1: defaults (future: --config file); phase 2: flags
+  const std::string_view prog = (argc > 0 && argv[0] != nullptr)
+                                    ? std::string_view(argv[0])
+                                    : std::string_view("llmp");
+
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] == nullptr) continue;
+    const std::string_view a = argv[i];
+
+    if (a == "-h" || a == "--help") {
+      std::fputs(help_text(prog).c_str(), stdout);
+      return ParseResult{0};
+    }
+    if (a == "-V" || a == "--version") {
+      std::fputs(version_line().c_str(), stdout);
+      return ParseResult{0};
+    }
+    if (a == "--") {  // end of options; llmp has no positionals
+      if (i + 1 < argc)
+        return ParseResult{"unexpected argument: " + quoted(argv[i + 1]) +
+                           " (llmp takes only --options)"};
+      continue;
+    }
+    if (a.size() < 2 || a[0] != '-' || a[1] != '-')
+      return ParseResult{"unexpected argument: " + quoted(a) +
+                         " (llmp takes only --options; see --help)"};
+
+    // --key value or --key=value
+    std::string_view key = a;
+    std::string_view val;
+    bool have_val = false;
+    const size_t eq = a.find('=');
+    if (eq != std::string_view::npos) {
+      key = a.substr(0, eq);
+      val = a.substr(eq + 1);
+      have_val = true;
+    }
+    auto take = [&](std::string_view& out) -> bool {
+      if (have_val) {
+        out = val;
+        return true;
+      }
+      // The next token is only consumed as a value when it is not itself an
+      // option — "--log-file --log-json" must report a missing value, not
+      // swallow the flag.
+      if (i + 1 < argc && argv[i + 1] != nullptr &&
+          !(argv[i + 1][0] == '-' && argv[i + 1][1] == '-')) {
+        out = argv[++i];
+        return true;
+      }
+      return false;
+    };
+    const std::string k(key);
+
+    // ---- value flags ----
+    if (k == "--host") {
+      if (!take(val)) return ParseResult{"missing value for --host"};
+      if (val.empty()) return ParseResult{"--host must not be empty"};
+      o.listen_host = std::string(val);
+    } else if (k == "--port") {
+      if (!take(val)) return ParseResult{"missing value for --port"};
+      uint64_t p = 0;
+      if (!parse_u64(val, p) || p > 65535)
+        return ParseResult{"invalid value for --port: " + quoted(val) +
+                           " (expected 0-65535; 0 = ephemeral)"};
+      o.listen_port = static_cast<uint16_t>(p);
+    } else if (k == "--backend") {
+      if (!take(val)) return ParseResult{"missing value for --backend"};
+      const std::string err = parse_backend_into(val, o);
+      if (!err.empty()) return ParseResult{"invalid --backend spec: " + err};
+    } else if (k == "--api-key") {
+      if (!take(val)) return ParseResult{"missing value for --api-key"};
+      o.api_keys.emplace_back(val);
+    } else if (k == "--max-clients") {
+      if (!take(val)) return ParseResult{"missing value for --max-clients"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n) || n > 0x7FFFFFFFull)
+        return ParseResult{"invalid value for --max-clients: " + quoted(val)};
+      o.max_clients = static_cast<int>(n);
+    } else if (k == "--client-idle-timeout" || k == "--queue-timeout" ||
+               k == "--cache-reserve" || k == "--session-ttl" ||
+               k == "--health-interval" || k == "--offline-probe-interval" ||
+               k == "--probe-timeout" || k == "--idle-conn-reap" ||
+               k == "--connect-timeout" || k == "--tick-interval" ||
+               k == "--status-interval") {
+      if (!take(val)) return ParseResult{"missing value for " + k};
+      Duration d;
+      if (!parse_duration(val, d))
+        return ParseResult{"invalid duration for " + k + ": " + quoted(val) +
+                           " (accepts e.g. 120, 0.2, 1.5s, 5m, inf)"};
+      if (k == "--queue-timeout") o.queue_timeout = d;
+      else if (k == "--cache-reserve") o.cache_reserve = d;
+      else if (k == "--session-ttl") o.session_ttl = d;
+      else if (k == "--health-interval") o.health_interval = d;
+      else if (k == "--offline-probe-interval") o.offline_probe_interval = d;
+      else if (k == "--probe-timeout") o.probe_timeout = d;
+      else if (k == "--idle-conn-reap") o.idle_conn_reap = d;
+      else if (k == "--connect-timeout") o.connect_timeout = d;
+      else if (k == "--tick-interval") o.tick_interval = d;
+      else if (k == "--status-interval") o.status_interval = d;
+      else o.client_idle_timeout = d;
+    } else if (k == "--bound-full-policy") {
+      if (!take(val)) return ParseResult{"missing value for --bound-full-policy"};
+      if (iequals(val, "wait")) o.bound_full_policy = BoundFullPolicy::Wait;
+      else if (iequals(val, "spill")) o.bound_full_policy = BoundFullPolicy::Spill;
+      else if (iequals(val, "reject")) o.bound_full_policy = BoundFullPolicy::Reject;
+      else
+        return ParseResult{"invalid value for --bound-full-policy: " + quoted(val) +
+                           " (expected wait|spill|reject)"};
+    } else if (k == "--max-bindings") {
+      if (!take(val)) return ParseResult{"missing value for --max-bindings"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n))
+        return ParseResult{"invalid value for --max-bindings: " + quoted(val)};
+      o.max_bindings = static_cast<size_t>(n);
+    } else if (k == "--prefix-block") {
+      if (!take(val)) return ParseResult{"missing value for --prefix-block"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n))
+        return ParseResult{"invalid value for --prefix-block: " + quoted(val)};
+      o.prefix_block = static_cast<size_t>(n);
+    } else if (k == "--warm-penalty") {
+      if (!take(val)) return ParseResult{"missing value for --warm-penalty"};
+      if (val.empty() || val.size() > 64)
+        return ParseResult{"invalid value for --warm-penalty: " + quoted(val)};
+      const std::string vs(val);
+      char* end = nullptr;
+      const double d = std::strtod(vs.c_str(), &end);
+      if (end != vs.c_str() + vs.size() || !std::isfinite(d) || d < 0.0)
+        return ParseResult{"invalid value for --warm-penalty: " + quoted(val) +
+                           " (expected a finite multiplier >= 0)"};
+      o.warm_penalty = d;
+    } else if (k == "--retries") {
+      if (!take(val)) return ParseResult{"missing value for --retries"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n) || n > 0x7FFFFFFFull)
+        return ParseResult{"invalid value for --retries: " + quoted(val)};
+      o.retries = static_cast<int>(n);  // >= 1 enforced by validate()
+    } else if (k == "--max-body-bytes") {
+      if (!take(val)) return ParseResult{"missing value for --max-body-bytes"};
+      uint64_t n = 0;
+      if (!parse_size(val, n))
+        return ParseResult{"invalid size for --max-body-bytes: " + quoted(val) +
+                           " (accepts e.g. 1024, 64M)"};
+      o.max_body_bytes = static_cast<size_t>(n);
+    } else if (k == "--log-level") {
+      if (!take(val)) return ParseResult{"missing value for --log-level"};
+      const auto lvl = parse_log_level(val);
+      if (!lvl)
+        return ParseResult{"invalid value for --log-level: " + quoted(val) +
+                           " (expected error|warn|info|debug|trace)"};
+      o.log_level = *lvl;
+    } else if (k == "--log-file") {
+      if (!take(val)) return ParseResult{"missing value for --log-file"};
+      o.log_file = std::string(val);
+    } else if (k == "--erase-on-evict" || k == "--log-json" ||
+               k == "--no-request-log" || k == "--no-backend-header" ||
+               k == "--no-warm-penalty") {
+      if (have_val)
+        return ParseResult{k + " takes no value (got " + quoted(val) + ")"};
+      if (k == "--erase-on-evict") o.erase_on_evict = true;
+      else if (k == "--log-json") o.log_json = true;
+      else if (k == "--no-request-log") o.request_log = false;
+      else if (k == "--no-backend-header") o.send_backend_header = false;
+      else o.warm_penalty_enabled = false;
+    } else {
+      return ParseResult{"unknown option: " + quoted(a) + " (try --help)"};
+    }
+  }
+  return ParseResult{std::move(o)};
 }
 
 }  // namespace llmp::util

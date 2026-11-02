@@ -100,9 +100,13 @@ foreach(mod util json status http core llamacpp proxy)
     target_link_libraries(${tname} PRIVATE testkit llmp_${mod})
     llmp_warnings(${tname})
     add_test(NAME ${tname} COMMAND ${tname})
+    set(labels "${mod}")
+    if(tname MATCHES "concurren|thread|race|stress|signal")
+      set(labels "${labels};concurrency")
+    endif()
     set_tests_properties(${tname} PROPERTIES
       ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}"
-      LABELS "${mod}")
+      LABELS "${labels}")
   endforeach()
 endforeach()
 

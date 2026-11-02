@@ -6,11 +6,13 @@
 #define LLMP_VERSION_MINOR @PROJECT_VERSION_MINOR@
 #define LLMP_VERSION_PATCH @PROJECT_VERSION_PATCH@
 #define LLMP_VERSION "@PROJECT_VERSION@"
+#define LLMP_BUILD_TYPE "@CMAKE_BUILD_TYPE@"
 #define LLMP_COMPILER "@CMAKE_CXX_COMPILER_ID@ @CMAKE_CXX_COMPILER_VERSION@"
 #define LLMP_PLATFORM "@CMAKE_SYSTEM_NAME@/@CMAKE_SYSTEM_PROCESSOR@"
 
 namespace llmp {
 inline constexpr const char* version()  { return LLMP_VERSION; }
+inline constexpr const char* build_type() { return LLMP_BUILD_TYPE; }
 inline constexpr const char* compiler() { return LLMP_COMPILER; }
 inline constexpr const char* platform() { return LLMP_PLATFORM; }
 inline const char* build_time()         { return __DATE__ " " __TIME__; }

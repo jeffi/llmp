@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstddef>
+#include <iterator>  // std::forward_iterator_tag (M1: was missing, compiled transitively)
 
 namespace llmp::util {
 
