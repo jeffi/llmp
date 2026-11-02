@@ -1,0 +1,8 @@
+# pinned llama.cpp reference
+#
+# The tag/commit llmp was last validated against. Set during M5 after the
+# first real-backend test pass (app-integration.md). Refresh = re-run the
+# llamacpp adapter fixtures against the new ref; control-plane API is stable.
+
+pinned_ref = none-yet   # e.g. b5316 (2026-11-XX)
+validated  = never

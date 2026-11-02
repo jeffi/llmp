@@ -1,0 +1,185 @@
+# Module — app, mockllama & Integration Testing
+
+Depends on: all modules. `app` is the final wiring; `mockllama` is the test double
+that makes hermetic integration possible; integration tests are the acceptance gate
+for the whole product.
+
+## 1. `src/app/main.cpp`
+
+Responsibilities (no logic, only assembly):
+
+1. `util::parse_args` → `Options` → `util::validate` (exit 2 on error, 3 on listen
+   failure); `log_init`.
+2. Build `core::BackendRegistry`, `core::AffinityIndex` (injected with the app's
+   **`EvictSink`**: a bounded notice queue, cap 256, drop-oldest with
+   `EvAlert{evict_queue_overflow}` — llmp-spec §5.5 C10),
+   `core::StaticWeightPolicy`, `core::Router`; `status::StatusModel` (+
+   `status::ViewThread` running `ConsoleStatusView`, and `JsonlEventView` when
+   `--log-json`); one `http::Client` per backend (`max_conns = slots + 2`);
+   `llamacpp::Adapter` per backend; `llamacpp::ModelRegistry`;
+   `llamacpp::HealthPoller` (adapters + router + registry); `proxy::Pipeline`.
+   Gauge providers (C18) wire `Server::active_conns()`, `AffinityIndex::size()`,
+   `Router::snapshot()` (incl. per-backend `oldest_lease_age_s`),
+   `Router::queued_oldest_age(now)`, and `Adapter::erase_count()/last_erase()`
+   into snapshots.
+3. `util::signal` install; threads: accept loop (main), health-poller ticker,
+   maintenance ticker (sweep + reap_idle + drain the EvictSink queue →
+   `Adapter::erase_idle_slots`, skipping `BackendDown` notices, debounced).
+4. `http::Server` with limits from Options; handler = `Pipeline::handle`.
+5. Startup banner (log Info): listen addr, backend table (name, url, slots,
+   speed), queue/session policy summary, **effective fd limit vs need (§8)**,
+   JSONL mode indicator — this is the operator's ground truth.
+6. Graceful shutdown per llmp-spec §9, joining threads in the §4.4 order
+   (accept loop → workers → ticker → poller → view thread last); a
+   `Shutdown` log line is emitted by the view thread just before join so the
+   console records its own retirement.
+
+## 2. `tools/mockllama/` — Mock llama.cpp Server
+
+A real HTTP server built on `llmp_http` (dogfooding) exposing just the surface in
+llamacpp spec §1, with test-controllable behavior via CLI:
+
+```
+mockllama --port P [--slots N] [--model NAME[,NAME2]]
+          [--speed TOKS] [--first-token-delay MS] [--tokens N]
+          [--hold]                 # never complete (capacity saturation tests)
+          [--control-port P]       # GET /control/release?n=N → complete the
+                                   # next/oldest N held requests;
+                                   # GET /control/state → live JSON (same
+                                   # fields as --state-file)
+          [--fail-connect] [--fail-health] [--no-slots-endpoint]
+          [--fail-hang]            # accept the TCP conn, then NEVER respond
+                                   # (wedged-backend simulation: probe
+                                   # isolation, llamacpp §4)
+          [--fail-after N]         # drop connection mid-stream after N events
+          [--echo-session]         # include received X-LLMP-Session in response
+          [--state-file PATH]      # dump JSON state on exit (conns seen, max
+                                   # concurrent requests, per-slot prompt hashes,
+                                   # health_probe_count, erase_count)
+```
+
+Behavior model:
+- Enforces `--slots` concurrency internally (excess → queue forever, like llama.cpp;
+  tests should rarely exceed it).
+- Tracks per-"slot" last prompt: computes LCP of incoming prompt vs slot contents
+  (chars, coarse) to emulate cache-hit reporting: `timing_ms` field in response
+  includes `prompt_eval_ms = f(uncached_chars / speed)` — **integration tests can
+  assert cache affinity via reported timings**, not just headers.
+- Streams SSE at `--speed` tok/s with `: ping` keepalives every 30 s (mockable
+  interval); non-stream returns a full OpenAI chat object (usage counts derived
+  from `--tokens`).
+- `/slots` reflects its internal model; `action=erase` clears slot state and
+  increments an `erase_count` visible in `--state-file`.
+- Deterministic content: completion text = `"tok0 tok1 ..."` so body-preserved
+  relay tests (§8 invariant) can assert byte equality.
+
+## 3. `tests/integration/` — Scenario Suite
+
+Full pipeline (llmp binary as a subprocess, config via CLI only — exactly how users
+run it; also validates CLI end-to-end). The scenario suite is a **behavioral
+contract** (subprocess CLI + wire assertions) across llmp variants: the shared
+ticket-kernel suite (core §3) runs unchanged in both variants (fake clock);
+blocking-wrapper and transport tests are threaded-only.
+
+- `test_motivating_example`: 3 mockllama (jaguar slots=2 speed=2, taddy-1/2
+  slots=1 speed=1 — speeds modeled by `--speed` timing), scripted agents A–E
+  following the llmp-spec §7.1 trace, asserting placement via `X-LLMP-Backend`
+  + mockllama state files + `/stats` warm holders. **Pinned choreography**
+  (accelerated config `--session-ttl 30 --cache-reserve 30
+  --queue-timeout 5`): requests are held open via mockllama `--hold` / released
+  via a control endpoint, so in-flight vs finished states are explicit — B
+  stays in flight through step 8; E's decision asserts taddy-2 (fewer-active
+  tie-break); a second variant releases D first and asserts E → jaguar (the
+  §7.1 mechanism note). This is THE acceptance test for the product thesis.
+- `test_concurrency_sweep`: 12 clients × growing conversations vs jaguar-only
+  (slots=2): assert never >2 concurrent at backend (state file max_concurrent),
+  queue drains FIFO, no 5xx other than configured timeouts.
+- `test_failure_topology`: kill mockllama mid-stream (SIGKILL) → client sees
+  truncated stream, other conversations unaffected, `/stats` shows unhealthy +
+  last_error; restart mockllama → rejoined, traffic resumes. **Kill during
+  queue wait:** kill the backend a bound waiter is queued on → waiter receives
+  429 after its (short, configured) timeout, NOT a silent re-admission
+  (policy=wait semantics).
+- `test_shutdown`: SIGTERM with in-flight stream completes ≤ 30 s grace; queued
+  waiters get 503; process exits 0; ASan clean.
+- `test_smoke_bench` (M5, informational, non-gating): loopback llmp-vs-direct
+  overhead (p50/p99 per request) and SSE passthrough throughput, logged for v2
+  headroom tracking; asserts only a gross bound (p99 added overhead
+  < 5 ms via `test::latency` slack) to stay CI-quiet.
+- `test_console_output`: llmp subprocess stderr captured with
+  `--status-interval 0.2 --log-level debug`: status line appears with expected
+  backend summary while traffic flows (active/slots; t/s within ±20% of
+  mockllama's configured speed after the estimator's 2 s warm window),
+  dirty-only suppression when idle, `done` lines per request, `bind` reason
+  lines; `--no-request-log` variant; `--log-json` stderr lines parse as JSONL
+  with golden key sets and **replace** human lines (§9).
+- `test_backend_offline_cycle`: kill mockllama #2 (SIGKILL) mid-life → console
+  DOWN line ≤ 1 s (failure-driven via in-flight request), traffic avoids it,
+  its bindings vanish (`/stats` bind count drops, no warm penalty for it),
+  health probe count flat at the (accelerated `--offline-probe-interval 1`)
+  cadence; restart mockllama → UP line ≤ 2 s, rejoins candidates as cold, new
+  traffic rebinds; meanwhile conversations on other backends unaffected.
+- `test_wedged_backend` (probe-isolation, end-to-end): mockllama #2 `--fail-hang` (accepts
+  the TCP conn, never responds — probes neither refuse nor answer) with
+  accelerated `--probe-timeout 0.3 --health-interval 1`: #2 goes DOWN via
+  probe timeout; mockllama #1/#3 keep their probe cadence **within
+  tolerance** (`test::latency` slack on probe-count gaps from
+  `/control/state`); one `probe_iteration_overrun` WARN (not per-tick spam);
+  requests keep flowing to healthy backends; `/stats`
+  `oldest_lease_age_s`/`queued_oldest_age_s` move with held/queued load and
+  return to 0 when idle (§5.3).
+- `test_opencode_shape`: replay recorded OpenCode-style request bodies
+  (checked-in anonymized fixtures: multi-part content, tools arrays, assistant
+  prefill, tool_call turns, reasoning params) through llmp→mockllama —
+  parseable, digest-stable (same fixture twice → same binding), body preserved
+  per §8 invariant. (**Fixture capture starts day one** — anonymized real
+  OpenCode traffic feeds the `canonical_prompt` goldens during M1; M5 replays
+  the full corpus end-to-end.)
+
+## 4. Real-hardware Test Scripts (M5)
+
+`scripts/topology-llama.sh` — starts 3 local llama-server processes on this Mac
+(64 GB, Metal):
+
+```
+llama-server -m <Qwen3-4B.gguf> --port 18001 -np 2 -c 8192 --slots --metrics   # "jaguar"
+llama-server -m <same> --port 18002 -np 1 -c 4096 --slots                      # "taddy-1"
+llama-server -m <same> --port 18003 -np 1 -c 4096 --slots                      # "taddy-2"
+llmp --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0 \
+     --backend taddy-1=http://127.0.0.1:18002 --backend taddy-2=http://127.0.0.1:18003
+```
+
+- RAM budget: 3 × ~3 GB model + KV ≈ 12–15 GB — safe. Small model choice:
+  Qwen3-4B Q4_K_M or llama3.2-3B (fast Metal prefill for cache experiments).
+- `scripts/smoke-opencode.sh`: configures a `~/.config/opencode` provider entry
+  (`options.baseURL` → llmp) and drives 3 concurrent `opencode run` sessions with
+  growing prompts; human-observed acceptance: TTFT drops on 2nd turn, `/stats`
+  shows stable affinity, jaguar degradation matches §7.1 expectations.
+- These scripts are manual/dev-gated (not CI); results recorded in
+  `docs/acceptance-<date>.md`.
+
+## 5. Documentation Deliverables
+
+- `README.md`: what/why, build (both platforms), quickstart, full CLI reference
+  (generated from `--help`), `/stats` field guide, ssh-tunnel recipe for remote
+  servers, "how affinity works" explainer with the jaguar/taddy trace.
+- `docs/design.md`: condensed from this plan (data model diagram included).
+
+## 6. Definition of Done (v1 release gate)
+
+1. `scripts/ci.sh` green: clang + gcc presets, all unit + integration suites,
+   ASan/UBSan, `-Werror`.
+2. `test_motivating_example` passes; conformance suite green against a REAL
+   llama-server build (latest master) on the 3-instance local topology
+   (run once per release).
+3. OpenCode smoke (§4) passes with documented observations.
+4. No TODO/FIXME in `src/` except `// FUTURE:` items cross-referenced from
+   llmp-spec §12.
+
+## 7. Agent Brief
+
+You own `src/app/`, `tools/mockllama/`, `tests/integration/`, `scripts/`, docs.
+mockllama is the shared dependency of proxy/llamacpp integration tests — land it
+FIRST (it needs only `http` + `json`, so it can start at M2-end). Keep integration
+tests independent of real llama.cpp behavior; the conformance run against real
+servers is a release ritual, not a unit dependency.

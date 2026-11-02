@@ -1,0 +1,378 @@
+# Module — core
+
+Depends on: `util`, `json`, `status` (emitter interface only; llmp-spec §10). **Pure logic — no sockets, no threads started here, no
+`util::now()` calls** (clocks injected via `TimePoint now` parameters so every
+test runs on a fake clock). This module IS the product's brain.
+
+## 1. Public API (frozen signatures)
+
+### `<llmp/core/backend.hpp>`
+```cpp
+namespace llmp::core {
+using BackendId = uint32_t;
+enum class HealthState { Unknown, Healthy, Unhealthy };   // llmp-spec §7.4
+struct Backend {                    // fields guarded by Router::mtx_ (L3)
+  BackendId id; util::BackendOpt cfg;
+  int active = 0;
+  HealthState health = HealthState::Unknown;
+  util::TimePoint last_ok, last_used, down_since;
+  std::string last_error;
+  std::optional<std::string> warm_holder;   // session whose cache lives here
+  util::TimePoint warm_since;               // refreshed at admit AND release (§7.1)
+  bool healthy() const { return health == HealthState::Healthy; }
+};
+class BackendRegistry {             // built once from Options.backends
+ public:
+  explicit BackendRegistry(const util::Options&);
+  std::span<Backend* const> all();
+  Backend* by_name(std::string_view);
+  Backend* by_id(BackendId);
+  int total_slots() const;
+};
+}
+```
+
+### `<llmp/core/digest.hpp>`
+```cpp
+struct PromptDigest {               // see llmp-spec §5.2 + §6
+  std::string canonical;
+  util::Hash2 full;
+  std::vector<util::Hash2> chain;   // checkpoints at prefix_block boundaries
+  size_t depth() const;
+};
+// Builds digest from parsed request body + prefix_block size.
+PromptDigest make_digest(const json::Value& body, size_t prefix_block);
+std::string  session_id_for_digest(const PromptDigest&);  // "p<full.a hex>"
+```
+
+### `<llmp/core/session.hpp>`
+```cpp
+struct SessionKey {                    // home for the type referenced by
+  std::string id;                      // RouteRequest (standalone header);
+  // id always "p<full.a hex>" — derived, never client-declared (§6.4)
+};
+```
+
+### `<llmp/core/affinity.hpp>`
+```cpp
+struct Binding { std::string session_id; BackendId backend;
+                 util::Hash2 digest_full; std::vector<util::Hash2> chain;
+                 util::TimePoint last_seen; int refs = 0; };
+enum class EvictReason { Ttl, Lru, BackendDown };
+struct EvictNotice { std::string session_id; BackendId backend; EvictReason reason; };
+using EvictSink = std::function<void(EvictNotice)>;
+// Non-blocking contract (llmp-spec §5.5 C10): the app-injected sink pushes to
+// its own bounded queue; AffinityIndex may call it while holding its lock.
+
+class AffinityIndex {               // one lock inside (documented)
+ public:
+  struct Config { util::Duration session_ttl; size_t max_bindings; };
+  explicit AffinityIndex(Config, status::StatusSink* = nullptr,
+                         EvictSink = {});   // emits EvSessionBound/EvSessionEvicted;
+                                            // delivers every notice via EvictSink
+  void index(std::string_view session_id, const PromptDigest&, BackendId,
+             util::TimePoint now);            // bind or refresh deepest checkpoint
+  struct Hit { BackendId backend; std::string session_id; };
+  std::optional<Hit> resolve(const PromptDigest&, util::TimePoint now);
+      // deepest-hit rule + ambiguity resolution (llmp-spec §6.2)
+  void touch(std::string_view session_id, util::TimePoint);
+  void add_ref/drop_ref(std::string_view session_id);
+  void sweep(util::TimePoint now);            // TTL + LRU cap → EvictSink
+  void evict_backend(BackendId, util::TimePoint);
+      // reason BackendDown; called by Router on Healthy→Unhealthy (cache is gone);
+      // notices go to the same EvictSink — nothing is lost regardless of caller
+  size_t size() const;
+  // for /stats:
+  template <class Fn> void for_each(Fn&&) const;   // fn(const Binding&)
+};
+```
+
+### `<llmp/core/policy.hpp>`
+```cpp
+struct ScoredBackend { BackendId id; double score; };
+class SelectionPolicy {
+ public:
+  virtual ~SelectionPolicy() = default;
+  // Affinity target if resolvable (nullptr = none). Default impl uses index.
+  virtual BackendId affinity_target(const RouteRequest&) const = 0;
+  virtual double score(const Backend&, const RouteRequest&) const = 0;
+      // §7.1 formula; returns -1.0 for "not a candidate"
+};
+class StaticWeightPolicy : public SelectionPolicy {
+ public:
+  StaticWeightPolicy(const AffinityIndex&, const util::Options&);
+  ...
+};
+```
+
+### `<llmp/core/router.hpp>`
+```cpp
+struct RouteRequest { SessionKey session; const PromptDigest* digest;
+                      std::string_view model; util::TimePoint now;
+                      std::vector<BackendId> exclude; };  // retry blacklist (§7.3)
+enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
+// BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
+
+class Lease {                        // move-only RAII; ctor private (Router makes)
+ public:
+  Lease(Lease&&); Lease& operator=(Lease&&); ~Lease();
+  BackendId backend() const; Backend& backend_ref() const;
+};
+
+using TicketId = uint64_t;           // == the §7.2 ticket number
+// Completion fires EXACTLY ONCE per ticket with the final outcome; invoked
+// on the thread that caused the transition, AFTER the core lock (L3) is
+// released — AdmitFn must never run under L3 (it may re-enter Router).
+using AdmitFn = std::function<void(std::variant<Lease, Reject>)>;
+
+// Abort probe for the blocking wrapper — THREADED BUILD ONLY (llmp-spec
+// §5.2; consumed by router_wait.cpp; the poll variant cancels tickets from
+// events instead).
+using CancelFn = std::function<bool()>;
+
+class Router {          // ticket-first admission kernel (SHARED with the future
+                       // poll variant); owns wait queues; sole mutator of
+                       // Backend::active; kernel ops never block
+ public:
+  struct ResolutionSink { virtual void submit(std::function<void()>) = 0; };
+  Router(BackendRegistry&, AffinityIndex&, SelectionPolicy&, const util::Options&,
+         status::StatusSink* = nullptr, ResolutionSink* = nullptr);
+  // ResolutionSink = SHARED ctor surface (poll core.md §2): nullptr ⇒ AdmitFn
+  // fires inline at pass end on the causing thread (= the threaded law,
+  // §4.4); the poll build injects a shim submitting to reactor.post().
+  // Never blocks. Immediate Lease if admitted now; TicketId if queued (`done`
+  // fires later — the only outcome channel for queued tickets; QueueTimeout
+  // is ALWAYS a ticket outcome); immediate Reject ONLY for no-candidates-at-
+  // enqueue cases (NoHealthyBackend/Shutdown, plus BoundFull when policy
+  // Reject binds a full backend §7.2; done not called). Bound
+  // (affinity) tickets: per-backend FIFO, policy Wait|Spill|Reject per §7.2;
+  // unbound: single global FIFO, re-scored every pass. `timeout` is recorded
+  // on the ticket — nothing fires it by itself (see expire_ticket).
+  std::variant<Lease, TicketId, Reject> try_acquire(const RouteRequest&,
+                                                    util::Duration timeout,
+                                                    AdmitFn done);
+  // Timeout seam: resolves done(Reject::QueueTimeout) + EvQueueTimeout emit +
+  // EvQueue leave; no-op if the ticket is already resolved. Threaded build:
+  // called by acquire()'s slice loop when the deadline passes; shared tests
+  // drive it directly; poll build wires it to a reactor timer.
+  void expire_ticket(TicketId);
+  // Idempotent; resolves done(why) + EvQueue(depth-1); FIRST RESOLVER WINS,
+  // later resolution attempts are no-ops (§2 pass rule). Called from the
+  // CancelFn path (hangup/stop) and shutdown.
+  void cancel_ticket(TicketId, Reject why);
+  // Shutdown latch (both variants; app shutdown step ②): latches — new
+  // try_acquire returns at-enqueue Reject::Shutdown and every queued ticket
+  // is cancel_ticket(id, Shutdown). Idempotent.
+  void begin_shutdown();
+  // Blocking convenience — THREADED BUILD ONLY (separate TU `router_wait.cpp`;
+  // the poll build compiles the kernel without it): try_acquire, and if
+  // Ticket waits on a ticket-local condvar (L8, llmp-spec §4.4) in ≤ 250 ms
+  // slices evaluating `cancel` (CancelFn: stop ∨ client-hangup probe; true →
+  // cancel_ticket(id, Shutdown); hangup and stop share this outcome — proxy
+  // distinguishes via the sink probe if it cares). Returns the same variant
+  // the AdmitFn would have received.
+  std::variant<Lease, Reject> acquire(const RouteRequest&, util::Duration timeout,
+                                      const CancelFn& cancel);
+  void release(BackendId, util::TimePoint now);       // Lease dtor calls this
+  // Health state machine (llmp-spec §7.4): Unknown|Healthy|Unhealthy per backend,
+  // Unknown (pre-first-probe) is never a candidate. ok=false transitions
+  // immediately: evict bindings (AffinityIndex::evict_backend), clear warm_holder,
+  // emit EvBackendState + EvSessionEvicted(reason=BackendDown), and — policy Spill —
+  // immediately re-decide bound waiters; policy Wait keeps them queued.
+  void on_health(BackendId, bool ok, std::string err, util::TimePoint);
+  int queued_total() const;  int queued_for(BackendId) const;
+  // /stats snapshot (copies under lock):
+  struct BackendStats { util::BackendOpt cfg; int active, queued; bool healthy;
+                        std::string warm_holder, last_error;
+                        util::TimePoint last_used, down_since;
+                        double oldest_lease_age_s; };  // longest-held active
+                        // lease on this backend, 0 if none (llmp-spec §5.3;
+                        // Router records each lease's acquisition time)
+  std::vector<BackendStats> snapshot(util::TimePoint) const;
+  double queued_oldest_age(util::TimePoint) const;    // age of the head-of-queue
+                       // waiter, global (llmp-spec §5.3 totals
+                       // queued_oldest_age_s; pulled via C18)
+};
+```
+
+## 2. Behavior Notes (normative; tests pin every bullet)
+
+- Single `std::mutex mtx_` (L3). **The kernel never blocks**: `try_acquire`,
+  `release`, `on_health`, `cancel_ticket`, `expire_ticket` mutate ticket state
+  under L3 and return; the only waits are in the threaded `acquire()` wrapper
+  (ticket-local condvar L8, ≤ 250 ms slices, `CancelFn` evaluated each slice;
+  llmp-spec §4.4). **Admission-pass rule (kernel law, shared across
+  variants):** every wake source (lease release / health change / ticket
+  join/leave/expire/cancel) runs one pass under L3 that collects
+  admissions/cancellations into a local list; `AdmitFn` callbacks fire **only
+  after the pass completes and L3 is released** — never under L3 — on the
+  thread that caused the transition. A callback may re-enter `Router`
+  (a re-`try_acquire` gets a fresh, higher ticket — fairness preserved).
+  Each ticket resolves **exactly once**: first resolver
+  (`Lease`-admission / `cancel_ticket` / `expire_ticket`) wins; later
+  resolution attempts are no-ops and `AdmitFn` never fires twice or after
+  the Router's destruction. Pinned by `test_ticket_kernel_pass`.
+  Calls allowed while holding L3: `StatusSink::emit` (L4) and the `EvictSink`
+  push (L6) — declared orders only. Never touch I/O, logging, http types, or
+  `AdmitFn` under L3. Policy `score()` is called under L3 (pure by contract).
+- Kernel algorithm exactly as llmp-spec §7.1–§7.2 (expressed around tickets),
+  including:
+  - healthy filter; `active < slots` filter; **`exclude` filter (retry blacklist
+    — never a candidate, both at decision time and on every queue wake)**;
+  - warm penalty: `warm_holder.has_value() && warm_holder != session &&
+    now - warm_since <= cache_reserve` → `score *= warm_penalty`;
+  - `cache_reserve == 0` disables the penalty entirely;
+  - tie-break chain: fewer active → least `last_used` → lexicographic name
+    (deterministic in tests);
+  - binding hit whose backend is unhealthy: `Wait` waits (no silent spill), logs;
+  - `Spill` excludes the bound backend and falls into unbound scoring; **if
+    unbound scoring yields no candidate, the waiter lands in the global FIFO**
+    (not Reject);
+  - **one monotonic ticket counter across the global FIFO and all bound FIFOs**;
+    head-of-queue (no barging) checked per queue at admit;
+  - **bound waiters own their backend's releases**: on release at X, X's bound
+    head is admitted before unbound waiters may claim that slot (assert in
+    tests); bound queues only consume X's capacity, so the global FIFO cannot
+    starve;
+  - on admit: `active++`, `last_used = now`, `warm_holder = session_id`,
+    `warm_since = now`; **on release: `warm_holder = session`, `warm_since =
+    now` (cache-complete refresh, llmp-spec §7.1)** — Lease dtor calls `release`
+    exactly once and runs the admission pass; Router records each lease's
+    acquisition time (per-backend oldest feeds `BackendStats::
+    oldest_lease_age_s`, §5.3/C18);
+  - **`Reject::QueueTimeout` is always a ticket outcome**: `expire_ticket(id)`
+    resolves `done(Reject::QueueTimeout)` + `EvQueueTimeout` emit (never
+    returned directly by `try_acquire`); indefinite tickets end only via
+    `cancel_ticket` (stop/hangup) or `NoHealthyBackend` from the all-down
+    grace (reject only after all backends have been unhealthy continuously
+    ≥ one full health window, tracked via `last_ok`);
+  - waiter starvation impossible: head-of-queue blocks later arrivals from
+    jumping ahead (queue ticket numbers checked at admit).
+- `AffinityIndex.resolve` per §6.2: walk `chain` deepest→shallowest; first
+  checkpoint present in the map; among candidates prefer deepest own-chain;
+  still-tied → nullopt. Header sessions resolve without the index (never
+  consulted). `index()` on an existing session with a *shorter* digest (context
+  loss) REPLACES checkpoints (session re-pinned, stale deeper entries dropped).
+- `sweep`: TTL first (all expired), then LRU while `size() > max_bindings`;
+  skips bindings with `refs > 0` (they sweep next tick). Emits `EvictNotice` per
+  evicted binding; clears that backend's `warm_holder` if it matches
+  (done via a callback the Router registers — core-internal wiring, no I/O).
+- `evict_backend`: drops every binding on the backend immediately (refs
+  included — the backend is unreachable, in-flight leases end on their own via
+  upstream failure) with reason `BackendDown`; emits `EvSessionEvicted` per
+  binding.
+- Health state (llmp-spec §7.4) lives here (the poller in `llamacpp` only calls
+  `on_health`): start state Unknown; Unknown/Unhealthy are never candidates;
+  `on_health(id, true)` from Unknown → Healthy (first probe) with no binding
+  effects; from Unhealthy → Healthy (rejoin, cold backend, `down_since` cleared).
+  All-down rejection (§7.4) applies its grace window from the moment the LAST
+  healthy backend fell.
+- **Router event emissions** (via injected `StatusSink`, under L3 — §5.5 C9):
+  `EvQueue{backend|"" , depth}` on every ticket join (`try_acquire` returning
+  a `TicketId`) / leave (resolution by admit, cancel, or expire);
+  `EvQueueTimeout` when `expire_ticket` resolves a ticket (before its
+  `AdmitFn` fires with `Reject::QueueTimeout`); `EvAlert{all_backends_down}`
+  once on entering all-down; there is **no** recovery alert code — clearing
+  is implicit via `EvBackendState` (console shows transitions only);
+  `exclude`d backends are skipped as candidates without emitting events.
+- Determinism: with a fake clock and the same call sequence, decisions must be
+  bit-identical across runs (no unordered_map iteration influencing choices — use
+  map/flat containers where order matters).
+
+## 3. Acceptance Tests (BEFORE implementation)
+
+`tests/core/` with a shared `fake_clock` helper (advances only when told) and a
+`test harness` that builds a 3-backend registry (jaguar/taddy-1/taddy-2 per
+llmp-spec §7.1 example). The suite is split in two:
+
+**SHARED TICKET-KERNEL SUITE — declared normative for BOTH llmp variants
+(threaded + future poll): the shared ticket-kernel suite runs unchanged in
+both variants (fake clock), driving `try_acquire`/`cancel_ticket`/
+`expire_ticket` directly (00-infra shared-seam manifest).** No real threads,
+no wall clock — this is what "QueueTimeout at exact fake time" always meant,
+now literally implementable.
+
+- `test_ticket_kernel_lifecycle` — `AdmitFn` fires EXACTLY ONCE per ticket across
+  admit/cancel/expire interleavings; `cancel_ticket` is idempotent and the
+  **first resolver wins** (expire-after-admit and cancel-after-resolve are
+  no-ops); at-enqueue `Reject` (`NoHealthyBackend`/`Shutdown`/`BoundFull`
+  policy-reject) never calls `done` — `BoundFull` maps to 429 with
+  `Retry-After: 1` (`translate_reject`).
+- `test_ticket_kernel_pass` — pins both pass properties (§2 admission-pass
+  rule, llmp-spec §4.4): (a) all
+  `AdmitFn`s of one pass fire **after the pass completes** (callback sees the
+  fully-applied post-pass state; threaded build additionally asserts L3 is
+  not held at callback entry via `DEBUG_LOCK_ORDER`); (b) `cancel_ticket`
+  invoked from inside a callback, racing the pass, resolves exactly once.
+- `test_router_queue` — the former blocked-call scenarios, now ticket-driven
+  with identical assertions: bound-wait admitted exactly on release (FIFO
+  order across 2 waiters, recorded via `AdmitFn`); global FIFO for unbound
+  with re-scoring (first release goes to head-of-queue even if a later waiter
+  would score a better backend); **QueueTimeout at exact fake time** via
+  `expire_ticket`; indefinite + `cancel_ticket` → `Shutdown`; head-of-queue
+  ticket blocks barging; **bound-owns-its-releases: with an unbound
+  head-of-queue waiter and a bound waiter both waiting on X's only slot, the
+  bound waiter gets the release**; **spill-with-no-candidate lands in global
+  FIFO and is admitted on the next any-backend release**; **warm refresh on
+  release: after S releases X, warm_since(X)==release time and a different
+  session's score at now < warm_since+reserve is penalized**; **exclude list:
+  excluded backend never chosen even when it is the only candidate; wake with
+  exclude re-decides to second-best**.
+- `test_router_motivating`: **the full 8-step jaguar/taddy scenario** on a
+  fake clock with manual lease hold/release (every `try_acquire` returns an
+  immediate `Lease` — the trace never queues); asserts backend assignment at
+  each step and warm-holder transitions.
+- `test_router_motivating_cancel_hangup`: queued ticket cancelled via
+  `cancel_ticket` (the kernel-side drive of the hangup path) is removed and
+  the following waiter advances (no ticket hold). The `CancelFn →
+  cancel_ticket` composition itself is wrapper-suite territory (below).
+- `test_router_failover`: unhealthy exclusion; bound ticket on unhealthy
+  backend times out via `expire_ticket` (not spilled); reject-after-all-
+  unhealthy grace window delivered as `done(NoHealthyBackend)`; rejoin on
+  on_health(ok).
+- `test_health_states`: Unknown never a candidate (try_acquire →
+  NoHealthyBackend until first on_health(true)); Healthy→Unhealthy immediate
+  on on_health(false) incl. binding eviction (reason BackendDown),
+  warm_holder cleared, EvSessionEvicted + EvBackendState emitted; Spill
+  policy re-decides bound waiters on the down event; recovery re-admits as
+  cold (no warm penalty); down_since present in snapshot;
+  `oldest_lease_age_s`/`queued_oldest_age` advance on the fake clock with a
+  held lease / parked head-of-queue ticket (llmp-spec §5.3 gauges).
+- `test_lease`: move semantics, exactly-once release (double-release impossible
+  by construction — moved-from Lease is inert), release drives the admission
+  pass (a waiting ticket's `AdmitFn` fires with the freed slot).
+- `test_digest`, `test_affinity`, `test_policy`: unchanged pure-logic tests —
+  checkpoint chain depths; block-boundary alignment; sampling-param changes
+  don't change digest (delegates json module — integration check);
+  session_id stability; bind→resolve; deepest-hit wins (two sessions sharing
+  3 checkpoints diverge at 4th); ambiguity tie → nullopt; TTL expiry; LRU cap
+  eviction order; `index()` shorter-digest replacement; refs block eviction;
+  scoring table-driven — every case of §7.1 (warm penalty on/off,
+  cache_reserve=0, active degradation, unhealthy filter, slot-full filter,
+  all tie-break rules).
+
+**THREADED-ONLY WRAPPER SUITE** (blocking-wrapper and transport tests are
+threaded-only; not compiled in the poll build):
+
+- `test_acquire_wrapper` — `acquire` + `CancelFn` semantics: immediate-`Lease`
+  pass-through; deadline expiry surfaces as `QueueTimeout` (short **wall
+  clock** timeouts + `test::latency` slack — "exact time" assertions belong
+  to the shared fake-clock suite, never here); `CancelFn` flipping true
+  makes the wrapper call `cancel_ticket(id, Shutdown)` and return that
+  outcome; a release landing between slices is observed (ticket-local wake
+  has no lost wakeup); the resolved outcome equals what the ticket's
+  `AdmitFn` would have received.
+- `test_threading_smoke` (label `slow`): 8 threads × 100 acquire/release on 2
+  backends, fake work, assert active never exceeds slots, no deadlock within
+  watchdog 10 s, final state clean, every wrapper resolution exactly-once
+  under contention. (Real std::thread is allowed ONLY in this file.)
+
+## 4. Agent Brief
+
+You own `src/core/` and `tests/core/`. You may develop entirely in parallel with
+`http` (no dependency). Do NOT introduce I/O or threads in the kernel (except the
+one smoke test; the `acquire()` wait lives in `router_wait.cpp`, its own TU, so
+the shared kernel sources stay byte-shareable with the future poll variant —
+00-infra shared seams). Every behavior bullet above needs a test; when behavior is
+ambiguous, pick the interpretation that matches llmp-spec §7 prose and note it in
+the test name.

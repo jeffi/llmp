@@ -1,0 +1,181 @@
+# Module — llamacpp
+
+Depends on: `util`, `http`, `core`. Encapsulates everything llama.cpp-specific:
+health polling, model-list refresh, `/slots` monitoring, optional slot erase on
+eviction. Everything speaks plain HTTP via `http::Client` — no compile-time
+knowledge of llama beyond its documented REST surface.
+
+## 1. Verified llama.cpp Facts This Module Relies On
+
+(master branch, reviewed Oct 2026 — all confirmed against `tools/server/README.md`)
+
+- `GET /health` → 200 `{"status":"ok"}` once loaded; 503 `{"error":{...
+  "Loading model"...}}` while loading. `/health` needs no API key.
+- `GET /slots` (enabled by default since 2025; `--slots` can disable) → JSON array
+  of slots: `{id, state: idle|processing|processing-continuing|paused,
+  n_ctx, n_prompt, n_cache, n_predict, cache_prompt, ...}`; some slots include
+  `prompt_id`/`speculative`. With `-np 1` exactly one slot.
+- `POST /slots/{id}?action=erase` clears that slot's cache; `action=save|restore`
+  require `--slot-save-path` (we never use them). `--slots` disabled → 501.
+- `GET /v1/models` → `{"object":"list","data":[{"id":...,"object":"model",...}]}`.
+- Prompt caching on by default (`--cache-prompt`); slot selection by LCP prefix
+  similarity with `-sps` threshold; `--cache-ram` (8 GiB default) +
+  `--cache-idle-slots` move idle KV to a RAM cache with LRU. **llmp must never
+  assume it can pin a request to a specific slot** — routing at backend
+  granularity is the contract; llama.cpp's internal matching handles the rest.
+- No client identity: HTTP is stateless there; keep-alive connections are not
+  "sessions"; more distinct cached prompts than slots causes re-prefill cost,
+  never an error. This is why the motivating-example step-8 "cleanup" reduces to
+  llmp-side binding expiry (llmp-spec decision log #8).
+- Open bugs (#27148, #30961): RAM prompt cache can restore *wrong* conversation
+  content under concurrency — motivates `--erase-on-evict` existing at all.
+- SSE keepalive: llama.cpp sends `: ping` comment events every
+  `--sse-ping-interval` (default 30 s), which is why llmp's streaming read uses no
+  timeout (§8 of master spec).
+
+## 2. Public API (frozen signatures)
+
+### `<llmp/llamacpp/adapter.hpp>`
+```cpp
+namespace llmp::llamacpp {
+
+struct SlotInfo { int64_t id; std::string state;
+                  int64_t n_ctx=0, n_prompt=0, n_cache=0, n_predict=0;
+                  bool cache_prompt=false; std::string prompt_id; };
+
+class Adapter {                    // per-backend
+ public:
+  Adapter(BackendId, http::Client&, status::StatusSink* = nullptr,
+          util::LogLevel = util::LogLevel::Info);
+  // health + models (called by the health-poller thread): ALL control-plane
+  // calls in this module (health probe, model refresh, /slots read, erase)
+  // go through http::Client::probe / probe_post — a DEDICATED (non-pooled)
+  // connection with the ENTIRE transaction (connect + head + body) bounded
+  // by
+  // Config::probe_timeout (← --probe-timeout, default 5 s). They NEVER ride
+  // the keep-alive pool and NEVER inherit the 600 s non-stream REQUEST read
+  // timeout (that budget belongs to the proxy request path only; §8).
+  bool probe_health(util::TimePoint now, std::string& err);   // GET /health
+  std::optional<std::vector<std::string>> refresh_models(std::string& err);
+  // slots (observability + optional cleanup):
+  std::optional<std::vector<SlotInfo>> get_slots(std::string& err);   // 501 → nullopt, not an error state
+  // optional eviction cleanup (--erase-on-evict, default OFF):
+  // Erases slots that are (a) state=="idle" AND (b) show cached content —
+  // defined as (n_cache > 0 || n_prompt > 0); if BOTH fields are absent from
+  // the payload (schema drift), erase every idle slot (safe: a brand-new
+  // session never expects cached content, worst case is lost re-prefill).
+  // NEVER a processing/paused slot. On -np 1 the single idle slot is the
+  // evicted one by construction. `now` is injected (fake-clock testable
+  // debounce). Failures are reported via EvAlert{erase_failed} (never
+  // propagated to routing state).
+  int erase_idle_slots(std::string& err, util::TimePoint now);
+  // gauges (pulled by StatusModel, llmp-spec §5.5 C18):
+  uint64_t erase_count() const;    // successful erase actions
+  util::TimePoint last_erase() const;
+};
+
+class HealthPoller {               // drives probes for all backends on a ticker
+ public:
+  HealthPoller(std::vector<Adapter*>&, core::Router&, ModelRegistry&,
+               const util::Options&);
+  void tick(util::TimePoint now);  // called by the maintenance ticker thread;
+                                   // own class holds no thread (testability)
+                                   // — feeds Router::on_health (C14) and
+                                   // ModelRegistry::update (C15)
+  // Dual cadence (llmp-spec §7.4): Healthy backends probed every
+  // --health-interval (default 15 s); Unhealthy backends every
+  // --offline-probe-interval (default 60 s); all backends probed once
+  // immediately at startup (Unknown → Healthy/Unhealthy); --health-interval 0
+  // disables all probing (backends start Healthy).
+  // Probe isolation (normative): probes run SERIALLY on the poller thread,
+  // each on its own dedicated connection fully bounded by --probe-timeout —
+  // worst case, one wedged (TCP-accepting, non-responding) backend delays
+  // the NEXT backend's probe by ≤ probe-timeout, never by the 600 s request
+  // read timeout. If a full poller iteration (all due probes) exceeds
+  // --health-interval, emit EvAlert{probe_iteration_overrun} ONCE per
+  // down→overrun transition (console WARN; cleared when an iteration fits).
+};
+
+// Model registry for /v1/models aggregation (union of backends' model ids with
+// their aliases; first-seen backend wins for duplicate ids):
+class ModelRegistry {
+ public:
+  void update(BackendId, std::vector<std::string> model_ids);
+  json::Value oai_models_document() const;
+};
+}}
+```
+
+## 3. Behavior Notes
+
+- `probe_health` result feeds `Router::on_health` only — no other routing input.
+- **Probe budget:** every control-plane transaction (health probe, model
+  refresh — the ModelRegistry refresh budget is the same `--probe-timeout`
+  per backend — plus `/slots` reads and erases from the ticker) is bounded
+  end-to-end by `--probe-timeout` on a dedicated connection; a timeout is a
+  probe failure (backend → Unhealthy via `on_health(false)` for health
+  probes), not a transport bug. Probes are governed by `--probe-timeout`,
+  **not** by the 600 s non-stream REQUEST read timeout of the proxy path.
+- Flapping: any 200 → healthy immediately; failure → unhealthy immediately;
+  consecutive-failure counter exposed in `last_error` string ("3 consecutive").
+- `refresh_models` on startup and every `health_interval * 4`; failures keep the
+  previous document. `ModelRegistry` output is static-shaped per OpenAI spec
+  (`created` = llmp start epoch, `owned_by` = "llmp").
+- `erase_idle_slots` is invoked from the maintenance ticker via a queue of
+  `EvictNotice`s from `AffinityIndex::sweep` when `--erase-on-evict`; notices
+  with reason `BackendDown` are **skipped** (unreachable — no point). Debounced
+  per backend (at most once per `tick_interval`). If `/slots` returns 501, emit
+  `EvAlert{slots_unsupported}` once per backend and stop attempting (feature
+  unavailable).
+- The adapter must tolerate llama.cpp's `/slots` schema drift: unknown fields
+  ignored; missing fields default per struct above; `n_cache` absent → treat as
+  -1 (unknown) → still erase idle slots (idle+unknown-cache ⇒ erase is safe: the
+  request pipeline never expects cached content for a new session).
+- Control-plane traffic uses dedicated **non-pooled** `probe`/`probe_post`
+  conns (§2, bounded by `--probe-timeout`); only the request-path relay
+  (proxy → pooled `http::Client`) uses keep-alive pooling. Nothing in this
+  module's control plane rides the pool.
+
+## 4. Acceptance Tests (BEFORE implementation) — against `mockllama` or a fake Client
+
+`tests/llamacpp/` — prefer `mockllama` (see app-integration spec) once built;
+until then a scripted fake `http::Client` (interface seam is NOT introduced in
+http — instead test through mockllama on loopback).
+
+- `test_health`: ok → healthy; 503 loading → unhealthy + err contains "Loading";
+  conn refused → unhealthy "ConnectRefused"; recovery; consecutive counter text.
+- `test_models`: union across 3 backends; duplicate id first-wins; refresh failure
+  keeps stale doc; document shape matches OpenAI schema (field-by-field).
+- `test_slots_parse`: golden payloads (idle/processing/paused; with/without
+  prompt_id; extra unknown fields; empty array; non-array garbage → nullopt).
+- `test_erase`: policy matrix — never erases processing/paused; erases idle with
+  n_cache>0; 501 → warn-once + no retry; debounce timing on fake clock; erase
+  failure (500) → logged, routing unaffected.
+- `test_health_poller`: tick schedules probes for exactly `healthy-due` backends
+  per interval; no probe storm when 2 backends down.
+- `test_dual_cadence` (fake clock): healthy backends probed every
+  `--health-interval`; after a backend fails, its next probe is at
+  `--offline-probe-interval` (not the fast interval); probes stop while down
+  beyond the offline cadence; on recovery it returns to the fast cadence;
+  startup probes all Unknown backends once; `--health-interval 0` → zero probes.
+- `test_probe_isolation` (three mockllama, one wedged via `--fail-hang` —
+  accepts the TCP connection, never responds; accelerated `--probe-timeout
+  0.3 --health-interval 1`): the wedged backend's probe transaction returns
+  within probe-timeout + `test::latency` slack; **the other backends' probe
+  cadence is unaffected within tolerance** (`test::latency` slack on the
+  inter-probe gaps — the ≤ probe-timeout worst-case HOL bound holds); the
+  wedged backend goes Unhealthy on probe timeout; when an iteration's total
+  duration exceeds `--health-interval`, `EvAlert{probe_iteration_overrun}`
+  fires **once** per down→overrun transition (recording sink: exactly one
+  alert, no repeats while wedged, a new one only after a recovered→re-overrun
+  cycle).
+
+## 5. Agent Brief
+
+You own `src/llamacpp/` and `tests/llamacpp/`. Coordinate with the mockllama
+owner (app-integration) early — mockllama must implement the surface above
+(switchable flags: `--slots N`, `--fail-health`, `--no-slots-endpoint`,
+`--fail-hang` for the wedged-probe isolation test). Keep
+llama.cpp-specific knowledge inside this module only; core/proxy must stay
+llama-agnostic so other backends (vLLM etc.) can be added later by writing a
+sibling adapter.

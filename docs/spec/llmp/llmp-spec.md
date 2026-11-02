@@ -1,0 +1,980 @@
+# llmp Master Specification
+
+Status: draft for review. Version 0.1 (2026-10-31).
+
+## 1. Purpose
+
+llmp is a single-binary LLM proxy that sits between agents (OpenCode and similar
+OpenAI-API clients) and a set of heterogeneous llama.cpp servers, exposing one
+OpenAI-compatible endpoint. Its core value over general-purpose gateways (LiteLLM):
+
+- **Cache-affinity routing.** Keeps a conversation pinned to the backend that holds
+  its KV cache, exploiting llama.cpp prompt caching (`cache_prompt`, LCP slot
+  matching, `--cache-ram`, `--cache-idle-slots`).
+- **Capacity-aware admission.** Never sends more concurrent requests to a backend
+  than its `llama-server -np N` slot count; queues politely instead.
+- **Performance-weighted placement.** Static per-backend speed weights with a
+  concurrency-degradation model, so a fast server shared by 2 requests yields to an
+  idle slower one when rates are comparable.
+- **Zero dependencies, minimal footprint.** Static-linkable C++20, no TLS, no
+  Python, no runtime services. Network security (if any) is out of scope — ssh
+  tunnels are the assumed transport.
+
+**Target scale (normative).** Initially 1 operator; target ~20 users and up to
+~10 backends, worst-case concurrent streams in the low hundreds. v1 is
+explicitly **not** optimized for 1000s of concurrent connections —
+thread-per-connection plus a single core lock is the right shape at this
+scale; larger external deployments (1000s of connections) are tracked as the
+v2 driver (the sanctioned poll/reactor migration), not a v1 requirement.
+
+## 2. Non-Goals (v1)
+
+- TLS / HTTPS anywhere (assumes ssh tunnels or trusted LAN; plaintext HTTP).
+- Anthropic `/v1/messages`, embeddings, rerank, `/v1/responses` (design must not
+  preclude adding them).
+- Multi-model routing / model load-unload coordination (design keeps a `model`
+  string on every request/backend so it can be added later — see §12).
+- Automatic ssh tunnel management (future: subprocess management of `ssh -L`).
+- Robust reconnect with server-side response buffering (future — see §12).
+- OS status-bar integration, Prometheus metrics, web UI.
+- Authentication beyond a single static `--api-key` (or none).
+- CORS (llmp serves API clients, not browsers; no CORS headers emitted).
+- LAN/WAN exposure: default bind is 127.0.0.1 and remote use is **SSH-tunnel
+  only** (`ssh -L 8108:localhost:8108`), which also supplies transport
+  security — hence no TLS. `--api-key` is a convenience gate, not a security
+  boundary.
+- Log rotation with `--log-file` (append-only; external tooling assumed).
+- HTTP/2. HTTP/1.1 only.
+
+## 3. Supported Behavior Summary
+
+| Area | v1 behavior |
+|---|---|
+| Endpoints (client-facing) | `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, `GET /health`, `GET /stats` |
+| Streaming | SSE byte-for-byte relay, flush per chunk; client disconnect aborts upstream |
+| Identity | prefix-affinity digest lookup → new session; no client-declared identity (§6.4) |
+| Full capacity | FIFO queue; `--queue-timeout SEC\|inf`; HTTP 429 on timeout |
+| Backend failure | Retry on a different backend if zero response bytes sent; else stream error |
+| Health | Failure-driven + polling. Unhealthy backends excluded from routing **immediately**; offline backends re-probed every `--offline-probe-interval` (60 s); their affinity bindings are evicted (cache is gone) |
+| Console status | Event lines (backend up/down, request done, queue timeouts) + periodic status line (`--status-interval` 10 s): per-backend health, active/slots, per-connection t/s, queue depth, binding count |
+| Status architecture | All observability flows through the `status` module event bus (MVC): Model = `StatusModel`, Views = console, `--log-json` JSONL stream, `/stats` renderer; a future interactive dashboard is just another View |
+| Model field | Passed through unmodified; recorded per request/backend (multi-model future) |
+| Auth | Optional `--api-key` (repeatable), `Authorization: Bearer` check on all except `/health` |
+
+## 4. Architecture
+
+### 4.1 Layering
+
+```
+            client (agent)
+                 │  HTTP/1.1 (plaintext, keep-alive)
+        ┌────────▼─────────┐
+        │      http        │  transport: Server (thread-per-conn), Client (pool)
+        ├──────────────────┤
+        │     proxy        │  pipeline: routes, auth, digest, relay, retry   ← thin
+        ├────────┬─────────┤
+        │  core  │ llamacpp│  core: decisions (pure) — llamacpp: backend smarts
+        ├────────┴─────────┤
+        │ status json util │  infrastructure (status = event bus, §5.4)
+        └──────────────────┘
+```
+
+Rules:
+- `core` contains **all routing/state logic and zero I/O** — no sockets, no threads
+  started, no clocks read directly (time is passed in). This makes it deterministically
+  unit-testable and it is the heart of the product.
+- `proxy` is orchestration only; business rules live in `core`.
+- No module includes from a higher layer; `app` is the only place that wires things.
+
+### 4.2 Processes and threads
+
+Single process. Threads:
+
+| Thread | Count | Role |
+|---|---|---|
+| accept loop | 1 | `http::Server::serve` |
+| connection workers | 1 per client conn, cap `--max-clients` | run the proxy pipeline; block in queue if needed |
+| health poller | 1 | polls backend `/health` + `/v1/models` refresh — serially, each probe on a dedicated connection fully bounded by `--probe-timeout` (one wedged backend cannot starve the others' cadence; llamacpp §2) |
+| maintenance ticker | 1 | TTL/LRU eviction, idle-connection reaping, runs on `--tick-interval` |
+| status views | 1 | consumes `StatusModel` events on its own thread; renders console status lines + JSONL (future dashboard slots in here; blocking stderr never stalls workers) |
+
+Shared mutable state (backend registry, affinity index, wait queues —
+ticket records; §7.2) is guarded by the **single core lock L3** (§4.4). The
+kernel itself never blocks; the only waits are inside the blocking `acquire()`
+wrapper, each on its own ticket-local condvar (§4.4). At target scale
+(~20 users, streams in the low hundreds) contention is irrelevant; one lock
+eliminates an entire class of ordering bugs. The proxy hot path holds L3 only
+for routing decisions and index updates — never across socket I/O, and never
+while an `AdmitFn` runs.
+
+### 4.3 Request lifecycle
+
+```
+1  read request (http::Server worker)
+2  path route; auth check
+3  parse JSON body → PromptDigest (canonical text + checkpoint hash chain)
+4  resolve SessionKey: digest lookup (deepest hit) → new id if none
+5  Router::acquire(request, queueTimeout, cancel) → Lease  [blocking wrapper over
+   the ticket kernel; parks on a ticket-local condvar in the FIFO queue if full]
+6  AffinityIndex::index(session, digest, backend)      [bind/rebind at admit time]
+7  http::Client::post_stream(backend, raw body bytes)  [keep-alive pooled]
+8  relay response: SSE events flushed as received; count events, time first byte
+9  on finish: Lease release → notify queue waiters; refresh binding last_seen;
+   emit EvRequestDone (feeds StatusModel → console line, /stats ring, JSONL)
+   (on connect-failure before response head: release, blacklist that backend for
+    this attempt, go back to 5 excluding it — up to --retries)
+```
+
+Invariant: raw request/response bytes are relayed **unmodified**. JSON is parsed for
+*inspection only* (session key, model name, stats). This avoids reserialization
+fidelity bugs and keeps llmp transparent.
+
+### 4.4 Concurrency contract (normative)
+
+Every thread, lock, and wake path is enumerated here. **A patch that adds a
+thread or a lock must amend this section first** (review checklist item).
+
+#### Thread inventory & shutdown join order
+
+| # | Thread | Owned/started by | Shutdown join |
+|---|---|---|---|
+| T1 | main → accept loop | `app` | 1st: `Server::stop()` then join |
+| T2× | connection workers | `http::Server` bounded pool | 2nd: drain window ≤ 30 s, then cancel-flag + unblock |
+| T3 | maintenance ticker | `app` | 3rd |
+| T4 | health poller | `app` (co-located with ticker acceptable; then T3/T4 join as one) | 4th |
+| T5 | status views | `status::ViewThread` | 5th — last, so it can log the shutdown itself |
+
+All threads owned and joinable; `detach()` prohibited. Shutdown sequence:
+set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
+
+#### Lock inventory
+
+| # | Lock | Protects | Nesting |
+|---|---|---|---|
+| L1 | `http::Server::conns_mtx_` | conn count/registry, listen fd state | **leaf** |
+| L2 | `http::Client::pool_mtx_` (per backend) | free/busy conn lists | **leaf** — socket fd ops (read/write/close) happen only while the fd is *checked out* by the calling thread, never under L2 |
+| L3 | `core::Router::mtx_` ("core lock") | BackendRegistry mutable state, **AffinityIndex (bindings, checkpoint map, tickets — the index shares L3; core has exactly ONE mutex)**, wait queues (ticket records), health state machine | may acquire **L4** (event emit) and **L6** (EvictSink push). Never L1/L2/L7/L8, never socket I/O, never blocking log writes, **never an `AdmitFn` callback** (fired after the pass completes and L3 is released — §7.2/core §2) |
+| L8 | `TicketWait::mtx` (one per blocked `acquire()`, caller-owned) | the blocked wrapper's resolved-outcome slot + its condvar | **leaf** — taken only by the wrapper (wait loop) and by the ticket's resolution firing *after L3 is released*; never held across any Router/http/logging call; created/destroyed by the waiting thread only |
+| L4 | `status::StatusModel::mtx_` | model state; notify of view condvar | **leaf** |
+| L5 | `util` logger internal | stderr/file serialization | **leaf** |
+| L6 | app EvictSink queue `mtx_` | bounded notice deque (cap 256) | push-side callable from under L3; overflow alert **L6 → L4**; otherwise leaf |
+| L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
+
+**Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
+(L1, L2, L4, L5, L7, L8) are never held while acquiring anything else; legal
+nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
+(including L3): the kernel's resolution path releases L3 *first*, then takes
+the ticket's L8 to store the outcome and notify. Consequences, pinned by
+tests:
+
+- Core emits events synchronously while holding L3 (bind/evict/backend-down) —
+  allowed, matches the order.
+- `StatusModel::snapshot()` must call its pull-gauges callbacks (L1, L3)
+  **before** acquiring L4 and merge results after. Holding L4 across a gauge
+  pull inverts the order → AB-BA deadlock against emit; regression test
+  `test_snapshot_vs_emit_deadlock` (status module) hammers snapshot() and emit()
+  from two threads under TSan with L4-hold assertions.
+- Code must not call `http::Client`/`Server` methods, `util::log`, or any view
+  code while holding L3 — emit to L4 is the *only* re-entrant call from core.
+- **`AdmitFn` never runs under L3** (kernel law, shared with the poll variant):
+  during an admission pass (lease release / health change / ticket expire or
+  cancel) the kernel collects admissions/cancellations into a local list and
+  fires the callbacks only after the pass completes and L3 is released. A
+  callback may re-enter `Router` (fresh, higher ticket number — fairness
+  preserved). A `cancel_ticket` racing within the pass resolves the ticket
+  exactly once: first resolver wins, later resolution is a no-op. Pinned by
+  `test_ticket_kernel_pass` (core; `DEBUG_LOCK_ORDER` additionally
+  asserts L3 is not held at callback entry).
+
+#### Wait/wake protocol (ticket kernel + blocking wrapper)
+
+- The kernel (`try_acquire`/`release`/`on_health`/`cancel_ticket`/
+  `expire_ticket`) **never blocks and never waits** — it mutates ticket state
+  under L3 and resolves tickets (§7.2). All waiting lives in the threaded
+  build's blocking `acquire()` convenience wrapper: after `try_acquire`
+  returns a `TicketId`, it waits on that ticket's **ticket-local condvar**
+  (L8) in `wait_for` slices of **≤ 250 ms**, evaluating the `CancelFn`
+  (stop ∨ hangup probe) each slice — bounded slices let waiters re-check the
+  stop flag without inventing a signal→condvar injection path; `CancelFn`
+  true → `cancel_ticket(id, Shutdown)` resolves the ticket. A passed ticket
+  deadline is resolved via `expire_ticket` from the same loop. (Worst-case
+  shutdown latency contribution: 250 ms; acceptable.)
+- Resolution firing (wake sources: `Lease` release, `on_health` transitions,
+  ticket join/leave, `cancel_ticket`/`expire_ticket`): the kernel runs one
+  admission pass under L3, collecting resolutions, then — **after releasing
+  L3** — invokes each ticket's `AdmitFn` exactly once and wakes any wrapper
+  parked on that ticket (store outcome under L8, `notify_one`). No notify is
+  ever issued under L3; no lost wakeups (the outcome slot is set before
+  notify, and the wrapper re-reads it every slice).
+- The ticket counter and FIFO order live under L3; head-of-queue (no barging)
+  is checked inside the kernel's admission predicate, so every pass
+  re-evaluates fairness.
+- `Lease::~Lease()` is `noexcept`: takes L3, `active--`, runs the admission
+  pass, fires collected resolutions after L3 release; safe to run on any
+  thread including exception unwinding; moved-from Lease is inert.
+
+#### Atomics (whitelist — no others permitted)
+
+- `util::stop_requested` — `std::atomic<bool>`, written from the async-signal
+  handler (store + single `write()` to a self-pipe; accept loop and tickers use
+  the pipe/poll-timeout to wake). Read by workers at defined checkpoints.
+- Per-request `cancel_flag` — `std::atomic<bool>`, owned by the request worker;
+  in practice same-thread (client-gone is detected inside the worker's own
+  chunk callback) but atomic because it crosses the `http::Client` API
+  boundary. No other cross-thread atomics, no double-checked locking, no
+  relaxed flags guarding structured data — anything else shared goes behind
+  L1–L8.
+
+#### Data-race hygiene
+
+- Never read core state (Backend fields, bindings, queue depths) outside L3 —
+  including for logging; use `Router::snapshot()`/`StatusModel`.
+- Socket fd ownership: exactly one thread at a time (checkout/release under L2);
+  mid-stream failure ⇒ fd closed by owner, never returned to pool.
+- `StatusModel` applies events synchronously under L4; state is a converging
+  snapshot store, not an ordered event log — no cross-source ordering guarantee
+  is relied upon anywhere.
+- `StatusSink::emit()` from a worker must never block on view rendering:
+  rendering happens only on T5; L4 holds are copy-in/copy-out short.
+
+#### Verification
+
+- **TSan** has its own CMake preset (incompatible with ASan — separate build;
+  see 00-infra). `scripts/ci.sh --tsan` runs: `core::test_threading_smoke`,
+  `status::test_view_thread` + deadlock test, `http::test_soak_smoke`, plus
+  integration `test_concurrency_sweep`, each under a 10 s deadlock watchdog.
+- ASan/UBSan preset runs the same suites for memory/UB.
+- `test_threading_smoke` additionally asserts lock-order instrumentation in a
+  debug build: a `DEBUG_LOCK_ORDER` variant of L3/L4 acquire records
+  held-sets and aborts on order violation (cheap, test-only).
+
+## 5. Data Model (cross-module contracts)
+
+All shared types live in `core` unless noted. Naming: `snake_case` members,
+`PascalCase` types, `llmp::<module>` namespaces. All timestamps are
+`std::chrono::steady_clock::time_point` (`util::TimePoint`); wall-clock only in
+logs/stats output.
+
+### 5.1 Configuration (plain data; §10 CLI maps 1:1)
+
+```cpp
+// util — the ONLY configuration representation in the system.
+struct BackendOpt {
+  std::string name;              // "jaguar"
+  std::string host;              // parsed from URL (v1: http only)
+  uint16_t    port;
+  int         slots = 1;         // mirrors llama-server -np
+  double      speed = 1.0;       // relative tok/s weight
+  std::string model;             // optional; informational in v1
+};
+
+struct Options {                 // default-constructible; every field defaulted
+  std::string listen_host = "127.0.0.1";
+  uint16_t    listen_port = 8108;
+  std::vector<BackendOpt> backends;
+  Duration queue_timeout   = 120s;      // Duration supports INDEFINITE sentinel
+  BoundFullPolicy bound_full_policy = BoundFullPolicy::Wait;  // Wait|Spill|Reject
+  Duration cache_reserve   = 600s;      // keep freed backend reserved for last session
+  Duration session_ttl     = 1800s;     // binding lifetime without a hit
+  size_t   max_bindings    = 1024;      // LRU cap on affinity bindings
+  size_t   prefix_block    = 1024;      // bytes per affinity checkpoint block
+  double   warm_penalty    = 0.25;      // multiplier for warm-for-other-session backend
+  bool     warm_penalty_enabled = true;
+  int      retries         = 2;         // attempts total on connect-failure-before-head
+  Duration health_interval = 15s;       // healthy-backends probe; 0 disables all
+  Duration offline_probe_interval = 60s; // unhealthy-backends re-probe cadence
+  Duration probe_timeout = 5s;          // bounds the ENTIRE probe transaction
+                                        // (connect + head + body) per probe per
+                                        // backend, on a dedicated non-pooled
+                                        // connection (llamacpp §2, §8)
+  Duration idle_conn_reap  = 120s;
+  Duration tick_interval   = 1s;
+  bool     erase_on_evict  = false;
+  size_t   max_body_bytes  = 64ull << 20;
+  int      max_clients     = 128;
+  std::vector<std::string> api_keys;    // empty = no auth
+  LogLevel log_level = LogLevel::Info;
+  std::string log_file;                 // empty = stderr
+  bool     log_json = false;
+  Duration status_interval = 10s;       // console status line; 0 disables
+  bool     request_log = true;          // --no-request-log suppresses done lines
+  bool     send_backend_header = true;  // --no-backend-header opt-out (§8)
+  Duration client_idle_timeout = 3600s; // server-side keep-alive idle (§8)
+  Duration connect_timeout     = 5s;    // client-side (§8)
+};
+```
+
+All `Duration` values accept **fractional seconds** on the CLI (`0.2`, `1.5s`,
+`5m`, `120`, `inf`) — required for accelerated integration tests (§7.1 trace).
+
+The CLI parser (`util`) is the only v1 writer of `Options`; a future `--config`
+JSON loader writes the same struct. Precedence rule (documented for the future):
+CLI > file > default. No module ever reads argv or a file directly.
+
+### 5.2 Core domain types (core)
+
+**Authoritativeness rule:** the frozen public headers in the module specs
+(`modules/core.md`, `modules/status.md`, `modules/http.md`, …) are the contract;
+this section is a readable sketch. Where they differ, the module header wins and
+this section must be corrected in the same review (a `DEBUG`-level review
+checklist item, not a silent divergence).
+
+```cpp
+using BackendId = uint32_t;
+
+// Mutable runtime state; every field guarded by the single core lock L3
+// (§4.4). AffinityIndex state shares this same lock — there is exactly one
+// mutex in core.
+struct Backend {
+  BackendId     id;
+  BackendOpt    cfg;                    // immutable copy of static config
+  int           active = 0;             // leases held (0..cfg.slots)
+  HealthState   health = HealthState::Unknown;   // §7.4
+  TimePoint     last_ok, last_used, down_since;
+  std::string   last_error;
+  // affinity-relevant:
+  std::optional<std::string> warm_holder; // session_id whose cache we believe is here
+  TimePoint     warm_since;               // refreshed at LEASE RELEASE (§7.1)
+};
+
+struct PromptDigest {          // PRODUCED BY CORE via make_digest(); proxy and
+                               // status consume it read-only (§5.5 ownership)
+  std::string canonical;       // canonical cache-affecting text (§6.1)
+  util::Hash2 full;            // 128-bit (§6.2)
+  std::vector<util::Hash2> chain;  // chain[i] = H2(canonical[0..(i+1)*block])
+  size_t  depth() const;       // chain.size()
+};
+
+// Header home: <llmp/core/session.hpp> (standalone-compilable, §00-infra)
+struct SessionKey {
+  std::string id;                       // always "p<full.a hex>" — derived,
+  // no client-declared identity of any kind (§6.4)
+};
+
+struct Binding {                          // owned by AffinityIndex
+  std::string session_id;
+  BackendId   backend;
+  util::Hash2 digest_full;                // most recent full hash bound here
+  std::vector<util::Hash2> chain;         // checkpoints known for this session
+  TimePoint   last_seen;                  // refreshed on hit AND on finish
+  int         refs = 0;                   // in-flight leases
+};
+
+struct RouteRequest {
+  SessionKey           session;
+  const PromptDigest*  digest;            // never null for chat/completions
+  std::string_view     model;             // passthrough + future routing key
+  TimePoint            now;               // injected clock
+  std::vector<BackendId> exclude;         // attempted backends (retry §7.3)
+};
+
+enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
+// BoundFull: --bound-full-policy reject with the bound backend full — an
+// at-enqueue rejection (§7.2); maps to 429 like QueueTimeout.
+// (client-cap rejection lives in http::Server as an immediate 503; it is NOT a
+//  Router outcome.)
+
+// Abort probe, evaluated by the blocking wrapper every wait slice (§4.4,
+// §7.2). Proxy composes stop_requested ∨ Sink::probe_hangup(); core itself
+// performs no I/O. Threaded build only (the poll variant cancels tickets
+// from events instead).
+using CancelFn = std::function<bool()>;
+
+// RAII capacity reservation. Destroying releases one slot on `backend` and
+// runs the kernel's admission pass. Move-only; noexcept dtor.
+class Lease {
+ public:
+  BackendId backend() const;
+  ~Lease();
+  // ...
+};
+
+using TicketId = uint64_t;   // == the §7.2 ticket number
+// Completion fires EXACTLY ONCE per ticket with the final outcome; invoked
+// on the thread that caused the transition, AFTER the core lock (L3) is
+// released — AdmitFn must never run under L3 (it may re-enter Router).
+using AdmitFn = std::function<void(std::variant<Lease, Reject>)>;
+
+class Router {   // ticket-first admission kernel; owns wait queues; sole
+                 // mutator of Backend::active; kernel operations never block
+ public:
+  // Never blocks. Immediate Lease if admitted now; TicketId if queued (`done`
+  // fires later — the only outcome channel for queued tickets, and
+  // QueueTimeout is ALWAYS a ticket outcome); immediate Reject ONLY for
+  // no-candidates-at-enqueue cases (NoHealthyBackend/Shutdown, plus
+  // BoundFull for policy Reject per §7.2; `done` is not
+  // called). `timeout` is recorded on the ticket; nothing fires it by itself
+  // — see expire_ticket.
+  std::variant<Lease, TicketId, Reject> try_acquire(const RouteRequest&,
+                                                    Duration timeout,
+                                                    AdmitFn done);
+  // Timeout seam: resolves the ticket's done with Reject::QueueTimeout (+
+  // EvQueueTimeout + EvQueue leave); no-op if already resolved. The threaded
+  // acquire() wrapper calls it from its slice loop when the deadline passes;
+  // shared tests drive it directly; the poll build wires it to a timer.
+  void expire_ticket(TicketId);
+  // Idempotent; resolves done(why) + EvQueue(depth-1); first resolver wins,
+  // later resolution attempts are no-ops (§4.4 pass rule; core.md §2).
+  // Called from the CancelFn path
+  // (hangup/stop) and shutdown.
+  void cancel_ticket(TicketId, Reject why);
+  // Blocking convenience (THREADED BUILD ONLY, separate TU — the poll build
+  // compiles the kernel without it): try_acquire; if Ticket, waits on a
+  // ticket-local condvar in ≤ 250 ms slices evaluating `cancel`; returns the
+  // same variant the AdmitFn would have received. cancel_ticket() from the
+  // CancelFn path resolves it (§4.4).
+  std::variant<Lease, Reject> acquire(const RouteRequest&, Duration timeout,
+                                      const CancelFn& cancel);
+  void release(BackendId, TimePoint now);   // Lease dtor calls this
+  void on_health(BackendId, bool ok, std::string err, TimePoint now);
+  // TTL/LRU sweeping lives on AffinityIndex (void; notices via EvictSink, §5.5
+  // C10) — Router exposes no sweep.
+};
+
+enum class EvictReason { Ttl, Lru, BackendDown };
+struct EvictNotice { std::string session_id; BackendId backend; EvictReason reason; };
+```
+
+### 5.3 Stats & observability model (data in `status::StatusModel`, §5.4; rendered by `status::render_stats`)
+
+```cpp
+struct RequestRecord {  // kept in a fixed-size ring per backend (default 256)
+  TimePoint t_start, t_head, t_first_token, t_end;
+  std::string session_id;    // truncated
+  uint64_t req_bytes, resp_bytes;
+  uint64_t sse_events;       // approximates streamed tokens
+  int      status;
+  bool     client_aborted, upstream_failed;
+  BackendId backend;
+  // Derived (computed at /stats time, not stored): est_tok_per_s =
+  //   sse_events / (t_end - t_first_token)  → feeds future measured-routing policy
+};
+```
+
+`GET /stats` renders JSON — **pinned field list** (`test_render_stats` asserts
+exactly this; the pinned list is shared across llmp variants — identical
+golden in the threaded and future poll builds): per-backend
+`{name, url, slots, active, queued, healthy, warm_holder, last_error,
+down_since, tps_now, tok_per_s_ewma, erase_count, oldest_lease_age_s}`
+(`tps_now` = sum of live-request estimates; `tok_per_s_ewma` = EWMA over
+completed `RequestRecord`s; feeds future measured routing;
+`oldest_lease_age_s` = age in seconds of the longest-held active lease on
+that backend, 0 when `active == 0` — wedged-request visibility, pure gauge,
+no EvAlert) + totals `{bindings, queue_depth, requests_in_flight,
+clients_active, queued_oldest_age_s}` (`queued_oldest_age_s` = age in
+seconds of the head-of-queue waiter, 0 when `queue_depth == 0`) + `recent`
+RequestRecord list (bounded) + `bindings_view` (capped, status.md §2). This
+doubles as the debugging surface and the data feed for future measured routing
+and status-bar UI.
+
+### 5.4 Status event model (status module — MVC)
+
+All status reporting goes through one event bus so the console (v1), `--log-json`
+JSONL (v1), `/stats` (v1), and a future interactive dashboard / menu-bar app are
+all just Views over the same Model:
+
+```cpp
+using StatusEvent = std::variant<
+  EvBackendState,    // {name, healthy, detail}
+  EvRequestStart,    // {session, backend, kind, stream, req_bytes} — per attempt
+  EvRequestProgress, // {session, backend, tokens}      (throttled ≥1 s/request)
+  EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags}
+  EvQueue,           // {backend|""=global, depth}      (join/leave, from Router)
+  EvQueueTimeout,    // {session, backend|"", waited}   (429 path, from Router)
+  EvAlert,           // {code, severity, detail}  one-shot runtime anomalies:
+                     //  all_backends_down, erase_failed, slots_unsupported,
+                     //  evict_queue_overflow, probe_iteration_overrun
+                     //  (from Router/adapters/ticker/HealthPoller)
+  EvSessionBound,    // {session, backend, reason: prefix|load|spill}
+  EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
+class StatusSink { virtual void emit(const StatusEvent&) = 0; };  // non-blocking
+class StatusModel : public StatusSink { Snapshot snapshot(TimePoint) const; };
+class View { virtual void render(TimePoint, StatusModel&) = 0; };  // own thread
+```
+
+Emitters: `core` (backend state, queue, bind/evict), `proxy` (request lifecycle),
+`llamacpp`/ticker (`EvAlert` anomalies; health outcomes via core). Console
+rendering format is pinned in `modules/status.md` §3. t/s figures are
+approximations (SSE-event-rate window for live requests; prefers llama.cpp's
+`timings.predicted_per_second` when the response carries it).
+
+The `EvAlert` **code list is a shared enum across llmp variants**. This set
+produces the five codes above; the poll (v2) variant additionally produces
+`loop_exception`, `loop_stall`, and `bp_stall` — reactor mechanics that only
+exist there, defined in that spec set and deliberately not here.
+
+Boundary rule reconciling "everything through the bus": **events carry facts and
+state changes** (requests, backends, sessions, alerts); **`util::log` carries
+process lifecycle and programmer-facing diagnostics** (startup banner, config
+errors, internal debug chatter). Module code must not render user-facing status
+state directly to console/JSON.
+
+### 5.5 Inter-module communication matrix (the contract checklist)
+
+Every cross-module call channel. New channels require amending this table
+(review checklist, same as §4.4).
+
+| # | Producer → Consumer | API / channel | Payload | Trigger | Locks |
+|---|---|---|---|---|---|
+| C1 | accept→worker (http) | `Server::Handler(req&&, Sink&)` | parsed request + streaming sink | request arrival | L1 |
+| C2 | proxy → core | `make_digest`, `AffinityIndex::resolve` | body JSON → digest; digest → hit | per request | L3 |
+| C3 | proxy → core | `Router::acquire(RouteRequest{exclude}, timeout, CancelFn)` — blocking wrapper over `try_acquire(…, timeout, AdmitFn)`; wrapper resolves its ticket via `cancel_ticket`/`expire_ticket` | session, digest, model, excludes | per request + each retry | L3 for kernel ops (wrapper blocks on ticket-local L8 in ≤ 250 ms slices; hangup probes ≤ 4/s/waiter; `AdmitFn` fires after L3 release) |
+| C4 | proxy → core | `Lease` (RAII), `.backend_ref()`; ticket resolution `cancel_ticket(TicketId, why)` (hangup/stop) — proxy's only kernel mutation outside acquire/release | placement decision; release on dtor; ticket abandon | admit / request end / queued-hangup | L3 (release runs the admission pass) |
+| C5 | proxy → core | `AffinityIndex::index / touch / add_ref / drop_ref` | session, digest, backend | admit, finish | L3 |
+| C6 | proxy → http | `Client::post_stream(path, headers, raw body, chunk_cb, cancel)` | raw bytes out, head + chunks back | per forward/attempt | L2 (checkout only) |
+| C7 | http → proxy | `SseObserver::on_event(data_payload)`, `done_seen` | raw `data:` payloads (observation) | streamed chunks | none (worker-local) |
+| C7b | proxy → json | parse final SSE `data:` payload / buffered body for `usage` + `timings.predicted_per_second` | tps/usage resolution (proxy OWNS this parse) | stream end | none (worker-local) |
+| C8 | proxy → status | `emit(EvRequestStart/Progress/Done)` | lifecycle facts (Start per attempt, Done once) | steps 6/8/9 | L3-free → L4 |
+| C9 | core → status | `emit(EvBackendState/EvQueue/EvQueueTimeout/EvSessionBound/EvSessionEvicted)` | state facts | transitions, queue join/leave, timeout | L3 → L4 |
+| C10 | core → app → llamacpp | **`EvictSink`** (`std::function<void(EvictNotice)>`, non-blocking) injected into `AffinityIndex` by app; app-owned bounded queue (cap 256, drop-oldest + `EvAlert(evict_queue_overflow)`), drained by T3 ticker | {session, backend, reason} | `sweep()` TTL/LRU and `evict_backend()` (backend death) both deliver here | L3 → **L6** (sink queue); overflow alert L6 → L4 |
+| C11 | ticker → llamacpp | `Adapter::erase_idle_slots(err, now)` (skips `BackendDown` notices) | erase actions | `--erase-on-evict`, debounced on injected clock | L2 |
+| C12 | ticker → core | `AffinityIndex::sweep(now)` | triggers C9 + C10 | every `--tick-interval` | L3 |
+| C13 | poller → llamacpp | `Adapter::probe_health`, `refresh_models` (dedicated non-pooled conns, whole transaction bounded by `--probe-timeout`) | health bool+err; model ids | dual cadence (§ llamacpp §2) | none (bypasses L2 pool; own fd, poller-thread-local) |
+| C14 | poller → core | `Router::on_health(id, ok, err, now)` | outcome → state machine + C9 + C10 | every probe result | L3 |
+| C15 | poller → llamacpp | `ModelRegistry::update(id, model_ids)` | refreshed model lists | startup + every `health_interval×4` | **L7** (leaf) |
+| C16 | proxy → llamacpp | `ModelRegistry::oai_models_document()` | `/v1/models` response | GET /v1/models | **L7** (leaf; no other lock held) |
+| C17 | proxy → status | `StatusModel::snapshot()` → `render_stats()` | `/stats` response body | GET /stats | gauges-before-L4 (§4.4) |
+| C18 | app gauges → status | pull: `Server::active_conns()` (L1), `Router::snapshot()` + `Router::queued_oldest_age(now)` (L3; `active`, per-backend `oldest_lease_age_s`, `queued`), `AffinityIndex::size()`, `Adapter::erase_count()/last_erase()` | numeric gauges | before each L4 acquisition | see §4.4 |
+| C19 | status → views | `View::render(now, model)` | rendering pass | view tick / notify | L4 read |
+| C20 | ticker → http | `Client::reap_idle(now)` | close idle pool conns | every tick | L2 |
+| C21 | signal → all | `util::stop_requested` atomic + wakeup pipe; `Server::stop()` | shutdown | SIGINT/TERM | atomics (§4.4 whitelist) |
+
+Ownership notes: `RequestRecord` is **owned by status** (the store); proxy only
+supplies `EvRequestDone` field values. `PromptDigest` is produced by core
+(`make_digest`) and consumed read-only by proxy/status (never mutated after
+creation). No module reaches into another's internals; the only injected
+callbacks are `Server::Handler`, `chunk_cb`, `EvictSink`, gauge providers,
+`StatusSink`, and the kernel's `AdmitFn` (ticket completion; §5.2/§7.2
+exactly-once + never-under-L3 rules) — all listed above.
+
+## 6. Prefix Affinity — matching llama.cpp semantics
+
+llama.cpp (verified against master, Oct 2026):
+- `-np N` slots, no client identity; a request is matched to the slot with the
+  **longest common prefix** (LCP) of tokenized prompt; `-sps` (default 0.10) is a
+  minimum-similarity threshold; excess conversations LRU-evict slot caches (cost:
+  re-prefill; never an error).
+- `cache_prompt` (default true) reuses the slot prefix; `--cache-ram` (default
+  8192 MiB) is a RAM prompt-cache with LRU; `--cache-idle-slots` moves idle slot KV
+  to RAM cache; known open bugs restoring wrong content (#27148, #30961).
+
+llmp mirrors this at proxy granularity:
+
+### 6.1 Canonical text (the affinity key)
+
+**Semantics: blacklist.** The canonical text covers the request body **minus** a
+fixed volatile-key set; every other key — including unknown/future ones —
+affects the digest (conservative: an unrecognized key that changes the rendered
+prompt must break affinity, and we cannot enumerate future keys).
+
+- **Volatile keys (never affect the digest):** `{stream, max_tokens,
+  max_completion_tokens, n, temperature, top_p, top_k, min_p,
+  presence_penalty, frequency_penalty, seed, stop, user, logit_bias,
+  logprobs, top_logprobs}` plus any key starting with `llmp_`.
+- **Key order is significant and defined:** canonical serialization uses **the
+  key order in which the body was parsed** (`json::Value` preserves insertion
+  order; the canonicalizer walks that order — no key sorting anywhere). Two
+  bodies identical except key order hash differently; this is stated, tested,
+  and accepted (real clients serialize deterministically).
+- **Chat canonical form:** for each message, `role 0x00 content 0x01`, where
+  `content` is its canonical serialization (string as-is; parts array canonical
+  JSON); **then message `name` (if present) as `name 0x02`, and `tool_calls` /
+  `tool_call_id` (if present) as their canonical JSON followed by `0x03`** —
+  tool-call turns change the rendered template and must not alias plain turns.
+  Messages are joined by `0x04`. Then, in body order, the canonical JSON of any
+  of `tools`, `tool_choice`, `response_format`, `chat_template_kwargs`,
+  `reasoning` / `reasoning_effort` / `reasoning_budget` that are present.
+- **Completions canonical form:** the `prompt` — string as-is; a token array
+  joined as decimal token ids with single `,` separators (pinned); mixed arrays
+  per element (string raw, number decimal) with no separator; object form
+  (`prompt_string` + multimodal) → `prompt_string` then canonical-JSON of the
+  multimodal references. `input_prefix`/`input_suffix`/`suffix` when present are
+  appended after `0x05` separators (they render into the prompt).
+- Changing sampling params must NOT break affinity (cache survives them);
+  changing tools/messages/tool_calls MUST break it (template output changes).
+- **Digest failure path:** body is not a JSON object, or a chat body has no
+  `messages` array, or a completions body has no `prompt` → HTTP 400
+  `invalid_request_error` (proxy); no digest is produced and nothing is routed.
+
+### 6.2 Checkpoint chain
+
+128-bit-strength hashes (two independent 64-bit hashes concatenated: FNV-1a +
+a wyhash-style mix; pinned by golden vectors) at `prefix_block`-byte
+boundaries: `chain[i] = H2(canonical[0..(i+1)*B])`, plus `full = H2(canonical)`.
+Lookup walks from deepest checkpoint to shallowest and takes the **deepest
+hit**.
+
+- Ambiguous hit (multiple live bindings share a shallow checkpoint — e.g. two
+  OpenCode agents with identical system+tools block) → resolve to the binding
+  with the deepest own-chain; if still tied, treat request as unbound
+  (load-based placement) and bind it as new at its own full depth.
+- Coarser than llama.cpp's token-level matching by design; fine-grained
+  partial reuse is still performed by llama.cpp itself once routed.
+
+### 6.3 Binding lifecycle
+
+Bind at admit (not completion) so concurrent turns of one conversation
+co-locate. `last_seen` refreshed on admit and finish. **Re-indexing with a
+shorter/different-prefix digest REPLACES the session's checkpoint chain**
+(stale deeper entries dropped; the session is re-pinned at the new prefix).
+Sweep evicts at `--session-ttl` or beyond `--max_bindings` (LRU) — mirroring
+llama.cpp's TTL-less RAM-cache LRU with an added TTL for llmp-side hygiene.
+Eviction emits `EvictNotice` via the `EvictSink` (§5.5 C10).
+
+### 6.4 No client-supplied identity (v1)
+
+Session identity is **derived, never declared**: id = `p<full.a hex>` of the
+request digest (§6.1/§6.2). Client-declared identity was considered and
+rejected twice over — IP (one OpenCode instance runs many agents) and an
+`X-LLMP-Session` header override (OpenCode can only send *static per-provider*
+headers; a shared constant would collapse every conversation into one pinned
+session and silently defeat load balancing). The computed id is still sent
+toward backends as `X-LLMP-Session` — outbound debug header only, never an
+input. Should a per-conversation-header-capable client ever appear,
+reintroducing an override requires amending this section and adding a
+collapse heuristic (one header id accumulating many mutually-divergent digests
+≈ misconfiguration → `EvAlert`).
+
+### 6.5 Context compaction
+
+OpenCode summarizing history changes the canonical prefix wholesale →
+deepest-hit fails → new binding (via the §6.3 replace rule). Honest: llama.cpp's
+cache is equally invalidated.
+
+## 7. Routing & Queuing
+
+### 7.1 Scoring (StaticWeightPolicy, default)
+
+```
+candidates = { b healthy, active(b) < b.slots }
+base(b)    = speed(b) / (active(b) + 1)          // per-request share of backend rate
+if warm_penalty_enabled and b.warm_holder
+   and b.warm_holder != this session and now - b.warm_since <= cache_reserve:
+             base(b) *= warm_penalty
+select max; tie-break: fewer active → least recently used (b.last_used) → cfg.name
+```
+
+`warm_holder`/`warm_since` are set at **admit** and **refreshed at lease
+release** (a cache is complete when the request *finishes*; the reservation
+window runs from then — this is what makes step 8 below resolve as narrated).
+Warm state is independent of binding TTL: the window is `--cache-reserve`, not
+`--session-ttl`.
+
+Motivating-example trace (jaguar speed 2.0/slots 2; taddies 1.0/1; defaults;
+in-flight status per narrative — the fake-clock choreography is pinned by
+`test_router_motivating`):
+
+1. **A** (new): jaguar 2.0 vs 1.0 → **jaguar** (warm_holder=A).
+2. **B** (new): jaguar 2.0/2 = 1.0, warm(A) → 0.25; taddies 1.0 (never used, no
+   warm holder); tie between taddies → equal active → equal `last_used` →
+   lexicographic name → **taddy-1**.
+3. A finishes: jaguar lease released → warm_holder=A, warm_since=now.
+4. **C** (new): jaguar idle but warm(A) → 2.0 × 0.25 = 0.5; taddy-2 idle,
+   never-warm → 1.0 → **taddy-2**.
+5. **D** (new): taddies full (`active == slots`) → only candidate → **jaguar**
+   (warm_holder=D; A's slot-0 cache coexists at np=2 — sharing costs speed, as
+   narrated).
+6. B and C finish → warm: taddy-1=B, taddy-2=C (refreshed on release).
+7. **B** returns: binding hit within `--session-ttl` → **taddy-1**.
+8. **E** (new): jaguar `active(D)=1` → 2.0/2 = 1.0, warm(D) → 0.25; taddy-2
+   `active=0`, warm(C, within cache-reserve) → 0.25; tie → **fewer active** →
+   **taddy-2**. ✓ (Mechanism note: if D had already finished, jaguar scores
+   2.0 vs penalized-warm 0.25 and E gets jaguar — the narrative requires D in
+   flight; the integration test pins the choreography and asserts both
+   variants.)
+
+`SelectionPolicy` is a virtual interface (`affinity_target()`, `score()`);
+`MeasuredPolicy` (future) would blend `RequestRecord`-derived tok/s EWMA.
+
+### 7.2 Queuing (ticket kernel — shared by both llmp variants)
+
+- Every queued request is a **ticket**: `try_acquire` (§5.2) either admits
+  immediately (`Lease`) or enqueues a waiter and returns its `TicketId`; the
+  ticket's `AdmitFn` is the *only* later outcome channel and fires exactly
+  once — `Lease` on admission, `Reject::QueueTimeout` on `expire_ticket`,
+  `Reject` on `cancel_ticket` (hangup/shutdown). A **single ticket sequence**
+  numbers every waiter across the global FIFO and the per-backend bound FIFOs
+  (monotonic under L3; a continuation's re-acquire gets a fresh, *higher*
+  number — fairness preserved); FIFO order *within* each queue is ticket
+  order, and the head-of-queue check (no barging) is part of the kernel's
+  admission predicate.
+- **Admission pass:** every wake source — `Lease` release, `on_health`
+  transition, ticket join/leave/expire/cancel — runs one pass: admissions and
+  cancellations are collected into a local list and their `AdmitFn`s fire
+  **after the pass completes and L3 is released** (§4.4; never under L3, no
+  re-entrancy into the pass itself).
+- **Bound session, backend full:** default (`Wait`) enqueues the ticket on
+  that backend's bound FIFO — preserves the cache and avoids double
+  re-prefill. **Bound tickets own their backend's releases:** on a slot free
+  at X, X's bound-queue head is admitted before any unbound waiter may take
+  that slot (affinity intentionally outranks global FIFO *on that backend*;
+  unbound waiters are not starved because bound queues only consume their own
+  backend's capacity). `Spill` re-runs §7.1 excluding the bound backend; if
+  that yields no candidate the ticket **falls back into the global FIFO**
+  (unless policy `Reject`). Policy `Reject` → immediate at-enqueue
+  `Reject::BoundFull` (→ 429; the third and final legal at-enqueue Reject —
+  every other rejection is a ticket outcome). On `expire_ticket`
+  (`--queue-timeout`
+  elapsed): 429 (body identifies the waiting backend) + `EvQueueTimeout` —
+  QueueTimeout is **always** a ticket outcome, never returned by `try_acquire`
+  directly.
+- **Unbound, no candidates:** single global FIFO; on each pass (any Lease
+  release or health change) the head-of-queue unbound tickets re-run §7.1.
+  Strict FIFO admission; no priority in v1 (field reserved in the ticket
+  record).
+- **Client disconnect while queued:** the threaded `acquire()` wrapper
+  evaluates its `CancelFn` every ≤ 250 ms slice (§4.4); proxy composes it as
+  `stop_requested ∨ Sink::probe_hangup()` (non-blocking `poll()` of the client
+  fd, rate-capped ≤ 4/s/waiter) — the wrapper then calls
+  `cancel_ticket(id, Shutdown)`, so a hung-up
+  queued client releases its ticket promptly instead of holding the FIFO
+  until timeout, even with `--queue-timeout inf`.
+- **Queued connections never "idle":** while a request is queue-waiting,
+  `--client-idle-timeout` is **suspended** (the worker is parked in the
+  kernel, not idling on its connection; §8). The only bounds on a queued
+  wait are `--queue-timeout`, the hangup probe, and shutdown.
+- `--queue-timeout inf`: wait forever; only shutdown, client hangup (probe →
+  `cancel_ticket`), or the all-backends-down condition (§7.4, delivered as a
+  ticket outcome) release waiters.
+- Queue depth is reported in `/stats` (with `queued_oldest_age_s`, §5.3);
+  429 carries `Retry-After: 1`.
+
+### 7.3 Failure handling
+
+- Connect/refused/reset **before response head**: release lease, mark backend
+  **unhealthy immediately** (`Router::on_health(id, false, err, now)` —
+  failure-driven detection, no need to wait for the next poll; `last_error`
+  recorded), retry via `acquire` with the attempted backend appended to
+  `RouteRequest::exclude` (≤ `--retries` total attempts; `--retries` ≥ 1
+  enforced by `validate()`).
+- Failure **after head** (mid-stream): close client stream; for SSE the client
+  sees a truncated stream (no llmp-invented error event in-band). Recorded
+  `upstream_failed`. (Future robust-proxy buffering, §12.)
+- **Client disconnect** mid-request: worker notices on write failure, closes
+  upstream connection (removes it from the pool), releases lease early, records
+  `client_aborted`. Pre-forward (queued) disconnects: §7.2 hangup probe.
+- `Client::Error` → behavior: `RecvTimeout`/`RecvEof`-before-head treated like
+  connect failure (retry set); `TooManyConns` is an internal assertion-level
+  condition (queueing guarantees checkout ≤ slots+1 ≤ max_conns) → logged, 500.
+- Backend unhealthy → excluded from candidates; bound waiters on it keep
+  waiting until `queue_timeout` (policy `Wait`) — logged loudly.
+
+### 7.4 Backend health state machine
+
+States: **Unknown** (startup, before first probe), **Healthy**, **Unhealthy**.
+
+- **Unknown is not a candidate** — never route into a llama-server that is still
+  loading its model (its `/health` answers 503 `"Loading model"` until ready).
+  All backends are probed once at startup. `--health-interval 0` disables
+  probing entirely → backends start Healthy (trust mode).
+- **→ Unhealthy triggers (immediate, no consecutive-failure counter):** health
+  probe failure, or a request-path connect failure before response head (§7.3).
+- **→ Healthy trigger (only):** a successful `GET /health` 200.
+- **While Unhealthy**, probing slows to `--offline-probe-interval` (default
+  **60 s**); `--health-interval` (default 15 s) applies to Healthy backends only.
+  Recovery therefore takes up to one offline-probe interval — by design, to avoid
+  hammering a box that may be wedged or rebooting.
+- **On Healthy→Unhealthy transition:** evict all bindings on that backend
+  (`AffinityIndex::evict_backend`, reason `BackendDown` — its KV caches died with
+  it, affinity would be a lie), clear its `warm_holder` (no penalty for a cold
+  server), suppress `BackendDown` erase notices (unreachable), emit
+  `EvBackendState` (console WARN line + JSONL + `/stats down_since`).
+- **All backends Unhealthy:** new requests → 503 `llmp_no_backends` immediately
+  (existing behavior) + one console WARN until the state changes; waiters
+  already queued are released with `Reject::NoHealthyBackend` after the all-down
+  grace window (core.md §2, health-state notes).
+- Recovery rejoin is automatic: next successful probe → Healthy → admitted as a
+  candidate again as a cold backend (no warm reservation).
+
+## 8. HTTP Requirements (both sides)
+
+- HTTP/1.1, keep-alive default, `Connection: close` honored; request `Transfer-
+  Encoding: chunked` supported; responses streamed with `Transfer-Encoding: chunked`
+  (and `text/event-stream` unbuffered, flushed per read).
+- **Relay preservation invariant (normative, replaces any "byte-exact framing"
+  phrasing):** llmp preserves the **status code, body bytes, and all non-hop-by-
+  hop response headers verbatim**; the message *framing* is llmp's own: if the
+  proxied response has a `Content-Length`, llmp may replay it with the identical
+  body, or re-frame as chunked (both legal; chunk boundaries in a stream are
+  llmp's own). Hop-by-hop headers (`Connection`, `Transfer-Encoding`,
+  `Keep-Alive`, `Upgrade`) are stripped from the relayed head. Tests assert:
+  body bytes equal, status equal, header set equal modulo hop-by-hop +
+  `X-LLMP-Backend`.
+- **Methods:** `/v1/chat/completions`, `/v1/completions` accept POST only;
+  `/v1/models`, `/health`, `/stats` accept GET and HEAD (HEAD = same head, no
+  body). Wrong method → 405 with Allow. Server suppresses body writes for HEAD
+  on all llmp-generated responses. Unknown/other methods → 405/404 per routing.
+- Limits: header block ≤ 32 KiB → 431; URL+query ≤ 8 KiB → 414; request body ≤
+  `--max-body-bytes` (default 64 MiB — multimodal base64 payloads) → 413.
+  **Accepted risk (v1):** worst-case concurrent body buffering =
+  `--max-clients` × `--max-body-bytes` (≈ 8 GiB virtual at defaults, RSS only
+  as actually consumed) — safe at target scale; both flags are the knobs; no
+  global in-flight body budget in v1.
+  `Expect: 100-continue` → llmp sends `100` only when the request line/headers
+  pass validation and a body is expected; if validation fails, the 4xx is sent
+  directly (client may still send body — llmp drains or closes per RFC 9110
+  §10.1.1); a mid-body 413 closes the connection after responding.
+- Server side: thread per connection (capped `--max-clients`; over-cap → 503);
+  idle connection timeout `--client-idle-timeout` (default 1 h; agents idle
+  between turns; matches llama.cpp 3600 s). **The idle timer measures
+  keep-alive silence *between* requests — it is suspended while a request is
+  queue-waiting** (§7.2): a worker parked in `acquire()` is not an idle
+  connection, and a silent queued client must not be closed under
+  `--queue-timeout inf`. HTTP/1.0 clients (no chunked support) get
+  `Connection: close` responses with CL framing when possible.
+- Client side: pooled keep-alive per backend, max `slots+2` connections per
+  backend (queued requests hold no connection while waiting), reap idle >
+  `--idle-conn-reap`, TCP_NODELAY, connect timeout `--connect-timeout`
+  (default 5 s, DNS included), read timeout: none for SSE (liveness via
+  llama.cpp's `--sse-ping-interval` comments), **600 s for non-stream
+  REQUESTS only**. Control-plane probes (llamacpp health/models, llamacpp §2)
+  do NOT ride the pool or the 600 s budget: they use
+  dedicated (non-pooled) connections with the **entire transaction**
+  (connect + head + body) bounded by `--probe-timeout` (default 5 s).
+- **DNS / addressing:** backend hostnames resolved with `getaddrinfo` at
+  connect time (worker/poller threads, never main), result cached 60 s per
+  backend; multi-A → first IPv4, else first AAAA; resolution failure →
+  `Client::Error::ConnectDns` (treated as connect-failure: unhealthy-mark +
+  retry path) with the resolver message in `last_error`. Listen host accepts
+  IPv4/IPv6 literals and names (`::` binds dual-stack); `X-Forwarded-For`
+  formats IPv6 in brackets.
+- `X-Forwarded-For` set toward backends with the client address;
+  `X-LLMP-Backend: <name>` response header added when
+  `send_backend_header` (`--no-backend-header` opts out).
+- **Backend URL grammar:** `http://host[:port][/path-prefix]`; omitted port →
+  80; the (optional) path prefix is prepended to the forwarded original path
+  (join collapses duplicate `/`), enabling path-routing tunnels; scheme match
+  is case-insensitive, `https://` rejected at parse (§ util).
+- **fd budget:** at startup compute needed = `max_clients + Σ(slots+2) + 32`;
+  query `RLIMIT_NOFILE`, attempt `setrlimit` raise to hard limit; if still
+  short, reduce effective `max_clients` and log a WARN; actual value printed in
+  the startup banner.
+
+## 9. CLI Surface (complete v1)
+
+```
+llmp [options]
+
+All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
+
+Backends (at least one required):
+  --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
+      URL: http://host[:port][/prefix]  (omitted port → 80; commas inside URLs
+      must be %-encoded; see §8 grammar)
+      example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
+
+Server:
+  --host HOST                     default 127.0.0.1 (IPv6 literal / :: ok)
+  --port N                        default 8108
+  --max-clients N                 default 128
+  --api-key KEY                   repeatable; empty = open proxy
+  --client-idle-timeout SEC       default 3600
+
+Routing / affinity:
+  --queue-timeout SEC|inf         default 120
+  --bound-full-policy wait|spill|reject     default wait
+  --cache-reserve SEC             default 600   (0 disables reservation)
+  --session-ttl SEC               default 1800
+  --max-bindings N                default 1024
+  --prefix-block N                default 1024 bytes
+  --warm-penalty F                default 0.25
+  --no-warm-penalty
+  --retries N                     default 2 total attempts (≥ 1)
+
+llama.cpp integration:
+  --health-interval SEC           default 15 (poll Healthy backends); 0 disables
+  --offline-probe-interval SEC    default 60 (re-probe Unhealthy backends)
+  --probe-timeout SEC             default 5; bounds the ENTIRE probe transaction
+                                  (connect + head + body) per probe, per
+                                  backend, on a dedicated non-pooled
+                                  connection — NOT the request-path read
+                                  timeout (§8, llamacpp §2)
+  --idle-conn-reap SEC            default 120
+  --connect-timeout SEC           default 5 (DNS included)
+  --erase-on-evict                default off
+  --tick-interval SEC             default 1
+
+Limits / logging / status:
+  --max-body-bytes N              default 64MiB
+  --log-level error|warn|info|debug|trace     default info
+  --log-file PATH                 default stderr; append mode; NO rotation
+                                  (external tooling assumed, §2)
+  --log-json                      stderr becomes the JSONL event stream
+                                  (replaces human console lines; --log-file
+                                  logging continues per --log-level)
+  --status-interval SEC           default 10; periodic console status line;
+                                  0 disables
+  --no-request-log                suppress per-request "done" console lines
+  --no-backend-header             omit X-LLMP-Backend response header
+  -h, --help                      usage; -V, --version →
+                                  "llmp <version> (<build type>, <compiler>)"
+                                  from llmp/version.hpp (version.hpp is the
+                                  single source of the version constant)
+```
+
+Exit codes: 0 clean shutdown; 2 usage/config error; 3 listen failure.
+Runtime aborts/crashes terminate by signal (OS-default codes; no custom crash
+handling in v1 — ASan/UBSan builds are the debugging instrument). SIGINT/TERM →
+graceful drain (stop accept, 503 queued waiters, wait in-flight ≤ 30 s).
+
+## 10. Module Decomposition
+
+Build order and per-module specs (each independently developable once 00-infra and
+the headers it depends on are frozen):
+
+| # | Module | Depends on | Spec |
+|---|---|---|---|
+| 0 | infra (cmake/testkit/repo) | — | modules/00-infra.md |
+| 1 | `util` | — | modules/util.md |
+| 1 | `json` | — | modules/json.md |
+| 1 | `status` | util, json | modules/status.md |
+| 2 | `http` | util | modules/http.md |
+| 2 | `core` | util, json, status | modules/core.md |
+| 3 | `llamacpp` | util, http, core, status | modules/llamacpp.md |
+| 3 | `proxy` | util, json, http, core, status, llamacpp | modules/proxy.md |
+| 4 | `app` + `mockllama` + integration | all | modules/app-integration.md |
+
+`core` depends on `json` only for `/stats` rendering helpers and digest input
+helpers kept adjacent; its logic stays I/O-free and clock-injected. `status` is a
+leaf-ish infrastructure module (event bus + views, §5.4): `core`/`proxy` depend on
+it for the `StatusSink`/event types only — `status` never calls into them.
+
+## 11. Milestones
+
+- **M0 (infra):** repo init, CMake + presets, testkit, CI script (clang+gcc),
+  directory skeleton, all public headers frozen as compilable stubs. Everything
+  downstream builds green from day one.
+- **M1:** `util` + `json` (parallel agents); `status` may start immediately after
+  their headers freeze (depends only on util/json). Gate: unit tests green on
+  clang & gcc.
+- **M2:** `http` (largest risk). Gate: loopback echo/stream tests; soak smoke.
+- **M3:** `core`. Gate: unit tests incl. full motivating-example scenario with a
+  fake clock. Can start in parallel with M2 (no http dependency); console output
+  is validated from M4 integration on (status module already done by then).
+- **M4:** `llamacpp` + `proxy` + `mockllama` (parallel). Gate: integration scenario
+  tests against mockllama topology.
+- **M5:** `app` wiring, `/stats`, docs, real-llama.cpp topology scripts (Qwen3-4B /
+  llama3.2-3B class models: two `-np 1` + one `-np 2` instances reproducing
+  jaguar/taddy — GGUFs pre-downloaded during M0, ~6 GB total on the 64 GB dev
+  box), manual acceptance with OpenCode, and a non-gating `test_smoke_bench`
+  (loopback overhead + passthrough numbers recorded for v2 headroom tracking).
+  **llama.cpp reference pin:** the tested tag/commit is recorded in
+  `docs/spec/llama-ref.txt`; refresh periodically — the control-plane API is
+  stable, so a refresh is "re-run the adapter fixtures against the new ref".
+
+## 12. Future-Proofing Hooks (no v1 implementation)
+
+- **Multi-model:** `RouteRequest.model` and `BackendOpt.model` already exist; add
+  `Backend.loaded_models` + model-aware `SelectionPolicy` later. llama.cpp now has
+  its own router server (`--models-dir`); interop TBD.
+- **Measured routing:** `RequestRecord` already carries tok/s inputs; implement
+  `MeasuredPolicy : SelectionPolicy`.
+- **Robust transport:** buffer-and-resume needs a sidecar proxy on the client host;
+  `proxy` module's relay boundary (byte sink) is the insertion point.
+- **ssh tunnels:** subprocess supervisor owning `ssh -N -L` per backend; treat
+  tunnels as a `Backend` URL source with health gating — registry needs no change.
+- **Config file:** `--config` loader populating `Options` from our own `json`.
+- **Status bar / dashboard:** implement as a `status::View` — in-process (link a
+  second `llmp` build target later) or out-of-process: a menu-bar app tails the
+  `--log-json` JSONL event stream and polls `/stats`. The event schema is the
+  contract; no core/proxy changes required.
