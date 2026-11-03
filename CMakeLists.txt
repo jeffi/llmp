@@ -110,6 +110,12 @@ foreach(mod util json status http core llamacpp proxy)
   endforeach()
 endforeach()
 
+# test_acquire_wrapper uses real threads (L8 ticket waits + foreign releases)
+# but its filename misses the concurrency regex above — TSan must still run it.
+if(TEST test_acquire_wrapper)
+  set_tests_properties(test_acquire_wrapper PROPERTIES LABELS "core;concurrency")
+endif()
+
 # Purity: every public header must compile standalone (00-infra §4).
 add_test(NAME header_purity
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/header-purity.sh

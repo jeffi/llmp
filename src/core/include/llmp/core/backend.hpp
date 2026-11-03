@@ -1,9 +1,11 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <llmp/util/options.hpp>
 #include <llmp/util/time.hpp>
@@ -33,7 +35,14 @@ class BackendRegistry {             // built once from Options.backends
   int total_slots() const;
 
  private:
-  util::Options opts_;              // M0 placeholder storage
+  // NOTE(M3): PRIVATE storage only — frozen public surface unchanged. The
+  // registry owns the Backend objects (stable addresses for Backend* and
+  // Lease::backend_ref()); ptrs_ is the span view all() hands out. Ids are
+  // assigned 1-based so BackendId 0 is the "none" sentinel the frozen
+  // policy.hpp comment ("nullptr = none") stands in for (llmp-spec §5.2).
+  util::Options opts_;              // configuration snapshot
+  std::vector<std::unique_ptr<Backend>> backends_;
+  std::vector<Backend*> ptrs_;
 };
 
 }  // namespace llmp::core

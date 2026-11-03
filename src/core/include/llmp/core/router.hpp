@@ -1,6 +1,9 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -35,9 +38,14 @@ class Lease {                        // move-only RAII; ctor private (Router mak
 
  private:
   friend class Router;
-  Lease(Router* router, BackendId id);
+  Lease(Router* router, BackendId id, std::string session);
   Router* router_ = nullptr;
   BackendId id_ = 0;
+  // NOTE(M3): the session this Lease was admitted for. release() is session-
+  // less by frozen signature, but §7.1 pins "on release: warm_holder =
+  // session" — the Lease is the only witness of WHICH session released, so it
+  // carries the id to lease_release(). PRIVATE only (§2 surface unchanged).
+  std::string session_;
   bool holds_ = false;               // moved-from Lease is inert (core.md §3)
 };
 
@@ -110,12 +118,82 @@ class Router {          // ticket-first admission kernel (SHARED with the future
                        // queued_oldest_age_s; pulled via C18)
 
  private:
+  friend class Lease;
+  // NOTE(M3): PRIVATE helpers/storage only — every PUBLIC signature above is
+  // the frozen contract. Ticket kernel internals per llmp-spec §7.2/core.md §2.
+  struct Ticket {
+    TicketId id = 0;
+    bool bound = false;              // true → per-backend bound FIFO
+    BackendId backend = 0;           // bound-to backend
+    std::string session;             // copy for events (EvQueueTimeout)
+    std::vector<BackendId> exclude;  // re-checked on every wake (§7.3)
+    util::Duration timeout = util::indefinite();
+    util::TimePoint enqueued{};
+    AdmitFn done;                    // may be empty — resolution still applies
+    bool resolved = false;           // FIRST RESOLVER WINS (core.md §2)
+  };
+  struct Resolution {
+    AdmitFn fn;
+    std::variant<Lease, Reject> outcome;
+  };
+
+  void run_pass(util::TimePoint now, std::vector<Resolution>& out);
+  // Score all candidates per §7.1; tie-break fewer active → least last_used →
+  // lexicographic name. `forbid` adds a spill-excluded backend (0 = none).
+  BackendId best_locked(const RouteRequest& req, BackendId forbid);
+  BackendId admit_locked(Backend* b, const std::string& session,
+                         util::TimePoint now);
+  TicketId enqueue_locked(bool bound, BackendId backend, const RouteRequest& req,
+                          util::Duration timeout, AdmitFn done);
+  // Returns true when the ticket existed and was unresolved. Fires EvQueue
+  // leave; caller runs the pass + flushes `out` (wake-source law, §4.4).
+  bool resolve_locked(TicketId id, Reject why, std::vector<Resolution>& out);
+  void flush(std::vector<Resolution>& out);
+  // NOTE(M3): `session` attributes the §7.1 warm refresh on release (the
+  // Lease dtor knows it; the frozen public release() does not → nullptr keeps
+  // the holder as-admitted).
+  void release_locked(BackendId id, util::TimePoint now,
+                      const std::string* session);  // shared body
+  // NOTE(M3): body of Lease::~Lease() (Lease is a friend): locks L3, stamps
+  // with last_now_ (see NOTE(M3) on last_now_), drives the pass, flushes.
+  void lease_release(BackendId id, const std::string& session);
+  int queued_total_locked() const;
+  int queued_for_locked(BackendId backend) const;
+  Ticket* head_locked(bool bound, BackendId backend, TicketId* out_id);
+  bool any_healthy_locked() const;
+  bool all_down_locked() const;  // ≥1 backend AND every one Unhealthy (§7.4)
+  void seen(util::TimePoint t) { if (t > last_now_) last_now_ = t; }
+
   BackendRegistry& reg_;
   AffinityIndex& affinity_;
   SelectionPolicy& policy_;
   const util::Options& opts_;
   status::StatusSink* sink_;
   ResolutionSink* resolution_;
+  // NOTE(M3): L3 — the single core lock (core.md §2). AffinityIndex nests its
+  // own documented internal lock inside L3 (affinity.hpp NOTE(M3)); AdmitFn
+  // fires only after this lock is released (§4.4).
+  mutable std::mutex mtx_;
+  // NOTE(M3): latest injected clock value (max over every now-taking call).
+  // Lease::~Lease() has no time parameter and util::now() is banned in the
+  // kernel (core.md hard rule), so a lease-release-driven `release` uses the
+  // last injected time: under the fake clock a test advances time THEN
+  // destroys the Lease → warm_since lands exactly on the fake release moment
+  // (llmp-spec §7.1 "cache complete"); in production every acquire/release
+  // refreshes it with the wall clock, so staleness ≤ one request. Resolved
+  // ambiguity, reported per core.md §4.
+  util::TimePoint last_now_{};
+  bool shutdown_ = false;
+  TicketId next_ticket_ = 0;  // ONE monotonic counter across all queues (§7.2)
+  std::map<TicketId, Ticket> tickets_;  // ordered by id == FIFO order
+  // NOTE(M3): one record per HELD lease (vector, not map: equal fake-clock
+  // `now` values are common and a map keyed on TimePoint would silently drop
+  // concurrent admits, corrupting the age gauge). `session` feeds the §7.1
+  // warm refresh attributed by the Lease dtor.
+  struct LeaseRec { BackendId backend; std::string session; };
+  std::vector<std::pair<util::TimePoint, LeaseRec>> lease_times_;
+  bool all_down_ = false;               // all-backends-down latch (§7.4)
+  util::TimePoint all_down_since_{};    // moment the LAST healthy backend fell
 };
 
 }  // namespace llmp::core

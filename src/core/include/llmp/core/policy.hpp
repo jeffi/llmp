@@ -23,7 +23,15 @@ class StaticWeightPolicy : public SelectionPolicy {
   BackendId affinity_target(const RouteRequest&) const override;
   double score(const Backend&, const RouteRequest&) const override;
   // NOTE(m0): spec shows "..." past the ctor; the two pure-virtual overrides
-  // are the only remaining public surface named. M0 ctor ignores its args.
+  // are the only remaining public surface named.
+  // NOTE(M3): PRIVATE storage/helpers only — frozen public surface unchanged.
+  // The index ref arrives const (frozen ctor) but resolve() is non-const
+  // (frozen); its mutation is lock/LRU-internal only, so the pointer is held
+  // mutable. affinity_target must NOT be consulted by score() (§7.1 purity:
+  // a score() that consults affinity breaks the spill/re-decide paths).
+  AffinityIndex* const affinity_;
+  const util::Options& opts_;
+  static bool excluded(const RouteRequest&, BackendId);
 };
 
 }  // namespace llmp::core

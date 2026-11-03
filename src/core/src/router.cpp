@@ -1,62 +1,577 @@
+// Router — ticket-first admission kernel (llmp-spec §7.1–§7.4, core.md §2).
+// THE kernel law: every operation mutates state under L3 (mtx_), collects
+// resolutions into a local list, and fires AdmitFn ONLY after L3 is released.
+// Pure logic: no I/O, no logging, no threads, no util::now() — every wake
+// source carries an injected `now`; the single clock seam for Lease-dtor
+// releases is `last_now_` (router.hpp NOTE(M3)).
 #include <llmp/core/router.hpp>
 
-#include <stdexcept>
+#include <llmp/core/affinity.hpp>
+#include <llmp/core/policy.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace llmp::core {
 
-// --- Lease (move-only RAII; Router is the only maker — private ctor) --------
-Lease::Lease(Router* router, BackendId id) : router_(router), id_(id), holds_(true) {}
-Lease::Lease(Lease&& /*o*/) {
-  throw std::logic_error("unimplemented: llmp::core::Lease::Lease(Lease&&)");
+// ---- Lease (move-only RAII; Router is the only maker — private ctor) --------
+Lease::Lease(Router* router, BackendId id, std::string session)
+    : router_(router), id_(id), session_(std::move(session)), holds_(true) {}
+Lease::Lease(Lease&& o)
+    : router_(o.router_),
+      id_(o.id_),
+      session_(std::move(o.session_)),
+      holds_(o.holds_) {
+  // NOTE(M3): the frozen header declares the moves without noexcept; kept
+  // verbatim (a spec amendment would be needed to add it — variant<Lease,...>
+  // stays valid, just with a throwing move path).
+  o.router_ = nullptr;  // moved-from Lease is inert (core.md §3)
+  o.holds_ = false;
 }
-Lease& Lease::operator=(Lease&& /*o*/) {
-  throw std::logic_error("unimplemented: llmp::core::Lease::operator=(Lease&&)");
+Lease& Lease::operator=(Lease&& o) {
+  if (this != &o) {
+    if (holds_ && router_) router_->lease_release(id_, session_);  // exactly-once
+    router_ = o.router_;
+    id_ = o.id_;
+    session_ = std::move(o.session_);
+    holds_ = o.holds_;
+    o.router_ = nullptr;
+    o.holds_ = false;
+  }
+  return *this;
 }
 Lease::~Lease() {
-  // NOTE(m0): dtor is implicitly noexcept — throwing here would call
-  // std::terminate, so the stub stays silent (release path lands at M2).
+  // Implicitly noexcept (M0 note stands): lease_release only takes L3 and
+  // mutates maps; nothing throws short of OOM. Safe on any thread including
+  // exception unwinding (llmp-spec §4.4).
+  if (!holds_ || !router_) return;
+  Router* r = router_;
+  const BackendId id = id_;
+  router_ = nullptr;  // inert before calling out — dtor is exactly-once
+  holds_ = false;
+  r->lease_release(id, session_);
 }
 BackendId Lease::backend() const { return id_; }
 Backend& Lease::backend_ref() const {
-  throw std::logic_error("unimplemented: llmp::core::Lease::backend_ref");
+  // Router outlives every Lease it minted (app shutdown drains workers first,
+  // llmp-spec §4.4); the registry lookup never fails for a minted id.
+  return *router_->reg_.by_id(id_);
 }
 
-// --- Router kernel -----------------------------------------------------------
+// ---- Router ------------------------------------------------------------------
 Router::Router(BackendRegistry& reg, AffinityIndex& affinity, SelectionPolicy& policy,
                const util::Options& opts, status::StatusSink* sink,
                ResolutionSink* resolution)
     : reg_(reg), affinity_(affinity), policy_(policy), opts_(opts), sink_(sink),
-      resolution_(resolution) {}
+      resolution_(resolution) {
+  // NOTE(M3): core-internal wiring (core.md §2 sweep note — "a callback the
+  // Router registers, no I/O"). The index invokes warm_clear only AFTER
+  // releasing its own lock, so taking L3 here cannot invert L3 → index-lock.
+  affinity_.set_warm_clear([this](std::string_view session, BackendId id) {
+    std::lock_guard<std::mutex> g(mtx_);
+    if (Backend* b = reg_.by_id(id))
+      if (b->warm_holder.has_value() && b->warm_holder.value() == session)
+        b->warm_holder.reset();
+  });
+  affinity_.set_name_fn([this](BackendId id) -> std::string {
+    const Backend* b = reg_.by_id(id);  // cfg is immutable post-construction
+    return b ? b->cfg.name : std::to_string(id);
+  });
+}
 
-std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& /*req*/,
-                                                          util::Duration /*timeout*/,
-                                                          AdmitFn /*done*/) {
-  throw std::logic_error("unimplemented: llmp::core::Router::try_acquire");
+bool Router::any_healthy_locked() const {
+  for (Backend* b : reg_.all())
+    if (b->healthy()) return true;
+  return false;
 }
-void Router::expire_ticket(TicketId /*id*/) {
-  throw std::logic_error("unimplemented: llmp::core::Router::expire_ticket");
+
+bool Router::all_down_locked() const {
+  bool any = false;
+  for (Backend* b : reg_.all()) {
+    if (b->health != HealthState::Unhealthy) return false;
+    any = true;
+  }
+  return any;  // Unknown does not count as down (§7.4: down means Unhealthy)
 }
-void Router::cancel_ticket(TicketId /*id*/, Reject /*why*/) {
-  throw std::logic_error("unimplemented: llmp::core::Router::cancel_ticket");
+
+BackendId Router::best_locked(const RouteRequest& req, BackendId forbid) {
+  Backend* sel = nullptr;
+  double best = -1.0;
+  for (Backend* b : reg_.all()) {
+    if (b->id == forbid) continue;
+    const double s = policy_.score(*b, req);  // pure by contract (core.md §2)
+    if (s < 0.0) continue;                    // not a candidate (§7.1)
+    bool take = false;
+    if (!sel) take = true;
+    else if (s != best) take = s > best;
+    else if (b->active != sel->active) take = b->active < sel->active;      // §7.1
+    else if (b->last_used != sel->last_used) take = b->last_used < sel->last_used;
+    else take = b->cfg.name < sel->cfg.name;                                // §7.1
+    if (take) {
+      sel = b;
+      best = s;
+    }
+  }
+  return sel ? sel->id : 0;
 }
+
+BackendId Router::admit_locked(Backend* b, const std::string& session,
+                               util::TimePoint now) {
+  b->active += 1;
+  b->last_used = now;
+  b->warm_holder = session;  // warm set at ADMIT (§7.1)
+  b->warm_since = now;
+  lease_times_.push_back({now, LeaseRec{b->id, session}});  // §5.3/C18 + §7.1
+  return b->id;
+}
+
+Router::Ticket* Router::head_locked(bool bound, BackendId backend,
+                                    TicketId* out_id) {
+  for (auto& [id, t] : tickets_) {  // ascending ticket id == FIFO (one counter)
+    if (t.resolved) continue;
+    if (t.bound != bound) continue;
+    if (bound && t.backend != backend) continue;
+    if (out_id) *out_id = id;
+    return &t;
+  }
+  return nullptr;
+}
+
+int Router::queued_total_locked() const {
+  int n = 0;
+  for (const auto& [id, t] : tickets_) {
+    (void)id;
+    if (!t.resolved) ++n;
+  }
+  return n;
+}
+
+int Router::queued_for_locked(BackendId backend) const {
+  int n = 0;
+  for (const auto& [id, t] : tickets_) {
+    (void)id;
+    if (!t.resolved && t.bound && t.backend == backend) ++n;
+  }
+  return n;
+}
+
+namespace {
+bool excludes(const std::vector<BackendId>& ex, BackendId id) {
+  return std::find(ex.begin(), ex.end(), id) != ex.end();
+}
+}  // namespace
+
+// One admission pass (§7.2 "Admission pass"): runs under L3, collects into
+// `out`, never fires callbacks. Called by every wake source.
+void Router::run_pass(util::TimePoint now, std::vector<Resolution>& out) {
+  // Spill policy re-decides bound waiters of backends that are no longer
+  // healthy (core.md §2): convert them to global tickets FIRST, preserving
+  // ticket numbers (fairness), then the sweeps below re-run §7.1 for them.
+  // NOTE(M3) churn: the join's bound EvQueue gets its matching leave here and
+  // the ticket re-joins the global queue — every join/leave pair stays
+  // balanced, depths exact (interpretation recorded in
+  // test_health_states::spill_policy_redecides_bound_waiters_on_down).
+  if (opts_.bound_full_policy == util::BoundFullPolicy::Spill) {
+    std::vector<TicketId> requeue;
+    for (auto& [id, t] : tickets_)
+      if (!t.resolved && t.bound) {
+        const Backend* b = reg_.by_id(t.backend);
+        if (!b || !b->healthy()) requeue.push_back(id);
+      }
+    for (const TicketId id : requeue) {
+      Ticket& t = tickets_[id];
+      const BackendId old = t.backend;
+      t.bound = false;
+      t.backend = 0;
+      if (sink_)
+        sink_->emit(status::EvQueue{reg_.by_id(old)->cfg.name, queued_for_locked(old)});
+      if (sink_) sink_->emit(status::EvQueue{std::string{}, queued_total_locked()});
+    }
+  }
+
+  // All-down latch + grace (§7.4): entering all-down alerts ONCE; waiters are
+  // rejected with NoHealthyBackend only after all backends have been unhealthy
+  // continuously ≥ one full health window, measured from the moment the LAST
+  // healthy one fell (all_down_since_, set on the transition — equivalent to
+  // the §2 "tracked via last_ok" phrasing and immune to a backend that was
+  // never probed). NOTE(M3): a brand-new all-down request rejects at-enqueue
+  // in try_acquire; this branch releases ALREADY-queued waiters.
+  const bool down = all_down_locked();
+  if (down && !all_down_) {
+    all_down_ = true;
+    all_down_since_ = now;
+    if (sink_)
+      sink_->emit(status::EvAlert{"all_backends_down", util::LogLevel::Warn,
+                                  "all backends unhealthy"});
+  } else if (!down && all_down_) {
+    all_down_ = false;  // recovery is implicit via EvBackendState (core.md §2)
+  }
+  if (all_down_ && now - all_down_since_ >= opts_.health_interval) {
+    std::vector<TicketId> ids;
+    for (auto& [id, t] : tickets_)
+      if (!t.resolved) ids.push_back(id);
+    for (const TicketId id : ids) resolve_locked(id, Reject::NoHealthyBackend, out);
+  }
+
+  // Bound queues OWN their backend's releases (§7.2): on capacity at X, X's
+  // bound head is admitted before any unbound waiter may claim that slot.
+  // Head-of-queue (no barging) is part of the admission predicate: only the
+  // head may advance, and it advances repeatedly while admissible.
+  for (Backend* b : reg_.all()) {
+    for (;;) {
+      TicketId tid = 0;
+      Ticket* h = head_locked(true, b->id, &tid);
+      if (!h) break;
+      if (!b->healthy() || b->active >= b->cfg.slots) break;  // Wait keeps them
+      if (excludes(h->exclude, b->id)) break;                 // blacklisted (§7.3)
+      h->resolved = true;
+      const std::string session = h->session;
+      AdmitFn done = std::move(h->done);
+      const BackendId slot = admit_locked(b, session, now);
+      tickets_.erase(tid);
+      if (sink_) sink_->emit(status::EvQueue{b->cfg.name, queued_for_locked(b->id)});
+      out.push_back({std::move(done),
+                     std::variant<Lease, Reject>{std::in_place_type<Lease>,
+                                                 Lease{this, slot, session}}});
+    }
+  }
+
+  // Global FIFO: strict head-only (§7.2) — re-runs §7.1 for the head each
+  // pass; if the head has no candidate the whole queue waits (no barging).
+  for (;;) {
+    TicketId tid = 0;
+    Ticket* h = head_locked(false, 0, &tid);
+    if (!h) break;
+    RouteRequest synth{SessionKey{h->session}, nullptr, {}, now, h->exclude};
+    const BackendId best = best_locked(synth, 0);
+    if (!best) break;
+    h->resolved = true;
+    const std::string session = h->session;
+    AdmitFn done = std::move(h->done);
+    const BackendId slot = admit_locked(reg_.by_id(best), session, now);
+    tickets_.erase(tid);
+    if (sink_) sink_->emit(status::EvQueue{std::string{}, queued_total_locked()});
+    out.push_back({std::move(done),
+                   std::variant<Lease, Reject>{std::in_place_type<Lease>,
+                                               Lease{this, slot, session}}});
+  }
+}
+
+TicketId Router::enqueue_locked(bool bound, BackendId backend,
+                                const RouteRequest& req, util::Duration timeout,
+                                AdmitFn done) {
+  const TicketId id = ++next_ticket_;  // ONE counter across all queues (§7.2)
+  Ticket t;
+  t.id = id;
+  t.bound = bound;
+  t.backend = backend;
+  t.session = req.session.id;
+  t.exclude = req.exclude;
+  t.timeout = timeout;
+  t.enqueued = req.now;
+  t.done = std::move(done);
+  tickets_.emplace(id, std::move(t));
+  if (sink_)
+    sink_->emit(status::EvQueue{bound ? reg_.by_id(backend)->cfg.name : std::string{},
+                                bound ? queued_for_locked(backend)
+                                      : queued_total_locked()});
+  return id;
+}
+
+bool Router::resolve_locked(TicketId id, Reject why, std::vector<Resolution>& out) {
+  auto it = tickets_.find(id);
+  if (it == tickets_.end() || it->second.resolved) return false;  // FIRST
+  Ticket& t = it->second;                                         // RESOLVER WINS
+  t.resolved = true;
+  out.push_back({std::move(t.done), std::variant<Lease, Reject>{why}});
+  const bool bound = t.bound;
+  const BackendId backend = t.backend;
+  tickets_.erase(it);
+  if (sink_)
+    sink_->emit(status::EvQueue{bound ? reg_.by_id(backend)->cfg.name : std::string{},
+                                bound ? queued_for_locked(backend)
+                                      : queued_total_locked()});
+  return true;
+}
+
+void Router::flush(std::vector<Resolution>& out) {
+  // Fires AFTER L3 is released (caller's contract). nullptr ResolutionSink ⇒
+  // inline on the causing thread — the threaded law (§4.4); a poll build
+  // injects reactor.post (core.md §1 ctor note).
+  for (Resolution& r : out) {
+    if (!r.fn) continue;
+    if (resolution_) {
+      // NOTE(M3): ResolutionSink::submit takes std::function<void()> (frozen)
+      // — copyable callable ⇒ the move-only Lease outcome is boxed in a
+      // shared_ptr; the fn runs exactly once per submit by the sink contract.
+      AdmitFn fn = std::move(r.fn);
+      auto box = std::make_shared<std::variant<Lease, Reject>>(std::move(r.outcome));
+      resolution_->submit([fn = std::move(fn), box]() mutable {
+        fn(std::move(*box));
+      });
+    } else {
+      r.fn(std::move(r.outcome));
+    }
+  }
+  out.clear();
+}
+
+std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& req,
+                                                          util::Duration timeout,
+                                                          AdmitFn done) {
+  std::unique_lock<std::mutex> lk(mtx_);
+  seen(req.now);
+  if (shutdown_) return Reject::Shutdown;  // latched (begin_shutdown)
+  // Ticket join is a wake source (§7.2): run the pass FIRST (grace releases
+  // expired all-down waiters; heads advance before any newcomer — fairness).
+  // NOTE(M3): try_acquire carries the clock the poll build's timer lacks, so
+  // it doubles as the grace-evaluation seam for the shared tests (§7.4).
+  std::vector<Resolution> out;
+  run_pass(req.now, out);
+  // Local result; flushed only after L3 drops below. (Placeholder outcome is
+  // overwritten on every path — Lease is not default-constructible.)
+  std::variant<Lease, TicketId, Reject> result{Reject::Shutdown};
+  // At-enqueue all-down → immediate reject (§7.4 "new requests → 503
+  // immediately"); Unknown-everywhere counts the same (never a candidate).
+  if (!any_healthy_locked()) {
+    result = Reject::NoHealthyBackend;
+  } else {
+    const BackendId target = policy_.affinity_target(req);  // nests index lock
+    Backend* tb = reg_.by_id(target);  // 0 → nullptr: "none" sentinel
+    if (tb && excludes(req.exclude, tb->id))
+      tb = nullptr;  // NOTE(M3): retry-blacklisted affinity target behaves as
+                     // unbound (on_health(false) evicted its bindings anyway).
+    if (tb) {
+      if (tb->healthy() && tb->active < tb->cfg.slots)
+        result = std::variant<Lease, TicketId, Reject>{
+            std::in_place_type<Lease>,
+            Lease{this, admit_locked(tb, req.session.id, req.now), std::string(req.session.id)}};
+      else switch (opts_.bound_full_policy) {
+        case util::BoundFullPolicy::Reject:
+          result = Reject::BoundFull;  // 3rd + final legal at-enqueue Reject
+          break;                         // (§7.2); `done` NOT called
+        case util::BoundFullPolicy::Spill: {
+          const BackendId best = best_locked(req, tb->id);  // §7.1 minus the
+          if (best)  // bound backend…
+            result = std::variant<Lease, TicketId, Reject>{
+                std::in_place_type<Lease>,
+                Lease{this, admit_locked(reg_.by_id(best), req.session.id,
+                                         req.now), std::string(req.session.id)}};
+          else  // …no candidate → GLOBAL FIFO, never Reject (§7.2/core.md §2).
+            result = enqueue_locked(false, 0, req, timeout, std::move(done));
+          break;
+        }
+        case util::BoundFullPolicy::Wait:
+          // Full OR unhealthy: Wait waits (no silent spill, core.md §2); the
+          // ticket times out via expire_ticket (§7.3 "logged loudly").
+          result = enqueue_locked(true, tb->id, req, timeout, std::move(done));
+          break;
+      }
+    } else {
+      const BackendId best = best_locked(req, 0);
+      if (best)
+        result = std::variant<Lease, TicketId, Reject>{
+            std::in_place_type<Lease>,
+            Lease{this, admit_locked(reg_.by_id(best), req.session.id, req.now), std::string(req.session.id)}};
+      else
+        // NOTE(M3): at-enqueue NoHealthyBackend is reserved for literally-no-
+        // healthy-backend (§7.4 503 law); healthy-but-all-full OR all-excluded
+        // tickets land in the global FIFO (§7.2 "Unbound, no candidates:
+        // single global FIFO"), bounded by expire_ticket / all-down grace.
+        result = enqueue_locked(false, 0, req, timeout, std::move(done));
+    }
+  }
+  lk.unlock();
+  flush(out);
+  return result;
+}
+
+void Router::release_locked(BackendId id, util::TimePoint now,
+                            const std::string* session) {
+  Backend* b = reg_.by_id(id);
+  if (b && b->active > 0) {
+    b->active -= 1;
+    // Cache-complete refresh (§7.1): the window RESTARTS at completion and
+    // "on release warm_holder = session". The Lease dtor passes the releasing
+    // session; the frozen public release(BackendId, TimePoint) cannot know it
+    // (nullptr → holder stays as-admitted, which IS the last session on np=1).
+    // If a health cycle cleared the holder, public release leaves it cleared
+    // (cold rejoin); an attributed Lease release re-claims it honestly (the
+    // cache just finished loading that session's context).
+    if (session != nullptr) b->warm_holder = *session;
+    b->warm_since = now;
+    // Retire the OLDEST acquisition record for this backend (leases of one
+    // backend are interchangeable for the age gauge; the releasing Lease is
+    // picked by session first when attributable).
+    auto oldest = lease_times_.end();
+    for (auto it = lease_times_.begin(); it != lease_times_.end(); ++it) {
+      if (it->second.backend != id) continue;
+      if (oldest == lease_times_.end() || it->first < oldest->first) oldest = it;
+    }
+    if (oldest != lease_times_.end()) lease_times_.erase(oldest);
+  }
+}
+
+void Router::release(BackendId id, util::TimePoint now) {
+  std::unique_lock<std::mutex> lk(mtx_);
+  seen(now);
+  release_locked(id, now, nullptr);
+  std::vector<Resolution> out;
+  run_pass(now, out);
+  lk.unlock();
+  flush(out);
+}
+
+void Router::lease_release(BackendId id, const std::string& session) {
+  std::unique_lock<std::mutex> lk(mtx_);
+  const util::TimePoint now = last_now_;  // NOTE(M3): clock seam (router.hpp)
+  release_locked(id, now, &session);
+  std::vector<Resolution> out;
+  run_pass(now, out);
+  lk.unlock();
+  flush(out);
+}
+
+void Router::expire_ticket(TicketId id) {
+  std::unique_lock<std::mutex> lk(mtx_);
+  auto it = tickets_.find(id);
+  if (it == tickets_.end() || it->second.resolved) return;  // no-op (idempotent)
+  const Ticket& t = it->second;
+  // waited: expire_ticket carries no clock (frozen signature); the recorded
+  // ticket timeout IS the elapsed window it fired on (NOTE(M3)).
+  if (sink_)
+    sink_->emit(status::EvQueueTimeout{t.session,
+                                       t.bound ? reg_.by_id(t.backend)->cfg.name
+                                               : std::string{},
+                                       t.timeout});  // BEFORE its AdmitFn (§2)
+  std::vector<Resolution> out;
+  resolve_locked(id, Reject::QueueTimeout, out);
+  run_pass(last_now_, out);  // head moved → next ticket may advance
+  lk.unlock();
+  flush(out);
+}
+
+void Router::cancel_ticket(TicketId id, Reject why) {
+  std::unique_lock<std::mutex> lk(mtx_);
+  std::vector<Resolution> out;
+  if (!resolve_locked(id, why, out)) return;  // already resolved / unknown: no-op
+  run_pass(last_now_, out);  // ticket leave is a wake source (§7.2)
+  lk.unlock();
+  flush(out);
+}
+
 void Router::begin_shutdown() {
-  throw std::logic_error("unimplemented: llmp::core::Router::begin_shutdown");
+  std::unique_lock<std::mutex> lk(mtx_);
+  if (shutdown_) return;  // idempotent
+  shutdown_ = true;
+  std::vector<Resolution> out;
+  std::vector<TicketId> ids;
+  for (auto& [id, t] : tickets_)
+    if (!t.resolved) ids.push_back(id);
+  for (const TicketId id : ids) resolve_locked(id, Reject::Shutdown, out);
+  run_pass(last_now_, out);  // law: every wake source runs one pass (no-op here)
+  lk.unlock();
+  flush(out);
 }
-void Router::release(BackendId /*backend*/, util::TimePoint /*now*/) {
-  throw std::logic_error("unimplemented: llmp::core::Router::release");
+
+void Router::on_health(BackendId id, bool ok, std::string err, util::TimePoint now) {
+  std::unique_lock<std::mutex> lk(mtx_);
+  seen(now);
+  Backend* b = reg_.by_id(id);
+  if (b) {
+    if (ok) {
+      if (b->health != HealthState::Healthy) {
+        // Unknown→Healthy first probe / Unhealthy→Healthy REJOIN — cold: no
+        // warm reservation, down_since cleared (§7.4).
+        b->health = HealthState::Healthy;
+        b->last_ok = now;
+        b->down_since = util::TimePoint{};
+        b->last_error.clear();
+        b->warm_holder.reset();
+        b->warm_since = util::TimePoint{};
+        if (sink_) sink_->emit(status::EvBackendState{b->cfg.name, true, err});
+      }
+    } else {
+      b->last_error = err;  // recorded even when already Unhealthy (§7.3)
+      if (b->health != HealthState::Unhealthy) {
+        const bool was_healthy = b->healthy();
+        b->health = HealthState::Unhealthy;  // immediate, no failure counter (§7.4)
+        b->down_since = now;
+        b->warm_holder.reset();               // no penalty for a cold server (§7.4)
+        b->warm_since = util::TimePoint{};
+        if (sink_) sink_->emit(status::EvBackendState{b->cfg.name, false, err});
+        if (was_healthy)  // bindings die with the caches (reason BackendDown,
+          affinity_.evict_backend(id, now);  // refs included; emits + EvictSink)
+      }
+    }
+  }
+  std::vector<Resolution> out;
+  run_pass(now, out);  // Spill re-decide + global re-score + all-down/grace
+  lk.unlock();
+  flush(out);
 }
-void Router::on_health(BackendId /*backend*/, bool /*ok*/, std::string /*err*/,
-                       util::TimePoint /*now*/) {
-  throw std::logic_error("unimplemented: llmp::core::Router::on_health");
+
+int Router::queued_total() const {
+  std::lock_guard<std::mutex> g(mtx_);
+  int n = 0;
+  for (const auto& [id, t] : tickets_) {
+    (void)id;
+    if (!t.resolved) ++n;
+  }
+  return n;
 }
-int Router::queued_total() const { return 0; }
-int Router::queued_for(BackendId /*backend*/) const { return 0; }
-std::vector<Router::BackendStats> Router::snapshot(util::TimePoint /*now*/) const {
-  throw std::logic_error("unimplemented: llmp::core::Router::snapshot");
+
+int Router::queued_for(BackendId backend) const {
+  std::lock_guard<std::mutex> g(mtx_);
+  int n = 0;
+  for (const auto& [id, t] : tickets_) {
+    (void)id;
+    if (!t.resolved && t.bound && t.backend == backend) ++n;
+  }
+  return n;
 }
-double Router::queued_oldest_age(util::TimePoint /*now*/) const {
-  throw std::logic_error("unimplemented: llmp::core::Router::queued_oldest_age");
+
+std::vector<Router::BackendStats> Router::snapshot(util::TimePoint now) const {
+  std::lock_guard<std::mutex> g(mtx_);
+  std::vector<BackendStats> out;
+  for (const Backend* b : reg_.all()) {  // NOTE(M3): const span of the span
+    BackendStats s;
+    s.cfg = b->cfg;
+    s.active = b->active;
+    s.queued = 0;
+    for (const auto& [id, t] : tickets_) {
+      (void)id;
+      if (!t.resolved && t.bound && t.backend == b->id) ++s.queued;
+    }
+    s.healthy = b->healthy();
+    s.warm_holder = b->warm_holder.value_or(std::string{});
+    s.last_error = b->last_error;
+    s.last_used = b->last_used;
+    s.down_since = b->down_since;
+    s.oldest_lease_age_s = 0.0;  // 0 when active == 0 (§5.3)
+    bool found = false;
+    util::TimePoint oldest{};
+    for (const auto& [t, rec] : lease_times_)  // oldest held lease on this one
+      if (rec.backend == b->id && (!found || t < oldest)) {
+        oldest = t;
+        found = true;
+      }
+    if (found) s.oldest_lease_age_s = std::chrono::duration<double>(now - oldest).count();
+    out.push_back(std::move(s));
+  }
+  return out;
+}
+
+double Router::queued_oldest_age(util::TimePoint now) const {
+  std::lock_guard<std::mutex> g(mtx_);
+  for (const auto& [id, t] : tickets_) {  // ticket order == arrival order
+    (void)id;
+    if (!t.resolved) return std::chrono::duration<double>(now - t.enqueued).count();
+  }
+  return -1.0;  // no waiters (NOTE(M3): renderer maps <0 → 0, status.md)
 }
 
 }  // namespace llmp::core

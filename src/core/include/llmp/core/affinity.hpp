@@ -1,9 +1,12 @@
 #pragma once
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <llmp/core/backend.hpp>
@@ -45,10 +48,38 @@ class AffinityIndex {               // one lock inside (documented)
   template <class Fn> void for_each(Fn&&) const;   // fn(const Binding&)
 
  private:
-  // NOTE(m0): Config/sink/evict-sink storage lands with the real impl (inert
-  // stub fields would trip -Wunused-private-field); bindings_ backs size()
-  // and for_each below.
-  std::vector<Binding> bindings_;   // M0 placeholder container
+  // NOTE(M3): PRIVATE helpers + storage only — frozen public surface
+  // unchanged. `mtx_` is the header's documented "one lock inside": Router
+  // calls nest it INSIDE Router::mtx_ (L3 → index lock, acyclic — the index
+  // never calls into Router while holding it; llmp-spec §4.4 names L3→{L4,L6}
+  // as legal nesting, and index→L4/L6 mirrors that as a leaf-relative order).
+  friend class Router;  // core-internal wiring only (no public surface)
+  using WarmClearFn = std::function<void(std::string_view session_id, BackendId)>;
+  using NameFn = std::function<std::string(BackendId)>;
+  void set_warm_clear(WarmClearFn fn) { warm_clear_ = std::move(fn); }
+  void set_name_fn(NameFn fn) { name_ = std::move(fn); }
+
+  struct HashLess {  // ordered-container key for determinism (core.md §2)
+    bool operator()(const util::Hash2& x, const util::Hash2& y) const {
+      return x.a != y.a ? x.a < y.a : x.b < y.b;
+    }
+  };
+  Binding* find_mut(std::string_view session_id);
+  const Binding* find(std::string_view session_id) const;
+  void drop_checkpoints(const Binding& b);
+  void add_checkpoints(const Binding& b);
+  std::string name_of(BackendId id) const;
+  void remove_locked(std::vector<Binding>::iterator it);
+
+  std::mutex mtx_;
+  Config cfg_;
+  status::StatusSink* sink_ = nullptr;
+  EvictSink evict_;
+  WarmClearFn warm_clear_;
+  NameFn name_;
+  std::vector<Binding> bindings_;   // backs size() and for_each below
+  std::map<std::string, size_t> by_session_;                 // session → slot
+  std::map<util::Hash2, std::vector<std::string>, HashLess> checkpoints_;
 };
 
 template <class Fn>
