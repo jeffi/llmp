@@ -10,6 +10,9 @@
 #include <llmp/http/message.hpp>
 #include <llmp/util/time.hpp>
 
+#include <mutex>
+#include <vector>
+
 namespace llmp::http {
 
 using util::Duration;   // spec writes these unqualified (llmp-spec §5)
@@ -27,6 +30,7 @@ class Client {                  // one instance per backend (owns its pool)
                   probe_timeout,        // ← --probe-timeout, for probe()
                   idle_reap; };
   explicit Client(Config);
+  ~Client();   // closes pooled fds deterministically (M2)
   struct Head { int status; Headers headers; };
   // Non-streaming POST: full response buffered.
   std::variant<Response, Error> post(std::string_view path, const Headers&,
@@ -50,7 +54,41 @@ class Client {                  // one instance per backend (owns its pool)
   size_t busy_conns() const;
 
  private:
+  // NOTE(M2): PRIVATE state and helpers only — every public signature above is
+  // exactly the frozen stub. `pool_mtx_` is llmp-spec §4.4 L2 (per backend,
+  // LEAF): it guards the free/busy bookkeeping ONLY, never an fd operation and
+  // never a blocking call; a checked-out fd belongs to exactly one thread.
+  // The §8 60 s DNS address cache lives under the same lock so the §4.4 lock
+  // inventory stays exhaustive (no new lock was added; resolution itself
+  // happens outside the lock).
+  struct IdleConn {
+    int fd;
+    TimePoint since;  // when it was returned to the pool (reap_idle input)
+  };
+
+  // Pool checkout/release. acquire() returns false with *err set when no
+  // connection can be had; on success *fd_out is a reusable fd, or -1 with
+  // *needs_connect when the caller must dial (outside L2).
+  bool acquire(int* fd_out, bool* needs_connect, Error* err);
+  void release(int fd, bool reusable);  // fd < 0 → drop the busy reservation
+  bool cached_addr(void* storage, std::size_t* len);      // sockaddr_storage bytes
+  void remember_addr(const void* storage, std::size_t len, TimePoint at);
+  bool dial(int* fd_out, Duration connect_budget, Error* err);
+  // One request/response transaction. pooled=false is the dedicated
+  // (unpooled) probe path: no L2, no pooling, probe_timeout end-to-end (§8).
+  std::variant<Response, Error> request(Method method, std::string_view path,
+                                        const Headers& headers,
+                                        std::span<const std::byte> body,
+                                        Duration read_timeout, bool pooled);
+
   Config cfg_;  // M0 storage
+  mutable std::mutex pool_mtx_;
+  std::vector<IdleConn> idle_;
+  size_t busy_ = 0;
+  std::string dns_bytes_;  // serialized sockaddr; std::string keeps POSIX
+                           // types out of the public header
+  TimePoint dns_at_{};
+  bool dns_valid_ = false;
 };
 
 }  // namespace llmp::http

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>  // M2: ChunkDecoder state width
 #include <optional>
 #include <span>
 #include <string>
@@ -33,8 +34,26 @@ class ChunkDecoder {                 // incremental chunked-decode:
  public:
   enum class Result { NeedMore, ChunkComplete, Malformed, Terminal };
   Result feed(std::span<const std::byte>, std::span<const std::byte>& out);
-};                                   // extensions parsed+ignored; trailers
+                                     // extensions parsed+ignored; trailers
                                      // ignored; pinned byte-exact (1 MiB test)
+  // NOTE(M2): `out` views storage owned by the decoder and is valid until the
+  // next feed(). Result is sticky — Malformed/Terminal repeat on every later
+  // call, and bytes after the terminator are left to the caller's next
+  // protocol unit.
+  //
+  // M2 storage note: a decoder that spans feed() calls needs state, which the
+  // M0 stub declared none of. PRIVATE members only; no frozen signature and no
+  // public surface changed.
+ private:
+  enum class St : unsigned char { Size, Data, DataCRLF, Trailer };
+  St st_ = St::Size;
+  bool cr_pending_ = false;     // mid-CRLF after a chunk's data
+  bool failed_ = false;         // sticky Malformed
+  bool done_ = false;           // sticky Terminal (last chunk consumed)
+  std::uint64_t left_ = 0;      // bytes left in the current chunk
+  std::string line_;            // partial size-line / trailer line
+  std::vector<std::byte> out_;  // backing store for the `out` span
+};
 std::string encode_chunk(std::span<const std::byte>);  // single-chunk framing
 std::string encode_last_chunk();                       // 0-size terminator
 
