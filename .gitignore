@@ -4,3 +4,5 @@ compile_commands.json
 *.o
 *.d
 .DS_Store
+models/
+tests/fixtures/raw/
