@@ -107,11 +107,21 @@ class Client {                  // one instance per backend (owns its pool)
   std::variant<Response, Error> probe(std::string_view path, const Headers&);
   std::variant<Response, Error> probe_post(std::string_view path,
                                            const Headers&);
-  // Streaming POST: head delivered when received; then chunk_cb per socket read
-  // (raw bytes, unframed chunk-decoded). cancel_flag checked between reads.
+    // Streaming POST (amendment #22): the head is delivered via `on_head` AT
+  // RECEIPT — before any chunk_cb call — so the caller can write_head before
+  // streaming bytes. Then chunk_cb per socket read (raw bytes, unframed
+  // chunk-decoded). cancel_flag checked between reads. The return value is
+  // the TERMINAL state: Stream{head} on clean end; Error on mid-stream
+  // failure — if `on_head` already fired, the caller has the head (relay
+  // already started; recovery is by closing the stream, not by return).
+  // Rationale: the original frozen signature returned the head only with
+  // the call's completion value, contradicting this comment's binding
+  // contract ("head delivered when received") and making live relay
+  // (proxy.md §2 step 8, §3 <25 ms inter-event) unimplementable.
+  using HeadCb = std::function<void(const Head&)>;
   struct Stream { Head head; };
   std::variant<Stream, Error> post_stream(std::string_view path, const Headers&,
-      std::span<const std::byte> body,
+      std::span<const std::byte> body, HeadCb on_head,
       std::function<bool(std::span<const std::byte>)> chunk_cb,
       const std::atomic<bool>& cancel_flag);
   void reap_idle(TimePoint now);
