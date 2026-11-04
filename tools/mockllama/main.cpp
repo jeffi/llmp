@@ -1,8 +1,1001 @@
-// mockllama — mock llama-server for scenario tests. Full behavior per
-// docs/spec/llmp/modules/app-integration.md §1 arrives at M3; M0 stub only.
+// mockllama — test-double llama.cpp server (app-integration.md §2).
+//
+// A real HTTP server on llmp_http (dogfooding), loopback only, exposing the
+// llama.cpp surface from llamacpp.md §1 with test-controllable behavior via
+// CLI. The llmp app/integration tests drive this binary as a subprocess.
+//
+// Endpoints (main port):
+//   GET|HEAD /health                     200 {"status":"ok"} | 503 (--fail-health)
+//   GET|HEAD /props                      llama.cpp-style properties
+//   GET|HEAD /v1/models                  OpenAI model list (--model NAMES)
+//   GET|HEAD /slots                      live slot array (501 --no-slots-endpoint)
+//   POST     /slots/{id}?action=erase    clear slot cache (+erase_count)
+//   POST     /v1/chat/completions        SSE (--speed pacing) or full object
+//   POST     /v1/completions             same, text-completion shapes
+//   GET|HEAD /control/release?n=N        complete oldest N held requests
+//   GET|HEAD /control/state              live JSON (same fields as --state-file)
+// Control endpoints are always mounted on the main port; with --control-port P
+// they ALSO get a dedicated listener (stays responsive while the model side is
+// saturated or --fail-hang wedges the main port).
+//
+// Port discovery (not pinned by §2; brief pins "port 0 + print bound port"):
+//   stdout line  "mockllama listening on 127.0.0.1:<port>"
+//   stdout line  "mockllama control on 127.0.0.1:<port>"   (with --control-port)
+// All logs go to stderr so stdout is a clean machine-readable handshake.
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
-int main(int, char**) {
-  std::fprintf(stderr, "mockllama — M0 stub, not implemented yet\n");
-  return 1;
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <variant>
+#include <vector>
+
+#include <llmp/http/message.hpp>
+#include <llmp/http/server.hpp>
+#include <llmp/json/json.hpp>
+#include <llmp/util/hash.hpp>
+#include <llmp/util/log.hpp>
+#include <llmp/util/signal.hpp>
+#include <llmp/util/str.hpp>
+#include <llmp/util/time.hpp>
+
+namespace {
+
+// Short module aliases (mockllama is a single TU; keeps the body readable).
+namespace util = llmp::util;
+namespace json = llmp::json;
+namespace http = llmp::http;
+using http::Headers;
+using http::Method;
+using http::Request;
+using Sink = http::Server::Sink;
+
+constexpr std::string_view kModule = "mockllama";
+constexpr int64_t kSlotCtx = 4096;  // n_ctx reported by /slots + /props
+
+// ------------------------------------------------------------------ config ---
+
+struct Cfg {
+  uint16_t port = 0;              // --port (required; 0 = ephemeral)
+  uint16_t control_port = 0;      // --control-port (0 = none; 0-arg also ephemeral)
+  bool has_control_port = false;
+  int slots = 1;                  // --slots (mirrors llama-server -np)
+  std::vector<std::string> models{ "mock-model" };
+  double speed = 4.0;             // --speed tok/s (streaming pace + timings)
+  int64_t first_token_delay_ms = 0;
+  int64_t tokens = 8;             // --tokens (completion length)
+  bool hold = false;
+  bool fail_connect = false;
+  bool fail_health = false;
+  bool no_slots_endpoint = false;
+  bool fail_hang = false;
+  int64_t fail_after = 0;         // 0 = disabled
+  bool echo_session = false;
+  std::string state_file;
+  int64_t sse_ping_interval_ms = 30000;  // "-- mockable interval" (§2)
+  util::LogLevel log_level = util::LogLevel::Info;
+};
+
+Cfg g_cfg;
+
+// ------------------------------------------------------------------ helpers ---
+
+std::span<const std::byte> bs(std::string_view s) {
+  return {reinterpret_cast<const std::byte*>(s.data()), s.size()};  // NOLINT
+}
+
+std::string sv(const llmp::http::Bytes& b) {
+  return std::string(reinterpret_cast<const char*>(b.data()), b.size());  // NOLINT
+}
+
+std::string hex16(uint64_t v) {
+  static const char* d = "0123456789abcdef";
+  std::string out(16, '0');
+  for (int i = 15; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = d[v & 0xFU];
+    v >>= 4U;
+  }
+  return out;
+}
+
+std::string hash_hex(std::string_view s) {
+  const util::Hash2 h = util::hash2(bs(s));
+  return hex16(h.a) + hex16(h.b);
+}
+
+// The frozen json::Value API (json.md §1) exposes NO array-append; elements can
+// only come from the parser. Same judgment call as status/view.cpp: compose
+// arrays via dump→concat→parse round-trip (lossless: dump emits valid compact
+// JSON, the parser preserves key order).
+json::Value json_array(const std::vector<json::Value>& elems) {
+  std::string text = "[";
+  for (size_t i = 0; i < elems.size(); ++i) {
+    if (i != 0) text += ',';
+    text += json::dump(elems[i]);
+  }
+  text += ']';
+  auto parsed = json::parse(text);
+  if (auto* v = std::get_if<json::Value>(&parsed)) return std::move(*v);
+  return json::Value::array();  // unreachable: dumps of Values always parse
+}
+
+json::Value error_body(int code, std::string_view msg) {
+  json::Value err = json::Value::object();
+  err["code"] = json::Value(static_cast<int64_t>(code));
+  err["message"] = json::Value(std::string(msg));
+  json::Value root = json::Value::object();
+  root["error"] = std::move(err);
+  return root;
+}
+
+void send_json(Sink& sink, int status, const json::Value& v, const Headers* extra = nullptr) {
+  const std::string body = json::dump(v);
+  Headers h;
+  h.add("Content-Type", "application/json");
+  h.add("Content-Length", std::to_string(body.size()));
+  if (extra)
+    for (const auto& f : extra->vec()) h.add(f.first, f.second);
+  sink.write_head(status, h);
+  sink.write_chunk(bs(body));
+}
+
+void method_not_allowed(Sink& sink, std::string_view allow) {
+  Headers h;
+  h.add("Allow", std::string(allow));
+  send_json(sink, 405, error_body(405, "method not allowed"), &h);
+}
+
+// Query-string scalar: "action=erase&n=2" → get("n").
+std::optional<std::string> query_get(std::string_view query, std::string_view key) {
+  while (!query.empty()) {
+    const size_t amp = query.find('&');
+    const std::string_view pair = amp == std::string_view::npos ? query : query.substr(0, amp);
+    const size_t eq = pair.find('=');
+    if (eq != std::string_view::npos && pair.substr(0, eq) == key)
+      return std::string(pair.substr(eq + 1));
+    if (amp == std::string_view::npos) break;
+    query = query.substr(amp + 1);
+  }
+  return std::nullopt;
+}
+
+bool parse_i64(std::string_view s, int64_t& out) {
+  if (s.empty()) return false;
+  errno = 0;
+  std::string z(s);
+  char* end = nullptr;
+  const long long v = std::strtoll(z.c_str(), &end, 10);
+  if (errno != 0 || !end || *end != '\0') return false;
+  out = static_cast<int64_t>(v);
+  return true;
+}
+
+// Sleep in short slices, aborting early on SIGINT/SIGTERM (§ clean shutdown).
+void sleep_ms(int64_t ms) {
+  while (ms > 0 && !util::stop_requested().load(std::memory_order_relaxed)) {
+    const int64_t slice = ms < 25 ? ms : 25;
+    std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+    ms -= slice;
+  }
+}
+
+int64_t epoch_seconds() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+size_t common_prefix_chars(std::string_view a, std::string_view b) {
+  const size_t n = std::min(a.size(), b.size());
+  size_t i = 0;
+  while (i < n && a[i] == b[i]) ++i;
+  return i;
+}
+
+// Coarse prompt text for slot-cache LCP (§2 "chars, coarse"): chat bodies
+// concatenate role+content of each message; completion bodies use `prompt`.
+// Non-string content parts (multimodal arrays, tool payloads) are dumped.
+std::string prompt_text(const json::Value& body, bool chat) {
+  if (!chat) {
+    const json::Value& p = body.at("prompt");
+    if (p.is_string()) return std::string(p.as_string());
+    return p.is_null() ? std::string() : json::dump(p);
+  }
+  std::string out;
+  for (const json::Value& m : body.at("messages").elems()) {
+    out += m.at("role").as_string();
+    out += '\n';
+    const json::Value& c = m.at("content");
+    if (c.is_string())
+      out += c.as_string();
+    else if (!c.is_null())
+      out += json::dump(c);
+    out += '\n';
+  }
+  return out;
+}
+
+// --------------------------------------------------------------- mock state ---
+
+struct Slot {
+  int64_t id = 0;
+  bool busy = false;
+  std::string prompt;  // last prompt seen by this slot
+  int64_t n_prompt = 0;
+  int64_t n_cache = 0;
+  int64_t n_predict = 0;
+};
+
+struct Mock {
+  // stats (app-integration §2 --state-file fields)
+  std::mutex stats_mtx;
+  std::set<std::string> conns_seen;  // distinct "ip:port" peers
+  uint64_t requests_total = 0;
+  uint64_t health_probe_count = 0;
+  uint64_t erase_count = 0;
+  std::atomic<int> active_requests{0};
+
+  // slot gate: enforces --slots concurrency, excess queued FIFO forever (§2)
+  std::mutex gate_mtx;
+  std::condition_variable gate_cv;
+  std::deque<uint64_t> waiters;
+  int free_slots = 0;
+  uint64_t next_ticket = 0;
+  int inflight = 0;  // slot occupants (== active inference requests)
+  int max_concurrent = 0;
+
+  // slots themselves
+  std::mutex slots_mtx;
+  std::vector<Slot> slots;
+
+  // --hold registry: parked tickets in arrival order + released set
+  std::mutex hold_mtx;
+  std::condition_variable hold_cv;
+  std::deque<uint64_t> held;
+  std::unordered_set<uint64_t> released;
+
+  bool gate_acquire(uint64_t& ticket, Sink& sink) {
+    std::unique_lock<std::mutex> lk(gate_mtx);
+    ticket = next_ticket++;
+    if (waiters.empty() && free_slots > 0) {
+      --free_slots;
+      enter_inflight_locked();
+      return true;
+    }
+    waiters.push_back(ticket);
+    for (;;) {
+      if (util::stop_requested().load(std::memory_order_relaxed) || sink.probe_hangup()) {
+        const auto it = std::find(waiters.begin(), waiters.end(), ticket);
+        if (it != waiters.end()) waiters.erase(it);
+        return false;
+      }
+      if (!waiters.empty() && waiters.front() == ticket && free_slots > 0) {
+        waiters.pop_front();
+        --free_slots;
+        enter_inflight_locked();
+        return true;
+      }
+      gate_cv.wait_for(lk, std::chrono::milliseconds(25));
+    }
+  }
+
+  void gate_release(uint64_t /*ticket*/) {
+    std::lock_guard<std::mutex> lk(gate_mtx);
+    --inflight;
+    ++free_slots;
+    gate_cv.notify_all();
+  }
+
+  size_t pick_slot(std::string_view prompt, size_t& uncached_out) {
+    std::lock_guard<std::mutex> lk(slots_mtx);
+    size_t best = slots.size();
+    size_t best_lcp = 0;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].busy) continue;
+      if (best == slots.size()) best = i;  // first free (fallback)
+      const size_t l = common_prefix_chars(prompt, slots[i].prompt);
+      if (l > best_lcp) { best_lcp = l; best = i; }
+    }
+    uncached_out = prompt.size() - best_lcp;
+    slots[best].busy = true;
+    return best;
+  }
+
+  void finish_slot(size_t idx, std::string_view prompt, int64_t tokens) {
+    {
+      std::lock_guard<std::mutex> lk(slots_mtx);
+      Slot& s = slots[idx];
+      s.prompt = prompt;
+      s.n_prompt = static_cast<int64_t>(prompt.size());
+      s.n_cache = static_cast<int64_t>(prompt.size());  // whole prompt cached now
+      s.n_predict = tokens;
+      s.busy = false;
+    }
+  }
+
+  // Park until released via /control/release, SIGINT/SIGTERM, or hangup.
+  // `streaming` → send `: ping` keepalives at the mockable interval (§2).
+  // Returns false when aborted (stop / client gone).
+  bool park_until_release(uint64_t ticket, Sink& sink, bool streaming) {
+    std::unique_lock<std::mutex> lk(hold_mtx);
+    held.push_back(ticket);
+    bool ok = false;
+    util::TimePoint last_ping = util::now();
+    for (;;) {
+      if (released.erase(ticket) > 0) { ok = true; break; }
+      if (util::stop_requested().load(std::memory_order_relaxed) || sink.probe_hangup()) break;
+      hold_cv.wait_for(lk, std::chrono::milliseconds(25));
+      if (streaming && !sink.client_gone() &&
+          util::now() - last_ping >= std::chrono::milliseconds(g_cfg.sse_ping_interval_ms)) {
+        lk.unlock();
+        sink.write_chunk(bs(": ping\n\n"));
+        lk.lock();
+        last_ping = util::now();
+      }
+    }
+    if (!ok) {
+      const auto it = std::find(held.begin(), held.end(), ticket);
+      if (it != held.end()) held.erase(it);
+    }
+    return ok;
+  }
+
+  int release_oldest(int64_t n) {
+    std::lock_guard<std::mutex> lk(hold_mtx);
+    int64_t cnt = 0;
+    while (cnt < n && !held.empty()) {
+      released.insert(held.front());
+      held.pop_front();
+      ++cnt;
+    }
+    hold_cv.notify_all();
+    return static_cast<int>(cnt);
+  }
+
+  void enter_inflight_locked() {
+    ++inflight;
+    if (inflight > max_concurrent) max_concurrent = inflight;
+  }
+};
+
+Mock g_mock;
+
+// ------------------------------------------------------------- json shapes ---
+
+json::Value usage_object(int64_t prompt_chars, int64_t tokens) {
+  json::Value u = json::Value::object();
+  u["prompt_tokens"] = json::Value(prompt_chars);
+  u["completion_tokens"] = json::Value(tokens);
+  u["total_tokens"] = json::Value(prompt_chars + tokens);
+  return u;
+}
+
+// §2: timing_ms carries prompt_eval_ms = f(uncached_chars / speed) so
+// integration tests can assert cache affinity through reported timings.
+json::Value timing_object(int64_t uncached_chars, int64_t tokens) {
+  json::Value t = json::Value::object();
+  t["prompt_eval_ms"] = json::Value(static_cast<double>(uncached_chars) * 1000.0 / g_cfg.speed);
+  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / g_cfg.speed);
+  return t;
+}
+
+// One deterministic token: "tok0 tok1 ..." (§2) — each chunk is "tokN ".
+std::string token_text(int64_t i) { return "tok" + std::to_string(i) + " "; }
+
+std::string sse_chunk(std::string_view model, int64_t created, bool chat,
+                      const std::optional<std::string>& content, bool last,
+                      const json::Value* usage, const json::Value* timing,
+                      bool first) {
+  json::Value choice = json::Value::object();
+  choice["index"] = json::Value(static_cast<int64_t>(0));
+  choice["logprobs"] = json::Value();
+  json::Value delta = json::Value::object();
+  if (chat) {
+    if (first) delta["role"] = json::Value(std::string("assistant"));
+    if (content) delta["content"] = json::Value(*content);
+    choice["delta"] = std::move(delta);
+  } else {
+    choice["text"] = json::Value(content.value_or(std::string()));
+  }
+  choice["finish_reason"] = last ? json::Value(std::string("stop")) : json::Value();
+  json::Value root = json::Value::object();
+  root["id"] = json::Value(std::string(chat ? "chatcmpl-mockllama" : "cmpl-mockllama"));
+  root["object"] = json::Value(std::string(chat ? "chat.completion.chunk" : "text_completion"));
+  root["created"] = json::Value(created);
+  root["model"] = json::Value(std::string(model));
+  root["choices"] = json_array({std::move(choice)});
+  if (last) {
+    if (usage) root["usage"] = *usage;
+    if (timing) root["timing_ms"] = *timing;
+  }
+  return "data: " + json::dump(root) + "\n\n";
+}
+
+// ---------------------------------------------------------------- endpoints ---
+
+bool is_get_or_head(Method m) { return m == Method::Get || m == Method::Head; }
+
+void handle_health(Sink& sink) {
+  if (g_cfg.fail_health) {
+    send_json(sink, 503, error_body(503, "Loading model"));  // llamacpp.md §1
+    return;
+  }
+  json::Value v = json::Value::object();
+  v["status"] = json::Value(std::string("ok"));
+  send_json(sink, 200, v);
+}
+
+void handle_props(Sink& sink) {
+  json::Value v = json::Value::object();
+  v["build_info"] = json::Value(std::string("mockllama-0.0.0"));
+  v["model_path"] = json::Value(std::string("mock.gguf"));
+  v["model_path_aliases"] = json_array([] {
+    std::vector<json::Value> out;
+    for (const auto& m : g_cfg.models) out.push_back(json::Value(m));
+    return out;
+  }());
+  v["n_ctx"] = json::Value(kSlotCtx);
+  v["n_ctx_train"] = json::Value(kSlotCtx);
+  v["webui"] = json::Value(false);
+  v["vertexai"] = json::Value(false);
+  send_json(sink, 200, v);
+}
+
+void handle_models(Sink& sink) {
+  std::vector<json::Value> data;
+  for (const auto& m : g_cfg.models) {
+    json::Value e = json::Value::object();
+    e["id"] = json::Value(m);
+    e["object"] = json::Value(std::string("model"));
+    e["created"] = json::Value(static_cast<int64_t>(1700000000));
+    e["owned_by"] = json::Value(std::string("mockllama"));
+    data.push_back(std::move(e));
+  }
+  json::Value root = json::Value::object();
+  root["object"] = json::Value(std::string("list"));
+  root["data"] = json_array(data);
+  send_json(sink, 200, root);
+}
+
+json::Value slots_json() {
+  std::lock_guard<std::mutex> lk(g_mock.slots_mtx);
+  std::vector<json::Value> out;
+  for (const Slot& s : g_mock.slots) {
+    json::Value e = json::Value::object();
+    e["id"] = json::Value(s.id);
+    e["state"] = json::Value(std::string(s.busy ? "processing" : "idle"));
+    e["n_ctx"] = json::Value(kSlotCtx);
+    e["n_prompt"] = json::Value(s.n_prompt);
+    e["n_cache"] = json::Value(s.n_cache);
+    e["n_predict"] = json::Value(s.n_predict);
+    e["cache_prompt"] = json::Value(true);
+    out.push_back(std::move(e));
+  }
+  return json_array(out);
+}
+
+// §2: --state-file / GET /control/state — same fields.
+json::Value state_json() {
+  std::unique_lock<std::mutex> lk(g_mock.stats_mtx);
+  json::Value v = json::Value::object();
+  v["conns_seen"] = json::Value(static_cast<int64_t>(g_mock.conns_seen.size()));
+  v["requests_total"] = json::Value(static_cast<int64_t>(g_mock.requests_total));
+  v["health_probe_count"] = json::Value(static_cast<int64_t>(g_mock.health_probe_count));
+  v["erase_count"] = json::Value(static_cast<int64_t>(g_mock.erase_count));
+  lk.unlock();
+  {
+    std::lock_guard<std::mutex> gl(g_mock.gate_mtx);
+    v["max_concurrent_requests"] = json::Value(static_cast<int64_t>(g_mock.max_concurrent));
+    v["active_requests"] = json::Value(static_cast<int64_t>(g_mock.inflight));
+    v["queued_requests"] = json::Value(static_cast<int64_t>(g_mock.waiters.size()));
+  }
+  {
+    std::lock_guard<std::mutex> hl(g_mock.hold_mtx);
+    v["held_requests"] = json::Value(static_cast<int64_t>(g_mock.held.size()));
+  }
+  std::vector<json::Value> slots;
+  {
+    std::lock_guard<std::mutex> sl(g_mock.slots_mtx);
+    for (const Slot& s : g_mock.slots) {
+      json::Value e = json::Value::object();
+      e["id"] = json::Value(s.id);
+      e["state"] = json::Value(std::string(s.busy ? "processing" : "idle"));
+      e["prompt_hash"] = json::Value(hash_hex(s.prompt));
+      e["n_prompt"] = json::Value(s.n_prompt);
+      e["n_cache"] = json::Value(s.n_cache);
+      e["n_predict"] = json::Value(s.n_predict);
+      slots.push_back(std::move(e));
+    }
+  }
+  v["slots"] = json_array(slots);
+  return v;
+}
+
+void handle_slots_erase(Sink& sink, std::string_view id_text, std::string_view query) {
+  if (g_cfg.no_slots_endpoint) {
+    send_json(sink, 501, error_body(501, "slot management is disabled (mock)"));
+    return;
+  }
+  int64_t id = -1;
+  if (!parse_i64(id_text, id)) {
+    send_json(sink, 400, error_body(400, "bad slot id"));
+    return;
+  }
+  const auto action = query_get(query, "action");
+  if (!action || *action != "erase") {
+    // llamacpp.md §1: save/restore need --slot-save-path (mock never has it).
+    send_json(sink, 501, error_body(501, "action requires --slot-save-path (mock)"));
+    return;
+  }
+  bool erased = false;
+  {
+    std::lock_guard<std::mutex> lk(g_mock.slots_mtx);
+    for (Slot& s : g_mock.slots) {
+      if (s.id != id) continue;
+      s.prompt.clear();
+      s.n_prompt = 0;
+      s.n_cache = 0;
+      s.n_predict = 0;
+      erased = true;
+      break;
+    }
+  }
+  if (!erased) {
+    send_json(sink, 404, error_body(404, "no such slot"));
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_mock.stats_mtx);
+    ++g_mock.erase_count;
+  }
+  json::Value v = json::Value::object();
+  v["status"] = json::Value(std::string("ok"));
+  send_json(sink, 200, v);
+}
+
+// ---------------------------------------------------------------- generate ---
+
+// Streams `tokens` deterministic tokens at --speed. Returns false if the
+// stream was aborted (client gone / stop). With --fail-after N the connection
+// is dropped mid-stream after N data events (§2): the head carries an
+// inflated Content-Length, and returning short makes Sink close the
+// connection without completing the body — the peer sees a real EOF drop.
+bool stream_completed_precheck(Sink& sink) {
+  return !sink.client_gone() && !util::stop_requested().load(std::memory_order_relaxed);
+}
+
+bool stream_completion(Sink& sink, std::string_view model, bool chat, int64_t uncached,
+                       int64_t prompt_chars, const std::string& session, uint64_t ticket) {
+  Headers h;
+  h.add("Content-Type", "text/event-stream");
+  h.add("Cache-Control", "no-cache");
+  if (g_cfg.echo_session && !session.empty()) h.add("X-LLMP-Session", session);
+  if (g_cfg.fail_after > 0) h.add("Content-Length", "1073741824");  // drop trick (§2)
+  sink.write_head(200, h);
+
+  sleep_ms(g_cfg.first_token_delay_ms);
+  if (!stream_completed_precheck(sink)) return false;
+
+  // --hold: park after the head (in-flight is explicit to the peer, §2 choreo)
+  // with `: ping` keepalives; once released, stream the remainder immediately.
+  if (g_cfg.hold) {
+    if (!g_mock.park_until_release(ticket, sink, true)) return false;
+  }
+
+  const int64_t created = epoch_seconds();
+  int64_t events = 0;
+  const int64_t interval_ms = static_cast<int64_t>(1000.0 / g_cfg.speed);
+  for (int64_t i = 0; i < g_cfg.tokens; ++i) {
+    if (i > 0 && !g_cfg.hold) sleep_ms(interval_ms);  // pacing at --speed (§2)
+    if (!stream_completed_precheck(sink)) return false;
+    sink.write_chunk(bs(sse_chunk(model, created, chat, token_text(i), false,
+                                  nullptr, nullptr, i == 0)));
+    ++events;
+    if (g_cfg.fail_after > 0 && events >= g_cfg.fail_after) return false;  // mid-stream drop
+  }
+  const json::Value usage = usage_object(prompt_chars, g_cfg.tokens);
+  const json::Value timing = timing_object(uncached, g_cfg.tokens);
+  sink.write_chunk(bs(sse_chunk(model, created, chat, std::nullopt, true, &usage, &timing,
+                                g_cfg.tokens == 0)));
+  ++events;
+  if (g_cfg.fail_after > 0 && events >= g_cfg.fail_after) return false;
+  sink.write_chunk(bs("data: [DONE]\n\n"));
+  return !sink.client_gone();
+}
+
+void full_completion(Sink& sink, std::string_view model, bool chat, int64_t uncached,
+                     int64_t prompt_chars, const std::string& session) {
+  std::string content;
+  for (int64_t i = 0; i < g_cfg.tokens; ++i) content += token_text(i);
+  json::Value choice = json::Value::object();
+  choice["index"] = json::Value(static_cast<int64_t>(0));
+  choice["logprobs"] = json::Value();
+  choice["finish_reason"] = json::Value(std::string("stop"));
+  if (chat) {
+    json::Value msg = json::Value::object();
+    msg["role"] = json::Value(std::string("assistant"));
+    msg["content"] = json::Value(content);
+    choice["message"] = std::move(msg);
+  } else {
+    choice["text"] = json::Value(content);
+  }
+  json::Value root = json::Value::object();
+  root["id"] = json::Value(std::string(chat ? "chatcmpl-mockllama" : "cmpl-mockllama"));
+  root["object"] = json::Value(std::string(chat ? "chat.completion" : "text_completion"));
+  root["created"] = json::Value(epoch_seconds());
+  root["model"] = json::Value(std::string(model));
+  root["choices"] = json_array({std::move(choice)});
+  root["usage"] = usage_object(prompt_chars, g_cfg.tokens);
+  root["timing_ms"] = timing_object(uncached, g_cfg.tokens);
+  Headers extra;
+  if (g_cfg.echo_session && !session.empty()) extra.add("X-LLMP-Session", session);
+  send_json(sink, 200, root, &extra);
+}
+
+void handle_generate(Request& req, Sink& sink, bool chat) {
+  if (req.method != Method::Post) { method_not_allowed(sink, "POST"); return; }
+  const auto parsed = json::parse(sv(req.body));
+  const json::Value* body = std::get_if<json::Value>(&parsed);
+  if (!body || !body->is_object()) {
+    send_json(sink, 400, error_body(400, "request body is not a JSON object"));
+    return;
+  }
+  const bool stream = body->at("stream").as_bool(false);
+  const std::string model(body->at("model").as_string(g_cfg.models[0]));
+  const std::string prompt = prompt_text(*body, chat);
+  std::string session;
+  if (g_cfg.echo_session) {
+    if (const auto s = req.headers.get("X-LLMP-Session")) session = std::string(*s);
+  }
+
+  // §2: enforce --slots; excess queued forever (llama.cpp behavior).
+  uint64_t ticket = 0;
+  if (!g_mock.gate_acquire(ticket, sink)) {
+    if (!sink.client_gone()) send_json(sink, 503, error_body(503, "server busy (mock queue)"));
+    return;
+  }
+  size_t uncached = 0;
+  const size_t slot = g_mock.pick_slot(prompt, uncached);
+  const int64_t prompt_chars = static_cast<int64_t>(prompt.size());
+
+  if (g_cfg.hold && !stream) {
+    // non-stream + --hold: nothing goes on the wire until released (§2)
+    if (g_mock.park_until_release(ticket, sink, false))
+      full_completion(sink, model, chat, static_cast<int64_t>(uncached), prompt_chars, session);
+  } else if (stream) {
+    stream_completion(sink, model, chat, static_cast<int64_t>(uncached), prompt_chars, session,
+                      ticket);
+  } else {
+    full_completion(sink, model, chat, static_cast<int64_t>(uncached), prompt_chars, session);
+  }
+
+  g_mock.finish_slot(slot, prompt, g_cfg.tokens);
+  g_mock.gate_release(ticket);
+}
+
+// ------------------------------------------------------------------ router ---
+
+// Stats entry: conns seen (§2), request count, health probe count.
+void note_request(const Request& req) {
+  std::lock_guard<std::mutex> lk(g_mock.stats_mtx);
+  g_mock.conns_seen.insert(req.client_addr);
+  ++g_mock.requests_total;
+  if (req.path == "/health") ++g_mock.health_probe_count;
+}
+
+// Control endpoints (/control/release, /control/state) — shared by the main
+// and dedicated control listeners. Returns false when the path is not one.
+bool handle_control(Request& req, Sink& sink) {
+  const std::string& path = req.path;
+  if (path == "/control/release") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return true; }
+    int64_t n = 1;
+    if (const auto qn = query_get(req.query, "n")) {
+      if (!parse_i64(*qn, n)) n = INT64_MAX;  // "n=all" and friends: release all
+    }
+    if (n <= 0) {
+      send_json(sink, 400, error_body(400, "n must be > 0"));
+      return true;
+    }
+    const int released = g_mock.release_oldest(n);
+    json::Value v = json::Value::object();
+    v["released"] = json::Value(static_cast<int64_t>(released));
+    std::lock_guard<std::mutex> hl(g_mock.hold_mtx);
+    v["still_held"] = json::Value(static_cast<int64_t>(g_mock.held.size()));
+    send_json(sink, 200, v);
+    return true;
+  }
+  if (path == "/control/state") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return true; }
+    send_json(sink, 200, state_json());
+    return true;
+  }
+  return false;
+}
+
+void handle_main(Request&& req, Sink& sink) {
+  note_request(req);
+  const std::string& path = req.path;
+
+  // Control endpoints stay responsive even when --fail-hang wedges the model
+  // side (that is the point of --control-port).
+  if (handle_control(req, sink)) return;
+
+  if (g_cfg.fail_hang) {
+    // §2: accept the TCP conn, then NEVER respond (wedged-backend sim).
+    while (!util::stop_requested().load(std::memory_order_relaxed) && !sink.probe_hangup())
+      sleep_ms(25);
+    return;  // no head written; the connection just dies
+  }
+
+  if (path == "/health") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
+    handle_health(sink);
+  } else if (path == "/props") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
+    handle_props(sink);
+  } else if (path == "/v1/models") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
+    handle_models(sink);
+  } else if (path == "/slots") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
+    if (g_cfg.no_slots_endpoint) {
+      send_json(sink, 501, error_body(501, "slot management is disabled (mock)"));
+      return;
+    }
+    send_json(sink, 200, slots_json());
+  } else if (util::starts_with_ic(path, "/slots/")) {
+    if (req.method != Method::Post) { method_not_allowed(sink, "POST"); return; }
+    handle_slots_erase(sink, path.substr(7), req.query);
+  } else if (path == "/v1/chat/completions") {
+    handle_generate(req, sink, true);
+  } else if (path == "/v1/completions") {
+    handle_generate(req, sink, false);
+  } else {
+    send_json(sink, 404, error_body(404, "unknown path"));
+  }
+}
+
+void handle_control_only(Request&& req, Sink& sink) {
+  note_request(req);
+  if (handle_control(req, sink)) return;
+  send_json(sink, 404, error_body(404, "control port serves /control/* only"));
+}
+
+// ------------------------------------------------------------------- setup ---
+
+void usage() {
+  std::printf(
+      "usage: mockllama --port P [--slots N] [--model NAME[,NAME2]]\n"
+      "                 [--speed TOKS] [--first-token-delay MS] [--tokens N]\n"
+      "                 [--hold] [--control-port P]\n"
+      "                 [--fail-connect] [--fail-health] [--no-slots-endpoint]\n"
+      "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
+      "                 [--state-file PATH] [--sse-ping-interval MS]\n"
+      "                 [--log-level L] [--help]\n");
+}
+
+// value form: --key VALUE or --key=VALUE (i advanced past the value).
+bool take_value(int argc, char** argv, int& i, const std::string& arg, std::string& out) {
+  const size_t eq = arg.find('=');
+  if (eq != std::string::npos) { out = arg.substr(eq + 1); return true; }
+  if (i + 1 < argc) { out = argv[++i]; return true; }
+  std::fprintf(stderr, "mockllama: %s requires a value\n", arg.c_str());
+  return false;
+}
+
+bool parse_args(int argc, char** argv) {
+  bool have_port = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    const std::string key = arg.substr(0, arg.find('='));
+    std::string val;
+    if (arg == "--help") { usage(); std::exit(0); } else if (key == "--port") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      int64_t p = 0;
+      if (!parse_i64(val, p) || p < 0 || p > 65535) {
+        std::fprintf(stderr, "mockllama: bad --port\n");
+        return false;
+      }
+      g_cfg.port = static_cast<uint16_t>(p);
+      have_port = true;
+    } else if (key == "--control-port") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      int64_t p = 0;
+      if (!parse_i64(val, p) || p < 0 || p > 65535) {
+        std::fprintf(stderr, "mockllama: bad --control-port\n");
+        return false;
+      }
+      g_cfg.control_port = static_cast<uint16_t>(p);
+      g_cfg.has_control_port = true;
+    } else if (key == "--slots") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      int64_t n = 0;
+      if (!parse_i64(val, n) || n < 1) { std::fprintf(stderr, "mockllama: bad --slots\n"); return false; }
+      g_cfg.slots = static_cast<int>(n);
+    } else if (key == "--model") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      g_cfg.models.clear();
+      for (auto part : util::split(val, ','))
+        if (!part.empty()) g_cfg.models.emplace_back(part);
+      if (g_cfg.models.empty()) { std::fprintf(stderr, "mockllama: bad --model\n"); return false; }
+    } else if (key == "--speed") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      errno = 0;
+      char* end = nullptr;
+      const double s = std::strtod(val.c_str(), &end);
+      if (errno != 0 || !end || *end != '\0' || !(s > 0.0)) {
+        std::fprintf(stderr, "mockllama: bad --speed\n");
+        return false;
+      }
+      g_cfg.speed = s;
+    } else if (key == "--first-token-delay") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (!parse_i64(val, g_cfg.first_token_delay_ms) || g_cfg.first_token_delay_ms < 0) {
+        std::fprintf(stderr, "mockllama: bad --first-token-delay\n");
+        return false;
+      }
+    } else if (key == "--tokens") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (!parse_i64(val, g_cfg.tokens) || g_cfg.tokens < 0) {
+        std::fprintf(stderr, "mockllama: bad --tokens\n");
+        return false;
+      }
+    } else if (key == "--sse-ping-interval") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (!parse_i64(val, g_cfg.sse_ping_interval_ms) || g_cfg.sse_ping_interval_ms < 1) {
+        std::fprintf(stderr, "mockllama: bad --sse-ping-interval\n");
+        return false;
+      }
+    } else if (key == "--fail-after") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (!parse_i64(val, g_cfg.fail_after) || g_cfg.fail_after < 1) {
+        std::fprintf(stderr, "mockllama: bad --fail-after\n");
+        return false;
+      }
+    } else if (key == "--state-file") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      g_cfg.state_file = val;
+    } else if (key == "--log-level") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      const auto lvl = util::parse_log_level(val);
+      if (!lvl) { std::fprintf(stderr, "mockllama: bad --log-level\n"); return false; }
+      g_cfg.log_level = *lvl;
+    } else if (key == "--hold") {
+      g_cfg.hold = true;
+      if (arg.find('=') != std::string::npos) { std::fprintf(stderr, "mockllama: --hold takes no value\n"); return false; }
+    } else if (key == "--fail-connect") {
+      g_cfg.fail_connect = true;
+    } else if (key == "--fail-health") {
+      g_cfg.fail_health = true;
+    } else if (key == "--no-slots-endpoint") {
+      g_cfg.no_slots_endpoint = true;
+    } else if (key == "--fail-hang") {
+      g_cfg.fail_hang = true;
+    } else if (key == "--echo-session") {
+      g_cfg.echo_session = true;
+    } else {
+      std::fprintf(stderr, "mockllama: unknown argument %s\n", arg.c_str());
+      return false;
+    }
+  }
+  if (!have_port) { std::fprintf(stderr, "mockllama: --port is required\n"); return false; }
+  return true;
+}
+
+// --fail-connect: bind just long enough to learn a port, then refuse.
+uint16_t refuse_port() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(g_cfg.port);
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  socklen_t len = sizeof a;
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  const uint16_t port = ntohs(a.sin_port);
+  ::close(fd);  // never listen: peers get ECONNREFUSED
+  return port;
+}
+
+void write_state_file() {
+  if (g_cfg.state_file.empty()) return;
+  std::ofstream out(g_cfg.state_file, std::ios::trunc);
+  if (!out) {
+    util::log(util::LogLevel::Error, kModule, "cannot write --state-file");
+    return;
+  }
+  out << json::dump(state_json(), true) << "\n";
+  out.close();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (!parse_args(argc, argv)) { usage(); return 2; }
+  util::log_init(g_cfg.log_level, "", false);
+  util::install_signal_handlers();
+
+  g_mock.free_slots = g_cfg.slots;
+  for (int i = 0; i < g_cfg.slots; ++i) {
+    Slot s;
+    s.id = i;
+    g_mock.slots.push_back(std::move(s));
+  }
+
+  util::log(util::LogLevel::Info, kModule,
+            "model=" + g_cfg.models[0] + " slots=" + std::to_string(g_cfg.slots) +
+                " speed=" + std::to_string(g_cfg.speed) + " tok/s tokens=" +
+                std::to_string(g_cfg.tokens) + (g_cfg.hold ? " HOLD" : ""));
+
+  if (g_cfg.fail_connect) {
+    const uint16_t port = refuse_port();
+    if (port == 0) {
+      std::fprintf(stderr, "mockllama: cannot reserve a port (--fail-connect)\n");
+      return 3;
+    }
+    std::printf("mockllama refusing on 127.0.0.1:%u\n", port);
+    std::fflush(stdout);
+    while (!util::stop_requested().load(std::memory_order_relaxed)) sleep_ms(50);
+    write_state_file();
+    return 0;
+  }
+
+  http::Server srv;
+  std::string err;
+  if (!srv.listen("127.0.0.1", g_cfg.port, err)) {
+    std::fprintf(stderr, "mockllama: listen failed: %s\n", err.c_str());
+    return 3;
+  }
+  // Port-discovery handshake (§2 pins no mechanism; stdout lines below,
+  // main port first, then the control port when configured).
+  std::printf("mockllama listening on 127.0.0.1:%u\n", srv.port());
+  std::fflush(stdout);
+  http::Server ctrl_srv;
+  std::thread ctrl_th;
+  if (g_cfg.has_control_port) {
+    if (!ctrl_srv.listen("127.0.0.1", g_cfg.control_port, err)) {
+      std::fprintf(stderr, "mockllama: control listen failed: %s\n", err.c_str());
+      return 3;
+    }
+    ctrl_th = std::thread([&ctrl_srv] { ctrl_srv.serve(handle_control_only); });
+    std::printf("mockllama control on 127.0.0.1:%u\n", ctrl_srv.port());
+    std::fflush(stdout);
+  }
+
+  srv.serve(handle_main);  // accept loop on main thread; wakes on SIGINT/SIGTERM
+
+  if (g_cfg.has_control_port) {
+    ctrl_srv.stop();
+    if (ctrl_th.joinable()) ctrl_th.join();
+  }
+  write_state_file();  // §2: dump JSON state on exit (clean shutdown path)
+  return 0;
 }
