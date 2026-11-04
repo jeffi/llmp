@@ -175,9 +175,17 @@ TEST(soak_mixed_traffic_is_clean) {
     long local_bad = 0;
     for (int i = 0; i < kStreamReqs; ++i) {
       std::string got;
+      long chunk_reads = 0;
+      bool head_at_receipt = false;  // #22: on_head ran BEFORE the first chunk_cb
+      int head_status = 0;
       const auto r = sclient.post_stream(
           "/stream", Headers{}, httptest::span_of("{}"),
+          [&](const Client::Head& head) {
+            head_at_receipt = chunk_reads == 0;  // strictly first
+            head_status = head.status;
+          },
           [&](std::span<const std::byte> part) {
+            ++chunk_reads;
             got += httptest::string_of(Bytes(part.begin(), part.end()));
             return true;
           },
@@ -188,6 +196,9 @@ TEST(soak_mixed_traffic_is_clean) {
         continue;
       }
       if (stream->head.status != 200) ++local_bad;
+      // #22: head delivered at receipt (before any chunk), same head as the
+      // terminal Stream return.
+      if (!head_at_receipt || head_status != 200) ++local_bad;
       std::string want;
       for (int k = 0; k < 4; ++k)
         want += "data: " + std::string(static_cast<std::size_t>(k), 'x') + "\n\n";

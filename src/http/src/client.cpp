@@ -610,6 +610,7 @@ std::variant<Response, Client::Error> Client::probe_post(std::string_view path,
 
 std::variant<Client::Stream, Client::Error> Client::post_stream(
     std::string_view path, const Headers& headers, std::span<const std::byte> body,
+    HeadCb on_head,
     std::function<bool(std::span<const std::byte>)> chunk_cb,
     const std::atomic<bool>& cancel_flag) {
   // §8: stream reads are untimed; cancel_flag (and process stop) are checked
@@ -653,6 +654,11 @@ std::variant<Client::Stream, Client::Error> Client::post_stream(
                                        : Error::RecvEof;
   }
   Stream stream{Head{rh.status, rh.headers}};
+  // §2 (amendment #22): on_head fires EXACTLY ONCE, immediately after the head
+  // parses and before any chunk_cb call — the caller owns the stream from here.
+  // A mid-stream Error afterwards still returns Error, but the caller already
+  // has the head (started relay); nothing here resurrects or withholds it.
+  if (on_head) on_head(stream.head);
   bool cb_stopped = false;
   if (!reader.stream(rh, chunk_cb, &err, &cb_stopped)) {
     ::close(fd);  // mid-stream failure: closed by its owner, never pooled (§2)

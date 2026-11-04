@@ -116,6 +116,15 @@ if(TEST test_acquire_wrapper)
   set_tests_properties(test_acquire_wrapper PROPERTIES LABELS "core;concurrency")
 endif()
 
+# test_relay_stream measures relayed inter-event gaps against a direct-
+# connection baseline taken in the same process; under unbounded
+# ctest --parallel with ASan a scheduler stall once pushed a single gap past
+# direct_max + slack. RUN_SERIAL (honoured by ctest --parallel) keeps the
+# §3 <25 ms bound honest instead of weakening it.
+if(TEST test_relay_stream)
+  set_tests_properties(test_relay_stream PROPERTIES RUN_SERIAL TRUE)
+endif()
+
 # Purity: every public header must compile standalone (00-infra §4).
 add_test(NAME header_purity
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/header-purity.sh

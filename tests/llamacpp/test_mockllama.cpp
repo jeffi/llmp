@@ -85,7 +85,10 @@ StreamResult stream_post(Client& c, std::string_view path, std::string_view body
     if (on_event) on_event(out.n_events);
   });
   std::atomic<bool> no_cancel{false};
+  // on_head (#22) is unused by this harness: status/session come from the
+  // terminal Stream return below (these are clean completions).
   const auto r = c.post_stream(path, headers, span_of(body),
+                               [](const Client::Head&) {},
                                [&](std::span<const std::byte> part) {
                                  out.raw += string_of(Bytes(part.begin(), part.end()));
                                  obs.feed(part);

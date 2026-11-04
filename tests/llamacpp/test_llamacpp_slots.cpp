@@ -285,6 +285,7 @@ TEST(test_erase_live_mockllama_and_processing) {
   std::thread th([&] {
     const auto r = env.clients[0]->post_stream(
         "/v1/chat/completions", http::Headers{}, span_of(mtest::chat_body("hold", true)),
+        [](const http::Client::Head&) {},  // on_head (#22): unused here
         [](std::span<const std::byte>) { return true; }, no_cancel);
     (void)r;
     done.store(true);

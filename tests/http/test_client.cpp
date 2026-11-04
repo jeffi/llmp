@@ -328,8 +328,16 @@ TEST(client_streaming_response_reassembly) {
   std::string seen;
   std::atomic<bool> cancel{false};
   std::atomic<int> reads{0};
+  bool head_at_receipt = false;  // #22: on_head ran BEFORE the first chunk_cb
+  int head_status_at_receipt = 0;
+  std::atomic<int> head_calls{0};  // #22: exactly-once contract
   const auto r = client.post_stream(
       "/v1/chat/completions", Headers{}, httptest::span_of("{}"),
+      [&](const Client::Head& head) {
+        ++head_calls;
+        head_at_receipt = reads.load() == 0;
+        head_status_at_receipt = head.status;
+      },
       [&](std::span<const std::byte> part) {
         reads.fetch_add(1);
         seen += httptest::string_of(
@@ -342,6 +350,9 @@ TEST(client_streaming_response_reassembly) {
   REQUIRE(std::holds_alternative<Client::Stream>(r));
   const Client::Stream& stream = std::get<Client::Stream>(r);
   CHECK_EQ(stream.head.status, 200);
+  CHECK(head_at_receipt);  // amendment #22: head delivered at receipt
+  CHECK_EQ(head_calls.load(), 1);  // #22: on_head fires exactly once
+  CHECK_EQ(head_status_at_receipt, 200);
   const auto ct = stream.head.headers.get("content-type");
   const std::string ct_value(ct.value_or(""));
   CHECK_EQ(ct_value, "text/event-stream");
@@ -371,6 +382,7 @@ TEST(client_stream_cancel_flag_stops_promptly) {
   Client client(httptest::client_config(server.port()));
   std::atomic<bool> cancel{false};
   int got = 0;
+  bool head_at_receipt = false;  // #22: on_head ran BEFORE the first chunk_cb
   std::thread canceller([&] {
     std::this_thread::sleep_for(llmp::test::latency(60));
     cancel.store(true);
@@ -378,6 +390,7 @@ TEST(client_stream_cancel_flag_stops_promptly) {
   const auto started = std::chrono::steady_clock::now();
   const auto r = client.post_stream(
       "/stream", Headers{}, httptest::span_of("{}"),
+      [&](const Client::Head&) { head_at_receipt = got == 0; },
       [&](std::span<const std::byte>) { ++got; return true; }, cancel);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - started);
@@ -385,6 +398,9 @@ TEST(client_stream_cancel_flag_stops_promptly) {
   // §8: a cancelled stream must stop within ~one poll slice of the flag.
   CHECK(elapsed <= llmp::test::latency(600));
   CHECK(got >= 1);
+  // #22: the head arrived at receipt (before any chunk); the terminal state
+  // after the cancel is still an Error even though the head was delivered.
+  CHECK(head_at_receipt);
   CHECK(std::holds_alternative<Error>(r));
   CHECK_EQ(client.busy_conns(), std::size_t{0});
   CHECK_TRUE(llmp::test::wait_until([&] { return handler_done.load(); },
