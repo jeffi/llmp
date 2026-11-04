@@ -110,6 +110,19 @@ foreach(mod util json status http core llamacpp proxy)
   endforeach()
 endforeach()
 
+# Integration scenario suite (app-integration §3): llmp + mockllama subprocesses.
+file(GLOB integ_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_*.cpp")
+foreach(tsrc ${integ_tests})
+  get_filename_component(tname ${tsrc} NAME_WE)
+  add_executable(${tname} ${tsrc})
+  add_dependencies(${tname} llmp mockllama)
+  target_link_libraries(${tname} PRIVATE testkit llmp_proxy)   # verify transitivity; add libs if link fails
+  llmp_warnings(${tname})
+  add_test(NAME ${tname} COMMAND ${tname})
+  set_tests_properties(${tname} PROPERTIES
+    ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}" LABELS "integration")
+endforeach()
+
 # test_acquire_wrapper uses real threads (L8 ticket waits + foreign releases)
 # but its filename misses the concurrency regex above — TSan must still run it.
 if(TEST test_acquire_wrapper)

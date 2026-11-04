@@ -1,12 +1,437 @@
-// llmp — M0 stub binary. Real wiring lands at M5
-// (docs/spec/llmp/modules/app-integration.md §2: options → logger →
-// registry → router → status bus/views → http server → signals).
-#include <cstdio>
+// llmp — the binary. PURE ASSEMBLY (app-integration.md §1): options → logger →
+// registry/affinity(+EvictSink)/policy/router → status model/views → one
+// http::Client + Adapter per backend → ModelRegistry → HealthPoller → Pipeline
+// → http::Server. NO policy/decision logic lives here: every routing, queueing
+// and cache decision belongs to core/llamacpp/proxy. This file wires, sequences
+// threads (§4.4 join order), prints the operator banner, and exits per §9.
+#include <sys/resource.h>
+#include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <variant>
+#include <vector>
+
+#include <poll.h>
+
+#include <llmp/core/affinity.hpp>
+#include <llmp/core/backend.hpp>
+#include <llmp/core/policy.hpp>
+#include <llmp/core/router.hpp>
+#include <llmp/http/client.hpp>
+#include <llmp/http/server.hpp>
+#include <llmp/llamacpp/adapter.hpp>
+#include <llmp/proxy/pipeline.hpp>
+#include <llmp/status/model.hpp>
+#include <llmp/status/view.hpp>
+#include <llmp/status/viewthread.hpp>
+#include <llmp/util/argparse.hpp>
+#include <llmp/util/log.hpp>
+#include <llmp/util/options.hpp>
+#include <llmp/util/signal.hpp>
+#include <llmp/util/time.hpp>
 #include <llmp/version.hpp>
 
-int main(int, char**) {
-  std::fprintf(stderr, "llmp %s (%s, %s) — M0 stub, not implemented yet\n",
-               llmp::version(), llmp::compiler(), llmp::platform());
-  return 1;
+namespace {
+
+namespace core = llmp::core;
+namespace http = llmp::http;
+namespace llamacpp = llmp::llamacpp;
+namespace proxy = llmp::proxy;
+namespace status = llmp::status;
+namespace util = llmp::util;
+
+constexpr std::string_view kModule = "app";
+constexpr int kEvictQueueCap = 256;  // llmp-spec §5.5 C10
+
+std::string dur_str(util::Duration d) {
+  if (util::is_indefinite(d)) return "inf";
+  const double secs = static_cast<double>(d.count()) / 1000.0;
+  char buf[48];
+  std::snprintf(buf, sizeof buf, "%gs", secs);
+  return std::string(buf);
+}
+
+// ------------------------------------------------------------- EvictSink ----
+// App-owned bounded notice queue (llmp-spec §5.5 C10, §4.4 L6): the
+// AffinityIndex pushes here (possibly under L3); the maintenance ticker drains
+// it. Overflow drops the oldest notice and raises EvAlert{evict_queue_overflow}
+// (legal L6 → L4 nesting).
+class EvictQueue {
+ public:
+  explicit EvictQueue(status::StatusModel& model) : model_(&model) {}
+
+  void push(core::EvictNotice notice) {  // non-blocking contract
+    std::lock_guard<std::mutex> g(mtx_);
+    if (queue_.size() >= static_cast<size_t>(kEvictQueueCap)) {
+      queue_.pop_front();
+      model_->emit(status::EvAlert{
+          "evict_queue_overflow", util::LogLevel::Warn,
+          "evict notice queue full (cap " + std::to_string(kEvictQueueCap) +
+              "); dropped oldest eviction notice"});
+    }
+    queue_.push_back(std::move(notice));
+  }
+
+  std::deque<core::EvictNotice> drain() {
+    std::lock_guard<std::mutex> g(mtx_);
+    std::deque<core::EvictNotice> out;
+    out.swap(queue_);
+    return out;
+  }
+
+ private:
+  status::StatusModel* model_;
+  std::mutex mtx_;  // L6, leaf (except the legal L6 → L4 overflow alert)
+  std::deque<core::EvictNotice> queue_;
+};
+
+// ------------------------------------------------------- Shutdown view ------
+// The §1.6 retirement log line: emitted on the view thread (T5) during the
+// render pass that observes stop_requested — immediately before T5 joins, so
+// the console records its own retirement.
+class ShutdownNoticeView : public status::View {
+ public:
+  void render(util::TimePoint, status::StatusModel&) override {
+    if (!logged_ && util::stop_requested().load(std::memory_order_relaxed)) {
+      logged_ = true;
+      util::log(util::LogLevel::Info, kModule,
+                "Shutdown: all workers joined; status views retiring");
+    }
+  }
+
+ private:
+  bool logged_ = false;
+};
+
+// ------------------------------------------------------------- fd budget ----
+// llmp-spec §8: need = max_clients + Σ(slots+2) + 32; query RLIMIT_NOFILE,
+// attempt to raise the soft limit to hard; if still short, shrink the
+// effective --max-clients (WARN). The effective value lands in the banner.
+struct FdBudget {
+  uint64_t need = 0;
+  uint64_t limit = 0;        // effective soft limit after the raise attempt
+  int effective_max_clients = 0;
+  bool raised = false;
+  bool shrunk = false;
+};
+
+FdBudget setup_fd_budget(util::Options& opts) {
+  FdBudget fd;
+  uint64_t reserve = 32;  // §8 fixed headroom
+  for (const auto& b : opts.backends)
+    reserve += static_cast<uint64_t>(b.slots) + 2ULL;  // one Client pool each
+  fd.need = reserve + static_cast<uint64_t>(opts.max_clients);
+
+  struct rlimit lim {};
+  if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) {
+    fd.limit = 0;  // unknown: report 0, keep the configured max_clients
+    fd.effective_max_clients = opts.max_clients;
+    return fd;
+  }
+  if (lim.rlim_cur < lim.rlim_max) {
+    struct rlimit want = lim;
+    want.rlim_cur = lim.rlim_max;
+    if (::setrlimit(RLIMIT_NOFILE, &want) == 0) fd.raised = true;
+  }
+  if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) fd.raised = false;
+  fd.limit = lim.rlim_cur == RLIM_INFINITY ? ~uint64_t{0} : lim.rlim_cur;
+
+  if (lim.rlim_cur != RLIM_INFINITY &&
+      fd.need > static_cast<uint64_t>(lim.rlim_cur)) {
+    const long long room =
+        static_cast<long long>(lim.rlim_cur) - static_cast<long long>(reserve);
+    const int shrunk = room < 1 ? 1 : static_cast<int>(room);
+    util::log(util::LogLevel::Warn, kModule,
+              "fd limit " + std::to_string(lim.rlim_cur) +
+                  " is below the need (" + std::to_string(fd.need) +
+                  "); reducing max-clients from " +
+                  std::to_string(opts.max_clients) + " to " +
+                  std::to_string(shrunk));
+    opts.max_clients = shrunk;
+    fd.effective_max_clients = shrunk;
+    fd.shrunk = true;
+  } else {
+    fd.effective_max_clients = opts.max_clients;
+  }
+  return fd;
+}
+
+// ----------------------------------------------------------------- banner ---
+// §1.5 — the operator's ground truth, all at Info through util::log (stderr,
+// or --log-file). The "listening on <host>:<port>" line carries the EFFECTIVE
+// bound port (bind-0 discovery for tests, like mockllama's stdout handshake).
+void print_banner(const util::Options& opts, uint16_t bound_port,
+                  const FdBudget& fd) {
+  util::log(util::LogLevel::Info, kModule,
+            std::string("llmp ") + llmp::version() + " (" + llmp::build_type() +
+                ", " + llmp::compiler() + ")");
+  util::log(util::LogLevel::Info, kModule,
+            "listening on " + opts.listen_host + ":" + std::to_string(bound_port));
+  for (const auto& b : opts.backends) {
+    std::string line = "backend " + b.name + " url=http://" + b.host + ":" +
+                       std::to_string(b.port) + " slots=" + std::to_string(b.slots) +
+                       " speed=" + std::to_string(b.speed);
+    if (!b.model.empty()) line += " model=" + b.model;
+    util::log(util::LogLevel::Info, kModule, line);
+  }
+  const char* bfp = opts.bound_full_policy == util::BoundFullPolicy::Wait
+                        ? "wait"
+                        : (opts.bound_full_policy == util::BoundFullPolicy::Spill
+                               ? "spill"
+                               : "reject");
+  util::log(util::LogLevel::Info, kModule,
+            std::string("policy: queue-timeout=") + dur_str(opts.queue_timeout) +
+                " bound-full=" + bfp + " cache-reserve=" + dur_str(opts.cache_reserve) +
+                " session-ttl=" + dur_str(opts.session_ttl) +
+                " max-bindings=" + std::to_string(opts.max_bindings) +
+                " warm-penalty=" +
+                (opts.warm_penalty_enabled ? std::to_string(opts.warm_penalty)
+                                           : std::string("off")) +
+                " retries=" + std::to_string(opts.retries));
+  util::log(util::LogLevel::Info, kModule,
+            "health: interval=" + dur_str(opts.health_interval) +
+                " offline-probe-interval=" + dur_str(opts.offline_probe_interval) +
+                " probe-timeout=" + dur_str(opts.probe_timeout) +
+                " tick=" + dur_str(opts.tick_interval) +
+                " idle-conn-reap=" + dur_str(opts.idle_conn_reap) +
+                " erase-on-evict=" + (opts.erase_on_evict ? "on" : "off"));
+  util::log(util::LogLevel::Info, kModule,
+            "status: interval=" + dur_str(opts.status_interval) +
+                " request-log=" + (opts.request_log ? "on" : "off") +
+                " backend-header=" + (opts.send_backend_header ? "on" : "off") +
+                " jsonl=" + (opts.log_json ? "on" : "off"));
+  util::log(util::LogLevel::Info, kModule,
+            "fds: need=" + std::to_string(fd.need) +
+                " limit=" +
+                (fd.limit == ~uint64_t{0} ? std::string("unlimited")
+                                          : std::to_string(fd.limit)) +
+                (fd.raised ? " (raised to hard)" : std::string()) +
+                " max-clients=" + std::to_string(fd.effective_max_clients) +
+                (fd.shrunk ? " (shrunk to fit)" : std::string()));
+}
+
+// ------------------------------------------------------------ ticker wake ----
+// Sleeps `ms`, returning false if the stop flag / wake pipe fired first
+// (llmp-spec §4.4: pipe + bounded slices, never a blind long sleep).
+bool ticker_sleep(int ms) {
+  const int wfd = util::wakeup_fd();
+  if (wfd < 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    return !util::stop_requested().load(std::memory_order_relaxed);
+  }
+  pollfd p{wfd, POLLIN, 0};
+  const int r = ::poll(&p, 1, ms);
+  if (r > 0) {  // drain the self-pipe so a later wait actually blocks
+    char sink[64];
+    while (::read(wfd, sink, sizeof sink) > 0) {
+    }
+  }
+  return !util::stop_requested().load(std::memory_order_relaxed);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  // ---- §1.1 CLI → Options → validate (exit 2 on usage/config error) ----
+  const util::ParseResult parsed = util::parse_args(argc, argv);
+  if (const auto* code = std::get_if<int>(&parsed.value))
+    return *code;  // --help / --version already printed to stdout (exit 0)
+  if (const auto* err = std::get_if<std::string>(&parsed.value)) {
+    std::fprintf(stderr, "llmp: %s\n", err->c_str());
+    return 2;
+  }
+  util::Options opts = std::get<util::Options>(parsed.value);
+  if (const std::string verr = util::validate(opts); !verr.empty()) {
+    std::fprintf(stderr, "llmp: config error: %s\n", verr.c_str());
+    return 2;
+  }
+
+  util::log_init(opts.log_level, opts.log_file, opts.log_json);
+  util::install_signal_handlers();
+
+  // ---- §8 fd budget: raise RLIMIT_NOFILE, shrink --max-clients if short ----
+  const FdBudget fd = setup_fd_budget(opts);
+
+  // ---- §1.2 component assembly ----
+  status::StatusModel model;
+  EvictQueue evicts(model);
+
+  core::BackendRegistry registry(opts);
+  core::AffinityIndex affinity(
+      core::AffinityIndex::Config{opts.session_ttl, opts.max_bindings}, &model,
+      [&evicts](core::EvictNotice n) { evicts.push(std::move(n)); });  // C10
+  core::StaticWeightPolicy policy(affinity, opts);
+  core::Router router(registry, affinity, policy, opts, &model, nullptr);
+
+  // C18 gauges — pulled BEFORE L4 (StatusModel enforces the unlocked window):
+  // Server::active_conns (L1), Router::snapshot + queued_oldest_age (L3),
+  // AffinityIndex::size, Adapter erase counters. The pull supplies the
+  // backend rows; the event mirror merges health on top (status.md §4).
+  std::map<std::string, llamacpp::Adapter*> adapters_by_name;  // wired below
+  model.set_pull_gauges([&router, &affinity, &adapters_by_name](
+                            status::StatusModel::Snapshot& s) {
+    const util::TimePoint now = util::now();
+    for (const auto& b : router.snapshot(now)) {
+      status::StatusModel::BackendSnap* row = nullptr;
+      for (auto& e : s.backends)
+        if (e.name == b.cfg.name) row = &e;
+      if (!row) {
+        s.backends.emplace_back();
+        row = &s.backends.back();
+        row->name = b.cfg.name;
+      }
+      row->url = "http://" + b.cfg.host + ":" + std::to_string(b.cfg.port);
+      row->slots = b.cfg.slots;
+      row->active = b.active;
+      row->queued = b.queued;
+      row->warm_holder = b.warm_holder;
+      row->last_error = b.last_error;
+      row->last_down_since = b.down_since;
+      row->oldest_lease_age_s = b.oldest_lease_age_s;
+      if (auto it = adapters_by_name.find(b.cfg.name);
+          it != adapters_by_name.end())
+        row->erase_count = it->second->erase_count();
+    }
+    s.queue_depth = router.queued_total();
+    s.bindings_total = static_cast<int>(affinity.size());
+    // §5.3: 0 when queue_depth == 0 — Router::queued_oldest_age's no-waiter
+    // sentinel is -1.0 and the renderer emits the snapshot verbatim, so the
+    // clamp is applied here at the C18 boundary (reported spec/code NOTE gap).
+    const double qage = router.queued_oldest_age(now);
+    s.queued_oldest_age_s = qage > 0.0 ? qage : 0.0;
+  });
+
+  // One Client (max_conns = slots + 2, §8) + one Adapter per backend, in
+  // Options order — positional identity with BackendId i+1 (adapter.hpp
+  // NOTE(M4)) — so adapters_by_name is only a gauge convenience.
+  std::map<std::string, std::unique_ptr<http::Client>> clients;
+  std::vector<std::unique_ptr<llamacpp::Adapter>> adapters;
+  std::vector<llamacpp::Adapter*> adapter_ptrs;
+  llamacpp::ModelRegistry models;
+  core::BackendId bid = 0;
+  for (const auto& b : opts.backends) {
+    ++bid;
+    http::Client::Config cc;
+    cc.host = b.host;
+    cc.port = b.port;
+    cc.max_conns = static_cast<size_t>(b.slots) + 2;  // §8
+    cc.connect_timeout = opts.connect_timeout;
+    cc.nonstream_read_timeout = util::Duration{600000};  // §8: 600 s non-stream
+    cc.probe_timeout = opts.probe_timeout;
+    cc.idle_reap = opts.idle_conn_reap;
+    auto client = std::make_unique<http::Client>(cc);
+    http::Client* client_raw = client.get();
+    clients[b.name] = std::move(client);
+    auto adapter = std::make_unique<llamacpp::Adapter>(bid, *client_raw, &model,
+                                                       opts.log_level);
+    adapters_by_name[b.name] = adapter.get();
+    adapter_ptrs.push_back(adapter.get());
+    adapters.push_back(std::move(adapter));
+  }
+
+  llamacpp::HealthPoller poller(adapter_ptrs, router, models, opts);
+
+  std::map<std::string, http::Client*> raw_clients;
+  for (auto& [name, c] : clients) raw_clients[name] = c.get();
+  proxy::Pipeline::Deps deps{router,       affinity,  registry, models,
+                             model,        opts,      std::move(raw_clients),
+                             util::stop_requested()};
+  proxy::Pipeline pipeline(std::move(deps));
+
+  // ---- §1.4 http server: limits + handler ----
+  http::Server server;
+  server.set_limits(32U << 10, opts.max_body_bytes, opts.max_clients,
+                    opts.client_idle_timeout);
+  std::string err;
+  if (!server.listen(opts.listen_host, opts.listen_port, err)) {
+    util::log(util::LogLevel::Error, kModule, "listen " + opts.listen_host +
+                                                  ":" + std::to_string(opts.listen_port) +
+                                                  " failed: " + err);
+    return 3;
+  }
+
+  // ---- §1.5 banner (effective bound port — bind-0 discovery handshake) ----
+  print_banner(opts, server.port(), fd);
+
+  // ---- §1.3 threads: ticker (T3), health poller (T4), views (T5) ----
+  const int tick_ms =
+      opts.tick_interval.count() > 0 && !util::is_indefinite(opts.tick_interval)
+          ? static_cast<int>(
+                opts.tick_interval.count() < 100 ? opts.tick_interval.count() : 100)
+          : 100;
+  std::thread ticker([&] {
+    // Maintenance loop (§4.2): TTL/LRU sweep, idle-connection reaping (C20),
+    // EvictSink drain → Adapter::erase_idle_slots (--erase-on-evict, skipping
+    // BackendDown notices; the Adapter debounces the calls itself, C11).
+    util::TimePoint last_tick{};
+    while (ticker_sleep(tick_ms)) {
+      const util::TimePoint now = util::now();
+      if (opts.tick_interval.count() > 0 && !util::is_indefinite(opts.tick_interval) &&
+          now - last_tick < opts.tick_interval)
+        continue;
+      last_tick = now;
+      affinity.sweep(now);  // C12 → EvictSink (C10) + events (C9)
+      for (auto& [name, c] : clients) c->reap_idle(now);
+      if (opts.erase_on_evict) {
+        const auto notices = evicts.drain();
+        std::vector<core::BackendId> touched;
+        for (const auto& n : notices) {
+          if (n.reason == core::EvictReason::BackendDown) continue;  // C11
+          if (std::find(touched.begin(), touched.end(), n.backend) ==
+              touched.end())
+            touched.push_back(n.backend);
+        }
+        for (const core::BackendId id : touched) {
+          if (id >= 1 && id <= adapters.size()) {
+            std::string eerr;
+            adapters[id - 1]->erase_idle_slots(eerr, now);  // C11: debounced
+          }
+        }
+      }
+    }
+  });
+  std::thread health_poller_th([&] {
+    // Health-poller ticker: probes are serial and fully bounded by
+    // --probe-timeout inside the poller; fine slices keep the accelerated
+    // test cadences honest without busy waiting.
+    while (ticker_sleep(100)) poller.tick(util::now());
+  });
+
+  std::vector<std::unique_ptr<status::View>> views;
+  views.push_back(std::make_unique<status::ConsoleStatusView>(
+      status::ConsoleStatusView::Config{opts.status_interval, opts.request_log}));
+  if (opts.log_json) views.push_back(std::make_unique<status::JsonlEventView>());
+  views.push_back(std::make_unique<ShutdownNoticeView>());
+  status::ViewThread view_thread(model, std::move(views), util::Duration{250},
+                                 util::stop_requested());
+  view_thread.start();
+
+  // ---- §1.4 accept loop on the main thread (T1); returns on SIGINT/SIGTERM
+  // (util wake pipe) or stop(), then drains workers ≤ 30 s (§4.4 T2) ----
+  server.serve(
+      [&pipeline](http::Request&& req, http::Server::Sink& sink) {
+        pipeline.handle(std::move(req), sink);
+      });
+
+  // ---- §1.6 graceful shutdown, §4.4 join order:
+  // T1 accept + T2 workers are complete inside serve(); T3 → T4 → T5 last.
+  util::stop_requested().store(true);  // covers a programmatic stop() exit too
+  router.begin_shutdown();             // queued waiters → 503 (§9 latch)
+  if (ticker.joinable()) ticker.join();
+  if (health_poller_th.joinable()) health_poller_th.join();
+  view_thread.join();  // T5 last: ShutdownNoticeView logs the retirement line
+  util::log(util::LogLevel::Info, kModule, "exited cleanly");
+  return 0;
 }
