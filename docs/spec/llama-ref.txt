@@ -14,10 +14,11 @@
 # Current pin:
 
 llama.cpp 3de52ac38818978d6da8f386eda43a856e53714a (0.9.0-dev, master)
-  validated 2026-11-04 — 3-instance topology (scripts/topology-llama.sh:
-  jaguar Qwen3-4B-Q4_K_M -np 2, taddy-1/2 Llama-3.2-3B-Instruct-Q4_K_M
-  -np 1), conformance 11/11 x2 stable (tools/conformance/conformance.py,
-  docs/acceptance-20261104.md). Also exercised against MacPorts 0.7.0
+  validated 2026-11-05 — single-model 3-instance topology (scripts/topology-
+  llama.sh: Qwen3-4B-Q4_K_M on jaguar -np 2 + taddy-1/2 -np 1; §4 `<same>`,
+  since v1 does not route by model), conformance 11/11 x2 stable
+  (tools/conformance/conformance.py; docs/acceptance-20261104.md). Also
+  exercised against MacPorts 0.7.0
   during the run: its 3 s idle keep-alive close exposed the pooled-conn
   race that llmp now reconnects transparently (http §8) — both refs OK.
 
@@ -25,4 +26,4 @@ llama.cpp 3de52ac38818978d6da8f386eda43a856e53714a (0.9.0-dev, master)
 #
 #   git -C llama.cpp rev-parse HEAD
 #
-# validated = 2026-11-04 @ 3de52ac (M5)
+# validated = 2026-11-05 @ 3de52ac (M5)

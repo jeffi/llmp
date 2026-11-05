@@ -83,7 +83,7 @@ def get(path):
 
 
 def chat(prompt, stream=True, extra=None):
-    b = {"model": "anything", "messages": [{"role": "user", "content": prompt}], "stream": stream,
+    b = {"model": "qwen3-4b", "messages": [{"role": "user", "content": prompt}], "stream": stream,
          "max_tokens": 16}
     if extra:
         b.update(extra)
@@ -117,7 +117,10 @@ check("real slots parsed (2/1/1)", backends["jaguar"]["slots"] == 2 and
 code, body = get("/v1/models")
 models = json.loads(body)
 ids = sorted(m.get("id", "") for m in models.get("data", []))
-check("/v1/models union non-empty (real ids)", code == 200 and len(ids) >= 2, ",".join(ids)[:120])
+# Single-model fleet: all three backends report the same alias (qwen3-4b), so
+# the /v1/models union is exactly one id. v1 does NOT route by model (spec §1),
+# so listing only the model the backends actually load is the honest config.
+check("/v1/models has the served id", code == 200 and "qwen3-4b" in ids, ",".join(ids)[:120])
 
 # ---- 2. streaming relay ----
 code, hdrs, txt = post_stream(8108, chat(f"conformance stream probe {TS}"))

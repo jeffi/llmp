@@ -12,7 +12,7 @@ file as you go.
 |---|---|
 | llmp build (`llmp --version`) | |
 | llama.cpp ref (record in `docs/spec/llama-ref.txt` after the conformance pass) | |
-| topology | jaguar :18001 `qwen3-4b` (-np 2, -c 8192, speed 2.0) · taddy-1 :18002 / taddy-2 :18003 `llama-3.2-3b` (-np 1, -c 4096, speed 1.0) |
+| topology | **single-model fleet** (spec §4 `-m <same>`; v1 does not route by model, so all three load Qwen3-4B to keep the served id honest) — jaguar :18001 (-np 2, -c 16384, speed 2.0) · taddy-1 :18002 / taddy-2 :18003 (-np 1, -c 8192, speed 1.0) |
 | llmp defaults used | `--port 8108`, `--cache-reserve 600`, `--session-ttl 1800`, `--warm-penalty 0.25`, `--bound-full-policy wait` |
 
 ## Checklist
@@ -20,15 +20,15 @@ file as you go.
 - [ ] `scripts/topology-llama.sh` reaches READY (all three `/health` → 200 within
       ~120 s; llmp startup banner shows the 3-backend table)
 - [ ] Provider snippet added to `~/.config/opencode/opencode.json`;
-      `opencode models` lists `llmp/qwen3-4b` and `llmp/llama-3.2-3b`
+      `opencode models` lists `llmp/qwen3-4b` (V2 config — see smoke script)
 - [ ] Turn-1/turn-2 placement + TTFT recorded (watch the llmp console `done`
       lines, `X-LLMP-Backend`, or `curl -s http://127.0.0.1:8108/stats`):
 
       | session | model | turn-1 backend | turn-2 backend | TTFT turn-1 | TTFT turn-2 |
       |---|---|---|---|---|---|
       | A (ALPHA-7) | qwen3-4b | | | | |
-      | B (BRAVO-7) | llama-3.2-3b | | | | |
-      | C (CHARLIE-7) | llama-3.2-3b | | | | |
+      | B (BRAVO-7) | qwen3-4b | | | | |
+      | C (CHARLIE-7) | qwen3-4b | | | | |
 
 - [ ] **TTFT drops on turn 2** for each session (binding hit → llama.cpp prefix
       cache reused; spec §6 affinity + §7.1 step 7)

@@ -9,3 +9,6 @@ tests/fixtures/raw/
 
 llama.cpp/
 logs/
+
+__pycache__/
+*.pyc

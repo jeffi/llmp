@@ -57,32 +57,43 @@ else
   echo "  created ${ACC} from ${TEMPLATE}"
 fi
 
-# 3) Provider snippet for ~/.config/opencode/opencode.json (merge into "provider").
+# 3) Provider snippet for ~/.config/opencode/opencode.json (merge into
+#    "providers" — V2 format; verified against opencode v2.0.32. The old
+#    V1 shape ("provider"/"npm"/"options") is what the first version of
+#    this script printed; it leaves the provider inactive → "Error: Model
+#    unavailable: llmp/<model>". Custom providers list models explicitly;
+#    the id matches topology-llama.sh --alias (single-model fleet: v1 does
+#    NOT route by model, so only the model the backends actually load is
+#    listed — listing one the taddies don't serve would mislabel weights).
+#    apiKey is a placeholder (llmp sends/requires none).
 cat <<'EOF'
 
 1) Add this provider to ~/.config/opencode/opencode.json
-   (merge under "provider"; model ids match topology-llama.sh --alias):
+   (merge under "providers"; model id matches topology-llama.sh --alias):
 
    {
      "$schema": "https://opencode.ai/config.json",
-     "provider": {
+     "providers": {
        "llmp": {
-         "npm": "@ai-sdk/openai-compatible",
-         "name": "llmp (local gateway)",
-         "options": { "baseURL": "http://127.0.0.1:8108/v1" },
+         "name": "llmp (KV-affinity proxy)",
+         "package": "@opencode/ai/providers/openai-compatible",
+         "settings": { "baseURL": "http://127.0.0.1:8108/v1",
+                       "apiKey": "not-needed" },
          "models": {
-           "qwen3-4b":     { "name": "Qwen3-4B (jaguar)" },
-           "llama-3.2-3b": { "name": "Llama-3.2-3B (taddies)" }
+           "qwen3-4b": { "name": "Qwen3-4B (jaguar + taddies)" }
          }
        }
      }
    }
 
-2) Turn 1 — three concurrent sessions (grows each conversation's prefix):
+   Check: `opencode models | grep llmp` lists llmp/qwen3-4b.
 
-   opencode run -m llmp/qwen3-4b     "Remember the token ALPHA-7. Reply with OK only." &
-   opencode run -m llmp/llama-3.2-3b "Remember the token BRAVO-7. Reply with OK only." &
-   opencode run -m llmp/llama-3.2-3b "Remember the token CHARLIE-7. Reply with OK only." &
+2) Turn 1 — three concurrent sessions on the SAME model (spreads across the
+   three backends; grows each conversation's prefix):
+
+   opencode run -m llmp/qwen3-4b "Remember the token ALPHA-7.   Reply with OK only." &
+   opencode run -m llmp/qwen3-4b "Remember the token BRAVO-7.   Reply with OK only." &
+   opencode run -m llmp/qwen3-4b "Remember the token CHARLIE-7. Reply with OK only." &
    wait
 
 3) Turn 2 — continuation per session (-c continues the most recent session;

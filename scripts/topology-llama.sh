@@ -3,17 +3,27 @@
 # Dev/manual-gated; NOT part of scripts/ci.sh. Contract:
 # docs/spec/llmp/modules/app-integration.md §4.
 #
-# Topology (single Mac, 64 GB, Metal; RAM ≈ 3 × ~3 GB model + KV ≈ 12–15 GB):
-#   jaguar   Qwen3-4B-Q4_K_M              :18001  -np 2  -c 8192  --slots --metrics   speed=2.0
-#   taddy-1  Llama-3.2-3B-Instruct-Q4_K_M :18002  -np 1  -c 4096  --slots             speed=1.0
-#   taddy-2  Llama-3.2-3B-Instruct-Q4_K_M :18003  -np 1  -c 4096  --slots             speed=1.0
+# Topology (single Mac, 64 GB, Metal; RAM ≈ 3 × ~2.5 GB model + KV ≈ 12–15 GB):
+#   jaguar   Qwen3-4B-Q4_K_M  :18001  -np 2  -c 16384 --slots --metrics   speed=2.0
+#   taddy-1  Qwen3-4B-Q4_K_M  :18002  -np 1  -c 8192  --slots             speed=1.0
+#   taddy-2  Qwen3-4B-Q4_K_M  :18003  -np 1  -c 8192  --slots             speed=1.0
 #
-# NOTE on GGUFs: app-integration.md §4 writes "<same>" for all three model
-# files; that is loose snippet wording. The plan decision (M5 brief) stands:
-# TWO GGUFs — jaguar runs Qwen3-4B-Q4_K_M, the taddies run
-# Llama-3.2-3B-Instruct-Q4_K_M (fast Metal prefill for cache experiments).
-# --alias pins stable model ids (qwen3-4b / llama-3.2-3b) in /v1/models for
-# scripts/smoke-opencode.sh.
+# NOTE on context sizes: llama.cpp SPLITS -c across slots (-c 8192 -np 2 →
+# 4096/slot), and the §4 snippet's 8192/4096 is too small for real agent
+# prompts (OpenCode's build agent sends ~5.7 K tokens of system + tools →
+# "request exceeds the available context size"). 16384/8192 gives every
+# slot 8 K. RAM ≈ 12–15 GB across the fleet, within budget.
+#
+# NOTE on GGUFs: all three run the SAME model (Qwen3-4B-Q4_K_M), matching
+# app-integration.md §4 `-m <same>`. v1 DELIBERATELY does NOT route by model
+# (llmp-spec §1: "multi-model routing … out of scope"; RouteRequest.model is
+# passthrough + a future v2 key) and never validates the request `model`
+# against a backend's loaded weights. A mixed-model fleet would therefore let
+# an llmp/qwen3-4b request be answered by a different backend's weights — the
+# model id would mislabel the weights that replied. §7.1's affinity demo needs
+# SPEED/SLOT heterogeneity (jaguar -np 2 speed 2.0 vs taddies -np 1 speed 1.0),
+# not different models, so a single model keeps the ids honest. --alias pins
+# the id (qwen3-4b) that /v1/models serves to scripts/smoke-opencode.sh.
 #
 # Usage:
 #   scripts/topology-llama.sh            start all 4 procs, wait READY, stay foreground
@@ -25,7 +35,7 @@
 #   LLAMA_SERVER  llama-server binary
 #                 (default: PATH, else ./llama.cpp/build/bin/llama-server)
 #   MODELS_DIR    GGUF directory (default ./models — gitignored, pre-download,
-#                 e.g. Qwen/Qwen3-4B-GGUF and bartowski/Llama-3.2-3B-Instruct-GGUF)
+#                 e.g. Qwen/Qwen3-4B-GGUF; same Q4_K_M file used for all three)
 #   LLMP_BIN      llmp binary (default ./build/mac-release/llmp if present,
 #                 else ./build/mac-debug-asan/llmp — presets: mac-debug,
 #                 mac-debug-asan, mac-tsan, mac-release, ubuntu-gcc-*)
@@ -36,8 +46,9 @@ cd "$(dirname "$0")/.."
 
 LOG_DIR="logs/topology"
 LOAD_BUDGET_S=120                     # total budget for all three /health 200
+MODEL_ID="qwen3-4b"                    # single model fleet id (see NOTE on GGUFs)
 JAGUAR_MODEL="${MODELS_DIR:-models}/Qwen3-4B-Q4_K_M.gguf"
-TADDY_MODEL="${MODELS_DIR:-models}/Llama-3.2-3B-Instruct-Q4_K_M.gguf"
+TADDY_MODEL="${MODELS_DIR:-models}/Qwen3-4B-Q4_K_M.gguf"   # SAME as jaguar
 
 NAMES=(jaguar taddy-1 taddy-2)
 PORTS=(18001 18002 18003)
@@ -57,9 +68,9 @@ Usage:
   scripts/topology-llama.sh --help     this text
 
 Topology (ports 18001-3; llmp on :8108):
-  jaguar   Qwen3-4B-Q4_K_M              -np 2  -c 8192  --slots --metrics   speed=2.0
-  taddy-1  Llama-3.2-3B-Instruct-Q4_K_M -np 1  -c 4096  --slots             speed=1.0
-  taddy-2  Llama-3.2-3B-Instruct-Q4_K_M -np 1  -c 4096  --slots             speed=1.0
+  jaguar   Qwen3-4B-Q4_K_M  -np 2  -c 16384 --slots --metrics   speed=2.0
+  taddy-1  Qwen3-4B-Q4_K_M  -np 1  -c 8192  --slots             speed=1.0
+  taddy-2  Qwen3-4B-Q4_K_M  -np 1  -c 8192  --slots             speed=1.0
 
 Environment knobs:
   LLAMA_SERVER  llama-server binary (default: PATH, else ./llama.cpp/build/bin/llama-server)
@@ -120,8 +131,8 @@ start_llama() {  # $1=name $2=modelfile $3=port  rest=extra llama-server args
   local pid; pid="$(pid_of "$name")"
   if alive "$pid"; then die "$name already running (pid $pid) — scripts/topology-llama.sh --stop first"; fi
   [[ -f "$model" ]] || die "missing GGUF $model — pre-download into ${MODELS_DIR:-models}/ (gitignored):
-  e.g. Hugging Face Qwen/Qwen3-4B-GGUF (Qwen3-4B-Q4_K_M.gguf) and
-       bartowski/Llama-3.2-3B-Instruct-GGUF (Llama-3.2-3B-Instruct-Q4_K_M.gguf)"
+  e.g. Hugging Face Qwen/Qwen3-4B-GGUF (Qwen3-4B-Q4_K_M.gguf) — the same file
+       is used for all three backends (single-model fleet; see NOTE on GGUFs)"
   say "starting $name: $LLAMA_SERVER_RESOLVED -m $model --port $port $*"
   "$LLAMA_SERVER_RESOLVED" -m "$model" --port "$port" "$@" \
     >"$LOG_DIR/$name.log" 2>&1 &
@@ -233,9 +244,9 @@ case "${1:-}" in
     # a dead pooled conn once before the head, http §8). Current master has
     # no idle-close timeout (only -to/--timeout read/write, default 3600 s),
     # so no server-side flag is needed here.
-    start_llama jaguar  "$JAGUAR_MODEL" "${PORTS[0]}" -np 2 -c 8192 --slots --metrics --alias qwen3-4b
-    start_llama taddy-1 "$TADDY_MODEL"  "${PORTS[1]}" -np 1 -c 4096 --slots --metrics --alias llama-3.2-3b
-    start_llama taddy-2 "$TADDY_MODEL"  "${PORTS[2]}" -np 1 -c 4096 --slots --metrics --alias llama-3.2-3b
+    start_llama jaguar  "$JAGUAR_MODEL" "${PORTS[0]}" -np 2 -c 16384 --slots --metrics --alias "$MODEL_ID"
+    start_llama taddy-1 "$TADDY_MODEL"  "${PORTS[1]}" -np 1 -c 8192  --slots --metrics --alias "$MODEL_ID"
+    start_llama taddy-2 "$TADDY_MODEL"  "${PORTS[2]}" -np 1 -c 8192  --slots --metrics --alias "$MODEL_ID"
     say "waiting up to ${LOAD_BUDGET_S}s for model load (3 × /health 200)..."
     if ! wait_ready; then
       warn "not all backends healthy within ${LOAD_BUDGET_S}s — see $LOG_DIR/*.log; stopping"
@@ -245,9 +256,9 @@ case "${1:-}" in
     start_llmp
     say ""
     say "READY — OpenAI endpoint http://127.0.0.1:8108/v1 (llmp)"
-    say "  jaguar   http://127.0.0.1:${PORTS[0]}  qwen3-4b      slots=2 speed=2.0 (metrics on)"
-    say "  taddy-1  http://127.0.0.1:${PORTS[1]}  llama-3.2-3b  slots=1 speed=1.0"
-    say "  taddy-2  http://127.0.0.1:${PORTS[2]}  llama-3.2-3b  slots=1 speed=1.0"
+    say "  jaguar   http://127.0.0.1:${PORTS[0]}  $MODEL_ID  slots=2 speed=2.0 (metrics on)"
+    say "  taddy-1  http://127.0.0.1:${PORTS[1]}  $MODEL_ID  slots=1 speed=1.0"
+    say "  taddy-2  http://127.0.0.1:${PORTS[2]}  $MODEL_ID  slots=1 speed=1.0"
     say "  stats    http://127.0.0.1:8108/stats   logs: $LOG_DIR/"
     say "Next: scripts/smoke-opencode.sh   Stop: Ctrl-C (or scripts/topology-llama.sh --stop)"
     wait "$LLMP_PID" 2>/dev/null || true
