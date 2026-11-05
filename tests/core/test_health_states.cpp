@@ -171,7 +171,7 @@ TEST(down_since_in_snapshot_and_cleared_on_rejoin) {
 TEST(gauges_oldest_lease_and_queue_age_advance_on_fake_clock) {
   Harness h;
   const TimePoint t0 = t_at(1000);
-  CHECK_EQ(h.router_->queued_oldest_age(t0), -1.0);  // no waiters → sentinel
+  CHECK_EQ(h.router_->queued_oldest_age(t0), 0.0);  // no waiters → 0 (§5.3)
   auto v = h.router_->try_acquire(h.req("S", t0), indefinite(), {});
   std::optional<Lease> l = std::move(std::get<Lease>(v));  // held since t0
   for (int i = 1; i <= 3; ++i) {
