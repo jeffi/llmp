@@ -129,6 +129,16 @@ if(TEST test_acquire_wrapper)
   set_tests_properties(test_acquire_wrapper PROPERTIES LABELS "core;concurrency")
 endif()
 
+# test_smoke_bench is informational (app-integration §3): it LOGS loopback
+# overhead/passthrough figures for v2 headroom tracking and asserts only a
+# gross slack-scaled bound. It keeps the integration label (runs with the
+# suite) and carries the extra `bench` label; RUN_SERIAL keeps its timing
+# table honest under ctest --parallel so even the gross bound stays quiet.
+if(TEST test_smoke_bench)
+  set_tests_properties(test_smoke_bench PROPERTIES
+    LABELS "integration;bench" RUN_SERIAL TRUE)
+endif()
+
 # test_relay_stream measures relayed inter-event gaps against a direct-
 # connection baseline taken in the same process; under unbounded
 # ctest --parallel with ASan a scheduler stall once pushed a single gap past

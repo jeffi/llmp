@@ -157,10 +157,14 @@ class LmpProc {
     }
   }
 
-  // SIGTERM → graceful §9 drain; returns the exit code (-1 on timeout).
-  int terminate(int timeout_ms = 30000) {
+  // SIGTERM without waiting: lets a scenario act WHILE llmp's §9 drain window
+  // is open (release held work, observe queued waiters getting 503, …).
+  void send_stop() {
+    if (pid_ > 0) ::kill(pid_, SIGTERM);
+  }
+  // Wait for the process to exit after send_stop(); exit code, -1 on timeout.
+  int wait_exit(int timeout_ms = 30000) {
     if (pid_ <= 0) return -1;
-    ::kill(pid_, SIGTERM);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -168,6 +172,13 @@ class LmpProc {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return -1;
+  }
+
+  // SIGTERM → graceful §9 drain; returns the exit code (-1 on timeout).
+  int terminate(int timeout_ms = 30000) {
+    if (pid_ <= 0) return -1;
+    send_stop();
+    return wait_exit(timeout_ms);
   }
 
   std::string log_contents() const {
@@ -221,6 +232,12 @@ class RawConn {
   bool connect(uint16_t port) {
     fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd_ < 0) return false;
+    // macOS lacks MSG_NOSIGNAL: without SO_NOSIGPIPE, a write after the peer
+    // closed raises SIGPIPE and kills the test process before any assertion
+    // can report (observed in test_smoke_bench). With it, send() returns
+    // EPIPE and post() fails cleanly.
+    const int nosig = 1;
+    ::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
