@@ -6,3 +6,6 @@ compile_commands.json
 .DS_Store
 models/
 tests/fixtures/raw/
+
+llama.cpp/
+logs/
