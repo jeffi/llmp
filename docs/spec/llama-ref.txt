@@ -1,8 +1,22 @@
-# pinned llama.cpp reference
+# llama.cpp reference pin
 #
-# The tag/commit llmp was last validated against. Set during M5 after the
-# first real-backend test pass (app-integration.md). Refresh = re-run the
-# llamacpp adapter fixtures against the new ref; control-plane API is stable.
+# The tag/commit of llama.cpp that llmp was last validated against. llmp's
+# llamacpp adapter (control plane: GET /health, POST /slots, chat/completions
+# timings) is validated against real servers during M5 conformance runs
+# (llmp-spec §11): the first fill happens at the first conformance run on the
+# scripts/topology-llama.sh 3-instance topology.
+#
+# Refresh semantics (llmp-spec §11): the control-plane API is stable, so a
+# refresh is "re-run the llamacpp adapter fixtures (and the M5c conformance
+# topology) against the new ref" — then update the pin line below and mark
+# `validated`.
+#
+# Current pin:
 
-pinned_ref = none-yet   # e.g. b5316 (2026-11-XX)
-validated  = never
+llama.cpp <commit> (unpinned — fill at first conformance run)
+
+# Refresh command (prints the commit the local checkout was built from):
+#
+#   git -C llama.cpp rev-parse HEAD
+#
+# validated = never
