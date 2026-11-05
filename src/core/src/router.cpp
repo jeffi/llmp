@@ -400,9 +400,13 @@ void Router::release_locked(BackendId id, util::TimePoint now,
     // (nullptr → holder stays as-admitted, which IS the last session on np=1).
     // If a health cycle cleared the holder, public release leaves it cleared
     // (cold rejoin); an attributed Lease release re-claims it honestly (the
-    // cache just finished loading that session's context).
-    if (session != nullptr) b->warm_holder = *session;
-    b->warm_since = now;
+    // cache just finished loading that session's context) — but only while
+    // the backend is healthy: a release following an on_health(DOWN) of a
+    // transport-failed forward ends NO completed cache (§7.4: bindings and
+    // warm state die with the backend; resurrecting warm_holder there
+    // contradicts the down-branch reset and the §5.3 gauge).
+    if (session != nullptr && b->healthy()) b->warm_holder = *session;
+    if (b->healthy()) b->warm_since = now;
     // Retire the OLDEST acquisition record for this backend (leases of one
     // backend are interchangeable for the age gauge; the releasing Lease is
     // picked by session first when attributable).
@@ -571,7 +575,11 @@ double Router::queued_oldest_age(util::TimePoint now) const {
     (void)id;
     if (!t.resolved) return std::chrono::duration<double>(now - t.enqueued).count();
   }
-  return -1.0;  // no waiters (NOTE(M3): renderer maps <0 → 0, status.md)
+  return 0.0;  // no waiters (NOTE(M5a): M3 returned a -1.0 sentinel trusting a
+               // "<0 → 0" renderer map that never existed in status; §5.3
+               // defines the /stats gauge as 0 when queue_depth == 0, so the
+               // gauge itself returns 0 at the source and the C18 renderer
+               // emits the pull verbatim)
 }
 
 }  // namespace llmp::core

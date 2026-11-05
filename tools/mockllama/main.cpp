@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <fstream>
@@ -196,6 +197,23 @@ void sleep_ms(int64_t ms) {
     const int64_t slice = ms < 25 ? ms : 25;
     std::this_thread::sleep_for(std::chrono::milliseconds(slice));
     ms -= slice;
+  }
+}
+
+// Drift-free pacing: sleep until start + t_ms (absolute deadline) in slices,
+// aborting early on stop. A fixed sleep_for(interval) per token ADDS the
+// inter-token work time to every interval (~8.5 tok/s measured at --speed 10
+// under ASan), which breaks pace-accurate assertions (app-integration §3
+// console t/s ±20%); accumulating an absolute schedule absorbs the work time.
+void sleep_until_ms(const std::chrono::steady_clock::time_point& start, double t_ms) {
+  const auto target =
+      start + std::chrono::microseconds(static_cast<int64_t>(t_ms * 1000.0));
+  while (!util::stop_requested().load(std::memory_order_relaxed)) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= target) return;
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
+    std::this_thread::sleep_for(std::chrono::milliseconds(left < 25 ? left : 25));
   }
 }
 
@@ -604,9 +622,14 @@ bool stream_completion(Sink& sink, std::string_view model, bool chat, int64_t un
 
   const int64_t created = epoch_seconds();
   int64_t events = 0;
-  const int64_t interval_ms = static_cast<int64_t>(1000.0 / g_cfg.speed);
+  const double interval_ms = 1000.0 / g_cfg.speed;
+  const auto pace_start = std::chrono::steady_clock::now();
+  double pace_ms = 0.0;
   for (int64_t i = 0; i < g_cfg.tokens; ++i) {
-    if (i > 0 && !g_cfg.hold) sleep_ms(interval_ms);  // pacing at --speed (§2)
+    if (i > 0 && !g_cfg.hold) {  // pacing at --speed (§2), drift-free
+      pace_ms += interval_ms;
+      sleep_until_ms(pace_start, pace_ms);
+    }
     if (!stream_completed_precheck(sink)) return false;
     sink.write_chunk(bs(sse_chunk(model, created, chat, token_text(i), false,
                                   nullptr, nullptr, i == 0)));

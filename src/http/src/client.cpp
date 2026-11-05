@@ -47,9 +47,33 @@ constexpr std::size_t kMaxHeadBytes = 128U * 1024;  // backend heads are small
 constexpr std::size_t kMaxClientBody = 512ULL << 20;  // defensive: 512 MiB
 constexpr util::Duration kDnsTtl{60000};             // §8: 60 s address cache
 
-const net::AbortFn& stop_abort() {  // every client wait is stop-interruptible
+// §9 grace: a process stop must NOT truncate work already in flight —
+// llmp-spec §9 waits in-flight up to 30 s; the force path is this deadline
+// plus Server::drain's forced socket shutdown at the SAME window (keep the
+// two constants in sync). Stop therefore arms a one-shot force deadline on
+// first observation; waits abort only once the grace has elapsed.
+constexpr long long kDrainGraceUs = 30LL * 1000 * 1000;
+
+inline long long steady_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Every client wait is stop-interruptible — after the §9 drain grace above.
+const net::AbortFn& stop_abort() {
   static const net::AbortFn fn = [] {
-    return util::stop_requested().load(std::memory_order_relaxed);
+    if (!util::stop_requested().load(std::memory_order_relaxed)) return false;
+    static std::atomic<long long> force_at_us{0};
+    long long force_at = force_at_us.load(std::memory_order_relaxed);
+    const long long now = steady_us();
+    if (force_at == 0) {
+      long long expected = 0;
+      force_at_us.compare_exchange_strong(expected, now + kDrainGraceUs,
+                                          std::memory_order_relaxed);
+      force_at = force_at_us.load(std::memory_order_relaxed);
+    }
+    return now >= force_at;
   };
   return fn;
 }
@@ -613,11 +637,12 @@ std::variant<Client::Stream, Client::Error> Client::post_stream(
     HeadCb on_head,
     std::function<bool(std::span<const std::byte>)> chunk_cb,
     const std::atomic<bool>& cancel_flag) {
-  // §8: stream reads are untimed; cancel_flag (and process stop) are checked
-  // between every 100 ms poll slice.
+  // §8: stream reads are untimed; cancel_flag is checked between every
+  // 100 ms poll slice. Process stop enters only through the §9 grace
+  // (stop_abort above) so SIGTERM lets an in-flight relay finish inside
+  // the drain window instead of truncating it (§9 "wait in-flight ≤ 30 s").
   const net::AbortFn abort = [&cancel_flag] {
-    return cancel_flag.load(std::memory_order_relaxed) ||
-           util::stop_requested().load(std::memory_order_relaxed);
+    return cancel_flag.load(std::memory_order_relaxed) || stop_abort()();
   };
   int fd = -1;
   bool needs_connect = false;

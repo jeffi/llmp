@@ -306,11 +306,10 @@ int main(int argc, char** argv) {
     }
     s.queue_depth = router.queued_total();
     s.bindings_total = static_cast<int>(affinity.size());
-    // §5.3: 0 when queue_depth == 0 — Router::queued_oldest_age's no-waiter
-    // sentinel is -1.0 and the renderer emits the snapshot verbatim, so the
-    // clamp is applied here at the C18 boundary (reported spec/code NOTE gap).
-    const double qage = router.queued_oldest_age(now);
-    s.queued_oldest_age_s = qage > 0.0 ? qage : 0.0;
+    // §5.3: 0 when queue_depth == 0 — the Router gauge returns 0.0 with no
+    // waiters at the source (NOTE(M5a): the former -1.0 sentinel + app clamp
+    // is reconciled in router.cpp; the C18 pull is emitted verbatim).
+    s.queued_oldest_age_s = router.queued_oldest_age(now);
   });
 
   // One Client (max_conns = slots + 2, §8) + one Adapter per backend, in
@@ -376,7 +375,17 @@ int main(int argc, char** argv) {
     // EvictSink drain → Adapter::erase_idle_slots (--erase-on-evict, skipping
     // BackendDown notices; the Adapter debounces the calls itself, C11).
     util::TimePoint last_tick{};
-    while (ticker_sleep(tick_ms)) {
+    for (;;) {
+      if (!ticker_sleep(tick_ms)) {
+        // §9 graceful-shutdown wake: the instant stop_requested is set (the
+        // self-pipe wakes ticker_sleep immediately), latch the Router so
+        // queued waiters resolve with Reject::Shutdown → 503 — kernel-side
+        // and deterministic, WITHOUT depending on a post-serve() call site
+        // (main() keeps its idempotent one for the programmatic stop()
+        // path). Runs on T3 — no new thread, join order unchanged (§4.4).
+        router.begin_shutdown();
+        break;
+      }
       const util::TimePoint now = util::now();
       if (opts.tick_interval.count() > 0 && !util::is_indefinite(opts.tick_interval) &&
           now - last_tick < opts.tick_interval)
@@ -410,8 +419,14 @@ int main(int argc, char** argv) {
   });
 
   std::vector<std::unique_ptr<status::View>> views;
-  views.push_back(std::make_unique<status::ConsoleStatusView>(
-      status::ConsoleStatusView::Config{opts.status_interval, opts.request_log}));
+  // llmp-spec §9 / status.md §3: --log-json makes stderr the JSONL event
+  // stream, REPLACING human console lines (util::log renders JSON records in
+  // that mode). ConsoleStatusView writes human lines straight to stderr, so
+  // wiring it in JSONL mode would mix non-JSON lines into the stream — the
+  // console view is therefore not instantiated when --log-json is set.
+  if (!opts.log_json)
+    views.push_back(std::make_unique<status::ConsoleStatusView>(
+        status::ConsoleStatusView::Config{opts.status_interval, opts.request_log}));
   if (opts.log_json) views.push_back(std::make_unique<status::JsonlEventView>());
   views.push_back(std::make_unique<ShutdownNoticeView>());
   status::ViewThread view_thread(model, std::move(views), util::Duration{250},
