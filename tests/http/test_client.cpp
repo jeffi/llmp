@@ -97,6 +97,15 @@ class RawUpstream {
     return lines_;
   }
 
+  // Simulate a server-side idle keep-alive timeout: close all held-open
+  // connections (real llama.cpp does exactly this after its 3 s default
+  // --keep-alive; found by the M5c real-topology conformance run).
+  void close_live() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    for (const int c : live_) ::close(c);
+    live_.clear();
+  }
+
  private:
   void loop() {
     while (!stop_.load()) {
@@ -123,6 +132,7 @@ class RawUpstream {
         std::lock_guard<std::mutex> lock(mtx_);
         lines_.push_back(request_line);
       }
+      if (hold_ && !reply_.empty()) (void)::send(c, reply_.data(), reply_.size(), 0);
       if (!hold_) {
         if (!reply_.empty()) (void)::send(c, reply_.data(), reply_.size(), 0);
         ::close(c);
@@ -228,6 +238,66 @@ TEST(client_server_connection_close_is_not_pooled) {
     CHECK_EQ(client.busy_conns(), std::size_t{0});
   }
   CHECK_TRUE(upstream.accepted() == 3);
+}
+
+TEST(client_pooled_conn_idle_closed_by_server_reconnects_transparently) {
+  // §8 keep-alive race (M5c conformance: real llama.cpp closes idle conns
+  // after 3 s): a POOLED connection is closed server-side between requests.
+  // The client must reconnect once, transparently — no error surfaces to
+  // the caller, exactly one fresh dial, request answered.
+  RawUpstream upstream("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+                       /*hold_open=*/true);
+  REQUIRE(upstream.ok());
+  Client client(httptest::client_config(upstream.port()));
+  {
+    const auto r = client.post("/x", Headers{}, std::span<const std::byte>{});
+    REQUIRE(std::holds_alternative<Response>(r));
+    CHECK_EQ(std::get<Response>(r).status, 200);
+  }
+  CHECK_EQ(upstream.accepted(), 1);  // keep-alive reply → pooled
+  upstream.close_live();             // server-side idle timeout
+  const auto r2 = client.post("/x", Headers{}, std::span<const std::byte>{});
+  REQUIRE_MSG(std::holds_alternative<Response>(r2),
+              "dead pooled conn surfaced an error instead of a transparent reconnect");
+  CHECK_EQ(std::get<Response>(r2).status, 200);
+  CHECK_EQ(str_of(std::get<Response>(r2)), std::string("hi"));
+  CHECK_EQ(upstream.accepted(), 2);  // exactly one fresh dial
+  CHECK_EQ(client.busy_conns(), std::size_t{0});
+}
+
+TEST(client_stream_dead_pooled_conn_retries_before_head) {
+  // The same race on the streaming path: retry is allowed only BEFORE the
+  // head (zero response bytes → nothing processed downstream).
+  RawUpstream upstream("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+                       /*hold_open=*/true);
+  REQUIRE(upstream.ok());
+  Client client(httptest::client_config(upstream.port()));
+  {
+    const auto r = client.post("/x", Headers{}, std::span<const std::byte>{});
+    REQUIRE(std::holds_alternative<Response>(r));
+  }
+  upstream.close_live();
+  const std::atomic<bool> cancel{false};
+  bool head_seen = false;
+  bool head_before_chunks = false;
+  std::string body;
+  const auto s = client.post_stream(
+      "/x", Headers{}, std::span<const std::byte>{},
+      [&](const Client::Head&) { head_seen = true; },
+      [&](std::span<const std::byte> part) {
+        head_before_chunks = head_seen;
+        body.append(reinterpret_cast<const char*>(part.data()), part.size());
+        return true;
+      },
+      cancel);
+  REQUIRE(std::holds_alternative<Client::Stream>(s));
+  CHECK_TRUE(head_seen);
+  CHECK_TRUE(head_before_chunks);
+  CHECK_EQ(body, std::string("abc"));
+  CHECK_EQ(upstream.accepted(), 2);
+  // Failed attempts must return their reserved busy slots (an M5c retry-loop
+  // leak exhausted the pool and faked TooManyConns → DOWN in the field).
+  CHECK_EQ(client.busy_conns(), std::size_t{0});
 }
 
 TEST(client_concurrent_requests_use_several_connections) {

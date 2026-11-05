@@ -554,7 +554,20 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
           action = client_aborted ? Action::Gone : Action::MidFail;
         else if (client_aborted)
           action = Action::Gone;
-        else
+        else if (fwd_err == http::Client::Error::TooManyConns) {
+          // §7.3 invariant, mirroring the non-stream path: local pool
+          // exhaustion is NOT a backend transport failure — 500, no retry,
+          // and critically no on_health(DOWN) for a local condition.
+          util::log(util::LogLevel::Error, kModule,
+                    "TooManyConns on backend " + done_backend +
+                        " (queueing invariant violated)");
+          deps_.affinity.drop_ref(session_id);
+          out_status = 500;
+          upstream_failed = true;
+          respond_error(sink, 500, "server_error", "internal connection-pool limit", false);
+          responded = true;
+          break;
+        } else
           action = Action::Retry;  // transport failure before any head (§7.3)
       }
     } else {

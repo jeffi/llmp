@@ -552,52 +552,64 @@ std::variant<Response, Client::Error> Client::request(Method method,
                                                       std::span<const std::byte> body,
                                                       Duration read_timeout,
                                                       bool pooled) {
-  int fd = -1;
-  bool needs_connect = false;
-  Error err = Error::ConnectRefused;
-  // §8: a probe bounds connect + head + body by probe_timeout, so one budget
-  // covers the whole transaction; the pooled request path budgets the connect
-  // (connect_timeout) and the read (nonstream_read_timeout) separately.
-  Budget txn(pooled ? cfg_.connect_timeout : cfg_.probe_timeout);
-  if (pooled) {
-    if (!acquire(&fd, &needs_connect, &err)) return err;
-  } else {
-    needs_connect = true;
-  }
-  if (needs_connect && !dial(&fd, txn.left(), &err)) {
-    if (pooled) release(-1, false);  // hand the reserved busy slot back
-    return err;
-  }
+  // §8 keep-alive race: same one-shot transparent reconnect as post_stream —
+  // only on a POOLED connection reused from the idle set, only before the
+  // response head. Probes dial fresh and never race.
+  for (int attempt = 1;; ++attempt) {
+    int fd = -1;
+    bool needs_connect = false;
+    Error err = Error::ConnectRefused;
+    // §8: a probe bounds connect + head + body by probe_timeout, so one budget
+    // covers the whole transaction; the pooled request path budgets the connect
+    // (connect_timeout) and the read (nonstream_read_timeout) separately.
+    Budget txn(pooled ? cfg_.connect_timeout : cfg_.probe_timeout);
+    if (pooled) {
+      if (!acquire(&fd, &needs_connect, &err)) return err;
+    } else {
+      needs_connect = true;
+    }
+    const bool reused = pooled && !needs_connect;
+    if (attempt > 1 && reused) {  // force a fresh dial on the retry
+      ::close(fd);
+      needs_connect = true;
+    }
+    if (needs_connect && !dial(&fd, txn.left(), &err)) {
+      if (pooled) release(-1, false);  // hand the reserved busy slot back
+      return err;
+    }
 
-  const std::string authority = cfg_.host + ":" + std::to_string(cfg_.port);
-  const std::string head =
-      build_head(method, path, headers, authority, /*keep_alive=*/pooled,
-                 /*body_possible=*/method == Method::Post, body.size());
-  bool sent = net::write_all(fd, head.data(), head.size(), net::kWriteTimeout,
-                             net::kPollSlice, stop_abort());
-  if (sent && !body.empty())
-    sent = net::write_all(fd, body, net::kWriteTimeout, net::kPollSlice, stop_abort());
-  if (!sent) {
-    ::close(fd);
-    if (pooled) release(-1, false);
-    return Error::SendFailed;
-  }
+    const std::string authority = cfg_.host + ":" + std::to_string(cfg_.port);
+    const std::string head =
+        build_head(method, path, headers, authority, /*keep_alive=*/pooled,
+                   /*body_possible=*/method == Method::Post, body.size());
+    bool sent = net::write_all(fd, head.data(), head.size(), net::kWriteTimeout,
+                               net::kPollSlice, stop_abort());
+    if (sent && !body.empty())
+      sent = net::write_all(fd, body, net::kWriteTimeout, net::kPollSlice, stop_abort());
+    if (!sent) {
+      ::close(fd);
+      if (pooled) release(-1, false);
+      if (reused && !stop_abort()()) continue;  // keep-alive race → retry fresh
+      return Error::SendFailed;
+    }
 
-  RespReader reader(fd, pooled ? Budget(read_timeout) : Budget(txn.left()),
-                    stop_abort());
-  RespHead rh;
-  const HeadResult hr = reader.head(rh);
-  if (hr != HeadResult::Ok) {
-    ::close(fd);
-    if (pooled) release(-1, false);
-    return hr == HeadResult::Timeout ? Error::RecvTimeout
-         : hr == HeadResult::Malformed ? Error::BadResponse
-                                       : Error::RecvEof;
-  }
-  Response resp;
-  resp.status = rh.status;
-  resp.headers = rh.headers;
-  if (!reader.all(rh, resp.body, &err)) {
+    RespReader reader(fd, pooled ? Budget(read_timeout) : Budget(txn.left()),
+                      stop_abort());
+    RespHead rh;
+    const HeadResult hr = reader.head(rh);
+    if (hr != HeadResult::Ok) {
+      ::close(fd);
+      if (pooled) release(-1, false);
+      const Error e = hr == HeadResult::Timeout    ? Error::RecvTimeout
+                      : hr == HeadResult::Malformed ? Error::BadResponse
+                                                    : Error::RecvEof;
+      if (reused && e != Error::RecvTimeout && !stop_abort()()) continue;  // race
+      return e;
+    }
+    Response resp;
+    resp.status = rh.status;
+    resp.headers = rh.headers;
+    if (!reader.all(rh, resp.body, &err)) {
     ::close(fd);
     if (pooled) release(-1, false);
     return err;
@@ -608,6 +620,7 @@ std::variant<Response, Client::Error> Client::request(Method method,
     ::close(fd);  // probes never pool anything (§8)
   }
   return resp;
+  }  // attempt loop (§8 keep-alive race: at most one fresh-dial retry)
 }
 
 std::variant<Response, Client::Error> Client::post(std::string_view path,
@@ -644,40 +657,55 @@ std::variant<Client::Stream, Client::Error> Client::post_stream(
   const net::AbortFn abort = [&cancel_flag] {
     return cancel_flag.load(std::memory_order_relaxed) || stop_abort()();
   };
-  int fd = -1;
-  bool needs_connect = false;
-  Error err = Error::ConnectRefused;
-  if (!acquire(&fd, &needs_connect, &err)) return err;
-  if (needs_connect) {
-    Budget connect_budget(cfg_.connect_timeout);
-    if (!dial(&fd, connect_budget.left(), &err)) {
-      release(-1, false);
-      return err;
-    }
-  }
-  const std::string authority = cfg_.host + ":" + std::to_string(cfg_.port);
-  const std::string head =
-      build_head(Method::Post, path, headers, authority, true, true, body.size());
-  bool sent = net::write_all(fd, head.data(), head.size(), net::kWriteTimeout,
-                             net::kPollSlice, abort);
-  if (sent && !body.empty())
-    sent = net::write_all(fd, body, net::kWriteTimeout, net::kPollSlice, abort);
-  if (!sent) {
-    ::close(fd);
-    release(-1, false);
-    return Error::SendFailed;
-  }
-
-  RespReader reader(fd, Budget(util::indefinite()), abort);
+  // §8 keep-alive race: real servers (llama.cpp closes idle conns after its
+  // 3 s default) kill pooled connections between our uses. A failure on a
+  // REUSED connection BEFORE any response head means the server never
+  // processed the request — reconnect once, transparently (invisible to
+  // the pipeline; §7.3 backend retry stays for genuine failures).
+  std::optional<RespReader> reader;
   RespHead rh;
-  const HeadResult hr = reader.head(rh);
-  if (hr != HeadResult::Ok) {
+  int fd = -1;
+  for (int attempt = 1;; ++attempt) {
+    bool needs_connect = false;
+    Error err = Error::ConnectRefused;
+    if (!acquire(&fd, &needs_connect, &err)) return err;
+    const bool reused = !needs_connect;
+    if (attempt > 1 && reused) {  // force a fresh dial on the retry
+      ::close(fd);
+      needs_connect = true;
+    }
+    if (needs_connect) {
+      Budget connect_budget(cfg_.connect_timeout);
+      if (!dial(&fd, connect_budget.left(), &err)) {
+        release(-1, false);
+        return err;
+      }
+    }
+    const std::string authority = cfg_.host + ":" + std::to_string(cfg_.port);
+    const std::string head =
+        build_head(Method::Post, path, headers, authority, true, true, body.size());
+    bool sent = net::write_all(fd, head.data(), head.size(), net::kWriteTimeout,
+                               net::kPollSlice, abort);
+    if (sent && !body.empty())
+      sent = net::write_all(fd, body, net::kWriteTimeout, net::kPollSlice, abort);
+    if (!sent) {
+      ::close(fd);
+      release(-1, false);
+      if (reused && !abort()) continue;  // keep-alive race → retry fresh
+      return Error::SendFailed;
+    }
+    reader.emplace(fd, Budget(util::indefinite()), abort);
+    const HeadResult hr = reader->head(rh);
+    if (hr == HeadResult::Ok) break;
     ::close(fd);
-    release(-1, false);
+    reader.reset();
+    release(-1, false);  // hand the reserved busy slot back (M5c leak fix)
+    if (hr != HeadResult::Timeout && reused && !abort()) continue;  // race
     return hr == HeadResult::Timeout ? Error::RecvTimeout
          : hr == HeadResult::Malformed ? Error::BadResponse
                                        : Error::RecvEof;
   }
+  Error err = Error::ConnectRefused;
   Stream stream{Head{rh.status, rh.headers}};
   // §2 (amendment #22): on_head fires EXACTLY ONCE, immediately after the head
   // parses and before any chunk_cb call — the caller owns the stream from here.
@@ -685,14 +713,14 @@ std::variant<Client::Stream, Client::Error> Client::post_stream(
   // has the head (started relay); nothing here resurrects or withholds it.
   if (on_head) on_head(stream.head);
   bool cb_stopped = false;
-  if (!reader.stream(rh, chunk_cb, &err, &cb_stopped)) {
+  if (!reader->stream(rh, chunk_cb, &err, &cb_stopped)) {
     ::close(fd);  // mid-stream failure: closed by its owner, never pooled (§2)
     release(-1, false);
     return err;
   }
   // A caller-stopped or truncated stream leaves unread bytes on the wire: only
   // a cleanly terminated keep-alive response may be reused.
-  release(fd, rh.keep_alive && reader.clean_end() && !cb_stopped);
+  release(fd, rh.keep_alive && reader->clean_end() && !cb_stopped);
   return stream;
 }
 
