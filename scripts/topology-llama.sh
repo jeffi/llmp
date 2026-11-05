@@ -88,10 +88,14 @@ resolve_llama_server() {
     command -v "$LLAMA_SERVER" >/dev/null 2>&1 || [[ -x "$LLAMA_SERVER" ]] \
       || die "LLAMA_SERVER=$LLAMA_SERVER not executable"
     LLAMA_SERVER_RESOLVED="$LLAMA_SERVER"
+  elif [[ -x llama.cpp/build/bin/llama-server ]]; then
+    # Prefer the local checkout over a PATH install: conformance runs must
+    # match the commit pinned in docs/spec/llama-ref.txt (a stale MacPorts
+    # 0.7.0 on PATH once ran the topology by accident — old behavior,
+    # misleading results).
+    LLAMA_SERVER_RESOLVED="$PWD/llama.cpp/build/bin/llama-server"
   elif command -v llama-server >/dev/null 2>&1; then
     LLAMA_SERVER_RESOLVED="$(command -v llama-server)"
-  elif [[ -x llama.cpp/build/bin/llama-server ]]; then
-    LLAMA_SERVER_RESOLVED="$PWD/llama.cpp/build/bin/llama-server"
   else
     die "llama-server not found. Set LLAMA_SERVER=... or build it:
   git clone https://github.com/ggml-org/llama.cpp && cmake -B llama.cpp/build -S llama.cpp && cmake --build llama.cpp/build -j --target llama-server"
@@ -223,9 +227,15 @@ case "${1:-}" in
     say "llama-server : $LLAMA_SERVER_RESOLVED"
     say "llmp         : $LLMP_BIN_RESOLVED"
     say "logs         : $LOG_DIR/"
+    # NOTE (M5c conformance): llama.cpp <= 0.7.x closed idle keep-alive
+    # connections after a 3 s default — far sooner than llmp's 120 s pool
+    # reap — causing transparently-handled reconnect races (llmp now retries
+    # a dead pooled conn once before the head, http §8). Current master has
+    # no idle-close timeout (only -to/--timeout read/write, default 3600 s),
+    # so no server-side flag is needed here.
     start_llama jaguar  "$JAGUAR_MODEL" "${PORTS[0]}" -np 2 -c 8192 --slots --metrics --alias qwen3-4b
-    start_llama taddy-1 "$TADDY_MODEL"  "${PORTS[1]}" -np 1 -c 4096 --slots --alias llama-3.2-3b
-    start_llama taddy-2 "$TADDY_MODEL"  "${PORTS[2]}" -np 1 -c 4096 --slots --alias llama-3.2-3b
+    start_llama taddy-1 "$TADDY_MODEL"  "${PORTS[1]}" -np 1 -c 4096 --slots --metrics --alias llama-3.2-3b
+    start_llama taddy-2 "$TADDY_MODEL"  "${PORTS[2]}" -np 1 -c 4096 --slots --metrics --alias llama-3.2-3b
     say "waiting up to ${LOAD_BUDGET_S}s for model load (3 × /health 200)..."
     if ! wait_ready; then
       warn "not all backends healthy within ${LOAD_BUDGET_S}s — see $LOG_DIR/*.log; stopping"
