@@ -57,7 +57,7 @@ std::string payload(std::size_t n, std::uint32_t seed) {
 
 TEST(soak_mixed_traffic_is_clean) {
   const auto started = std::chrono::steady_clock::now();
-  const int base_threads = httptest::live_thread_count();
+  const int base_threads = httptest::baseline_thread_count();
   const int base_fds = httptest::open_fd_count();
 
   EchoLog log;

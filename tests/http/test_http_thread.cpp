@@ -186,7 +186,7 @@ TEST(thread_pooled_client_hammered_from_many_threads) {
 // stop() with handlers mid-flight: the accept loop and every worker join, and
 // no thread of this process is left behind (§4.4 "no thread outlives stop()").
 TEST(thread_stop_while_busy_joins_cleanly) {
-  const int base_threads = httptest::live_thread_count();
+  const int base_threads = httptest::baseline_thread_count();
   REQUIRE(base_threads > 0);
   std::atomic<bool> release{false};
   std::atomic<int> entered{0};
@@ -248,7 +248,7 @@ TEST(thread_repeated_server_cycles_do_not_accumulate) {
   // poll slice — macOS/XNU does NOT wake poll() on shutdown() of a LISTENING
   // socket (verified), so the wait is the spec's 500 ms slice (llmp-spec §4.4),
   // not a bug. Keep this case cheap so it also fits the TSan timeout.
-  const int base_threads = httptest::live_thread_count();
+  const int base_threads = httptest::baseline_thread_count();
   const int base_fds = httptest::open_fd_count();
   EchoLog log;
   for (int cycle = 0; cycle < 3; ++cycle) {

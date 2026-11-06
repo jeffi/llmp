@@ -289,6 +289,10 @@ inline int open_fd_count() {
 
 // Live threads of this process (llmp-spec §4.4: no thread outlives stop()).
 // macOS has no /proc, so enumerate Mach threads; Linux reads /proc/self/task.
+// Sanitizer note: TSan's runtime spawns an immortal BackgroundThread LAZILY
+// (first intercepted thread op) and it never exits. A "<= baseline" reclaim
+// assertion is only satisfiable if that thread exists at baseline capture —
+// spawn-then-join a dummy thread before sampling (see test_http_soak).
 inline int live_thread_count() {
 #if defined(__APPLE__)
   thread_array_t acts = nullptr;
@@ -307,6 +311,18 @@ inline int live_thread_count() {
   }
   return n;
 #endif
+}
+
+// Sanitizer-safe baseline capture (pairs with the note on
+// live_thread_count): spawn+join a dummy thread so any lazily-created
+// immortal sanitizer runtime thread exists BEFORE the sample — a "<=
+// baseline" reclaim assertion is otherwise unsatisfiable when that thread
+// appears mid-test.
+inline int baseline_thread_count() {
+  std::thread warm{[] { volatile int v = 0; (void)v; }};
+  warm.join();
+  std::this_thread::sleep_for(llmp::test::latency(100));
+  return live_thread_count();
 }
 
 // Build a raw request (body framing is the caller's: Content-Length is added
