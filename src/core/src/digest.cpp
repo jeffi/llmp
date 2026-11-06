@@ -5,7 +5,9 @@
 // there, §6.1). This TU is pure: no I/O, no clock.
 #include <llmp/core/digest.hpp>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <string_view>
 #include <vector>
@@ -18,12 +20,37 @@ std::span<const std::byte> as_bytes(const std::string& s) {
   return {reinterpret_cast<const std::byte*>(s.data()), s.size()};  // NOLINT
 }
 
+std::span<const std::byte> as_bytes_prefix(const std::string& s, size_t end) {
+  return {reinterpret_cast<const std::byte*>(s.data()), end};  // NOLINT
+}
+
+// Cost cap (decision #28): a fixed B-byte checkpoint over n-byte canonical
+// text re-hashes ~n²/(2B) bytes — seconds per request on 100 KB+ agent
+// prompts. Growing the block so the chain holds ≤ kMaxCheckpoints entries
+// bounds total hashing at ~kMaxCheckpoints·n/2 regardless of size.
+// B_eff = max(prefix_block, next_pow2(ceil(n / kMaxCheckpoints))):
+//   • With the default B=1024 the rule is inert for n ≤ 64 KiB — every
+//     fixture, golden vector and recorded digest stays byte-identical.
+//   • Every emitted checkpoint stays H2(exact canonical prefix): power-of-two
+//     growth nests boundaries, so chains from differently sized requests in
+//     one conversation still share values at shared boundaries (affinity
+//     resolve() matches on exact values only — core.md §2).
+//   • prefix_block remains the floor: an explicit flag value is never
+//     shrunk, only surpassed for oversized texts.
+constexpr size_t kMaxCheckpoints = 64;
+
+size_t effective_block(size_t prefix_block, size_t len) {
+  const size_t need = (len + kMaxCheckpoints - 1) / kMaxCheckpoints;
+  return std::max(prefix_block, std::bit_ceil(need));
+}
+
 }  // namespace
 
-// chain[i] = H2(canonical[0..(i+1)*B]) (llmp-spec §6.2). The full-text hash is
-// NOT duplicated as a checkpoint: the final block boundary at or past the
-// text's length IS `full` (re-storing it would alias and could break the
-// deepest-hit depth ordering). Recorded interpretation (core.md §4).
+// chain[i] = H2(canonical[0..(i+1)*B_eff]) (llmp-spec §6.2 + cost cap,
+// decision #28). The full-text hash is NOT duplicated as a checkpoint: the
+// final block boundary at or past the text's length IS `full` (re-storing it
+// would alias and could break the deepest-hit depth ordering). Recorded
+// interpretation (core.md §4).
 // prefix_block == 0 degrades to a single `full` checkpoint (no zero modulo).
 PromptDigest make_digest(const json::Value& body, size_t prefix_block) {
   PromptDigest d;
@@ -36,8 +63,10 @@ PromptDigest make_digest(const json::Value& body, size_t prefix_block) {
     d.chain.push_back(d.full);
     return d;
   }
-  for (size_t end = prefix_block; end < d.canonical.size(); end += prefix_block)
-    d.chain.push_back(util::hash2(as_bytes(d.canonical.substr(0, end))));
+  const size_t block = effective_block(prefix_block, d.canonical.size());
+  d.chain.reserve(d.canonical.size() / block + 2);
+  for (size_t end = block; end < d.canonical.size(); end += block)
+    d.chain.push_back(util::hash2(as_bytes_prefix(d.canonical, end)));
   d.chain.push_back(d.full);
   return d;
 }

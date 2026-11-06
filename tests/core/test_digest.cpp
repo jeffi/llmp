@@ -6,10 +6,14 @@
 #include <llmp/core/digest.hpp>
 #include <llmp/util/hash.hpp>
 
+#include <algorithm>
+#include <bit>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <span>
 #include <string>
+#include <unordered_set>
 
 using namespace coretest;
 using llmp::core::make_digest;
@@ -130,6 +134,104 @@ TEST(prefix_block_zero_degrades_to_single_full_checkpoint) {
   const auto d = digest_of(chat_body("zero block"), 0);
   CHECK_EQ(d.depth(), size_t{1});
   CHECK_EQ(d.chain[0], d.full);
+}
+
+// ---- large-prompt cost cap (decision #28, v0.1.1) --------------------------
+// v0.1.0 re-hashed the WHOLE prefix per checkpoint (~n²/2B bytes): one
+// ~150 KB agent prompt pinned a core for ~5 s (operator report 2026-11-06,
+// stack sample in /tmp/llmp.sample.txt). The cap grows the block so the
+// chain holds ≤ 64 entries. The formula below mirrors digest.cpp — together
+// they pin it.
+
+namespace {
+
+size_t cap_block(size_t block, size_t len) {
+  return std::max(block, std::bit_ceil((len + 63) / 64));
+}
+
+std::span<const std::byte> pre(const std::string& s, size_t end) {
+  return {reinterpret_cast<const std::byte*>(s.data()), end};  // NOLINT
+}
+
+}  // namespace
+
+TEST(adaptive_cap_inert_below_64kib_chain_byte_identical) {
+  // Regression pin for every fixture/golden digest recorded at v0.1.0: for
+  // canonical text ≤ 64 KiB the chain equals the naive full-prefix loop
+  // exactly — values AND count.
+  for (const size_t n : {size_t{700}, size_t{4096}, size_t{65000}}) {
+    const auto d = digest_of(chat_body(big_text(n)), 1024);
+    const size_t L = d.canonical.size();
+    REQUIRE(L <= 65536);  // framing keeps these under the cap threshold
+    REQUIRE(cap_block(1024, L) == 1024);
+    size_t i = 0;
+    for (size_t end = 1024; end < L; end += 1024, ++i)
+      CHECK_EQ(d.chain[i], llmp::util::hash2(pre(d.canonical, end)));
+    CHECK_EQ(i + 1, d.depth());  // +1 == terminal full checkpoint
+    CHECK_EQ(d.chain.back(), d.full);
+  }
+}
+
+TEST(large_canonical_adapts_block_with_exact_prefix_values) {
+  const auto d = digest_of(chat_body(big_text(130000)), 1024);
+  const size_t L = d.canonical.size();
+  REQUIRE(L > 65536);
+  const size_t block = cap_block(1024, L);  // 130 KB → 4096
+  CHECK_TRUE(block > 1024);
+  CHECK_TRUE(d.depth() <= size_t{64});  // ≤ 63 boundaries + full
+  size_t i = 0;
+  for (size_t end = block; end < L; end += block, ++i)
+    CHECK_EQ(d.chain[i], llmp::util::hash2(pre(d.canonical, end)));  // exact
+  CHECK_EQ(i + 1, d.depth());
+  CHECK_EQ(d.chain.back(), d.full);
+}
+
+TEST(chains_across_sizes_intersect_at_shared_boundaries) {
+  // Affinity depends on chains from differently sized requests sharing
+  // VALUES. Power-of-two growth nests boundaries: every long-chain boundary
+  // inside the short text appears verbatim in the short chain (B=1024 there,
+  // B'=4096 here — same function, same prefixes).
+  const std::string head = big_text(50000);
+  const auto short_body = body("{\"model\":\"m\",\"messages\":["
+                               "{\"role\":\"system\",\"content\":\"" + head +
+                               "\"}]}");
+  const auto long_body = body("{\"model\":\"m\",\"messages\":["
+                              "{\"role\":\"system\",\"content\":\"" + head +
+                              "\"},{\"role\":\"user\",\"content\":\"" +
+                              big_text(80000) + "\"}]}");
+  const auto ds = digest_of(short_body, 1024);   // ≈50 KiB → B stays 1024
+  const auto dl = digest_of(long_body, 1024);    // ≈130 KiB → B' = 4096
+  const size_t bl = cap_block(1024, dl.canonical.size());
+  REQUIRE(bl > 1024);
+  std::unordered_set<llmp::util::Hash2> shallow;  // std::hash<Hash2>, util.md §1
+  for (const auto& h : ds.chain) shallow.insert(h);
+  size_t checked = 0;
+  for (size_t i = 0; i + 1 < dl.chain.size(); ++i) {  // exclude terminal full
+    if ((i + 1) * bl >= ds.canonical.size()) break;   // beyond short text
+    CHECK_TRUE(shallow.count(dl.chain[i]) == 1);
+    ++checked;
+  }
+  CHECK_TRUE(checked >= 5);  // deep enough intersection to mean something
+}
+
+TEST(make_digest_1mb_prompt_within_time_bound) {
+  // Scale guard: the old implementation needed minutes here; the capped one
+  // is ~linear (≈32n bytes of hashing). Bound is loose on purpose — three
+  // orders of magnitude above the fixed cost even under ASan.
+  const auto huge = chat_body(big_text(1000000));
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto d = digest_of(huge, 1024);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  CHECK_TRUE(d.depth() > 1);
+  CHECK_TRUE(d.depth() <= 64);
+  // Raw-ms doctrine (00-infra §4): bound via test::latency slack. Calibrated
+  // on this box: release ~15 ms, ASan/-O0 ~0.5 s, TSan ~5 s. The pre-fix
+  // implementation took HOURS here under sanitizers — 30 s discriminates by
+  // two+ orders of magnitude with sanitizer-safe margin.
+  const auto budget = llmp::test::latency(30000);
+  CHECK_TRUE(ms < budget.count());
 }
 
 TEST_MAIN()

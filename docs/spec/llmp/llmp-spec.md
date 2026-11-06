@@ -604,6 +604,16 @@ boundaries: `chain[i] = H2(canonical[0..(i+1)*B])`, plus `full = H2(canonical)`.
 Lookup walks from deepest checkpoint to shallowest and takes the **deepest
 hit**.
 
+- **Cost cap (decision #28):** `prefix_block` is a *floor*, not a fixed stride:
+  the effective block is `max(prefix_block, next_pow2(ceil(len / 64)))`, which
+  bounds the chain at ≤ 64 entries for any prompt size. (Fixed-`B` checkpointing
+  re-hashes the whole prefix per block — ~len²/(2B) bytes — seconds per request
+  on 100 KB+ agent prompts.) Every emitted checkpoint remains *exactly*
+  `H2(canonical prefix)`; power-of-two growth nests boundaries, so chains from
+  differently sized requests in one conversation still share values at shared
+  boundaries and resolve-by-value is unaffected. For len ≤ 64 KiB with the
+  default `B` the rule is inert: recorded digests stay byte-identical.
+
 - Ambiguous hit (multiple live bindings share a shallow checkpoint — e.g. two
   OpenCode agents with identical system+tools block) → resolve to the binding
   with the deepest own-chain; if still tied, treat request as unbound
