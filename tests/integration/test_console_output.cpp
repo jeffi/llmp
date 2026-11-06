@@ -140,6 +140,16 @@ TEST(console_status_lines_and_suppression) {
   CHECK_TRUE(c1.await_complete(latency(30000)));
   CHECK_TRUE(c1.body().find("[DONE]") != std::string::npos);
 
+  // The server writes its `done` line AFTER relaying the final byte — the
+  // client can observe completion before it hits the log (window widens
+  // ~10× under TSan). Poll before snapshotting (await-then-assert doctrine).
+  REQUIRE_MSG(wait_until(
+                  [&] {
+                    return llmp->log_contents().find("] done    ") != std::string::npos;
+                  },
+                  latency(5000)),
+              "no done line after complete:\n" + llmp->log_contents());
+
   const std::string log = llmp->log_contents();
 
   // --- t/s within ±20% of the configured 10 tok/s after the warm window:
@@ -178,6 +188,13 @@ TEST(console_status_lines_and_suppression) {
   REQUIRE_MSG(c2.connect(llmp->port()), "client connect failed");
   REQUIRE(c2.post("/v1/chat/completions", chat(2)));
   CHECK_TRUE(c2.await_complete(latency(30000)));
+  REQUIRE_MSG(wait_until(
+                  [&] {
+                    return count_lines_containing(llmp->log_contents(),
+                                                  "] done    ") >= 2;
+                  },
+                  latency(5000)),
+              "second done line missing:\n" + llmp->log_contents());
   const std::string log2 = llmp->log_contents();
   CHECK_TRUE(count_lines_containing(log2, "] status  ") > idle_after);   // capture live
   CHECK_EQ(count_lines_containing(log2, "] done    "), std::size_t{2});  // per request
