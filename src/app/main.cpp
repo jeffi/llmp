@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,12 +28,13 @@
 
 #include <llmp/core/affinity.hpp>
 #include <llmp/core/backend.hpp>
-#include <llmp/perf/perf.hpp>
 #include <llmp/core/policy.hpp>
 #include <llmp/core/router.hpp>
 #include <llmp/http/client.hpp>
 #include <llmp/http/server.hpp>
+#include <llmp/json/json.hpp>
 #include <llmp/llamacpp/adapter.hpp>
+#include <llmp/perf/perf.hpp>
 #include <llmp/proxy/pipeline.hpp>
 #include <llmp/status/model.hpp>
 #include <llmp/status/view.hpp>
@@ -48,6 +50,7 @@ namespace {
 
 namespace core = llmp::core;
 namespace http = llmp::http;
+namespace json = llmp::json;
 namespace llamacpp = llmp::llamacpp;
 namespace perf = llmp::perf;
 namespace proxy = llmp::proxy;
@@ -125,6 +128,129 @@ class PerfTap final : public status::StatusSink {
 
  private:
   perf::PerfModel* model_;
+};
+
+// ------------------------------------------------------------- StateStore ----
+// M6b persistence (self-tuning.md §6, llmp-spec §5.6): ALL file I/O is
+// app-owned; PerfModel stays pure. The file is PerfModel::snapshot_json's
+// backends section wrapped in {ver, saved_ts} — never contains prompt
+// content (privacy invariant extends to disk). Atomic write: tmp + rename;
+// write failure = EvAlert + continue (never fatal). Load happens once at
+// startup (single-threaded): missing/corrupt/unknown-version ⇒ cold start +
+// one INFO. Identity rule (decision #30): backend keyed by NAME; a URL
+// change discards that backend's stats (box may have been swapped). Ages in
+// the file are relative to save time (steady clock cannot cross restarts),
+// so the elapsed wall-clock gap is added to every entry's age_s before
+// handing the document to PerfModel::load_json, which owns the discount and
+// --stat-ttl semantics.
+class StateStore {
+ public:
+  StateStore(std::string path, const util::Options& opts, perf::PerfModel& perf,
+             status::StatusModel& model)
+      : path_(std::move(path)), opts_(&opts), perf_(&perf), model_(&model) {}
+
+  void load() {
+    std::ifstream in(path_, std::ios::binary);
+    if (!in.good()) {  // absent = normal first run with the flag enabled
+      util::log(util::LogLevel::Info, kModule,
+                "state: no readable file at " + path_ + " (cold start)");
+      return;
+    }
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const auto parsed = json::parse(text);
+    auto* v = std::get_if<json::Value>(&parsed);
+    if (v == nullptr || !v->is_object() || v->at("ver").as_int(0) != 1 ||
+        !v->at("backends").is_object()) {
+      util::log(util::LogLevel::Info, kModule,
+                "state: unreadable or unsupported version in " + path_ +
+                    " (cold start)");
+      return;
+    }
+    double elapsed = 0.0;  // wall gap since save (age rebasing, see above)
+    const double saved = v->at("saved_ts").as_double(-1.0);
+    if (saved >= 0.0) {
+      elapsed = static_cast<double>(wall_epoch()) - saved;
+      if (elapsed < 0.0) elapsed = 0.0;  // clock moved back: trust the file
+    }
+    json::Value seed = json::Value::object();
+    seed["backends"] = json::Value::object();
+    size_t kept = 0, dropped = 0;
+    for (const auto& [name, b] : v->at("backends").items()) {
+      const util::BackendOpt* cfg = nullptr;
+      for (const auto& bo : opts_->backends)
+        if (bo.name == name) cfg = &bo;
+      if (cfg == nullptr || !b.is_object() || !b.at("age_s").is_number() ||
+          b.at("url").as_string() != backend_url(*cfg)) {
+        ++dropped;  // unknown name (gone) or URL swap ⇒ discard (§6)
+        continue;
+      }
+      json::Value e = b;  // copy; age-rebase the copy only
+      e["age_s"] = json::Value(b.at("age_s").as_double(0.0) + elapsed);
+      seed["backends"][name] = std::move(e);
+      ++kept;
+    }
+    const bool loaded = perf_->load_json(seed, util::now(), opts_->stat_ttl);
+    util::log(util::LogLevel::Info, kModule,
+              "state: loaded " + std::to_string(kept) + " backend(s), " +
+                  std::to_string(dropped) + " discarded (" +
+                  std::to_string(static_cast<long long>(elapsed)) +
+                  " s old) → " + (loaded ? "seeded" : "cold start"));
+  }
+
+  // Called by the ticker on --state-save-interval and once by main AFTER all
+  // joins (final state). Never concurrent with itself; safe anytime.
+  void save() {
+    if (path_.empty()) return;
+    json::Value snap = perf_->snapshot_json(util::now());
+    json::Value& be = snap["backends"];
+    for (const auto& bo : opts_->backends)  // identity stamps for load-time
+      if (be.has(bo.name)) be[bo.name]["url"] = json::Value(backend_url(bo));
+    json::Value root = json::Value::object();
+    root["ver"] = json::Value(static_cast<int64_t>(1));
+    root["saved_ts"] = json::Value(static_cast<double>(wall_epoch()));
+    root["backends"] = std::move(be);
+
+    const std::string tmp = path_ + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.good()) { write_failed("open " + tmp); return; }
+    out << json::dump(root) << '\n';
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      ::remove(tmp.c_str());
+      write_failed("write " + tmp);
+      return;
+    }
+    out.close();
+    if (::rename(tmp.c_str(), path_.c_str()) != 0) {
+      ::remove(tmp.c_str());
+      write_failed("rename to " + path_);
+      return;
+    }
+  }
+
+ private:
+  static int64_t wall_epoch() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  }
+  static std::string backend_url(const util::BackendOpt& b) {
+    return "http://" + b.host + ":" + std::to_string(b.port);
+  }
+  void write_failed(const std::string& what) {
+    // Alert + continue (§6): persistence loss degrades observability, never
+    // serving. Code is additive to the shared EvAlert enum (llmp-spec §5.4).
+    util::log(util::LogLevel::Error, kModule, "state: write failed: " + what);
+    model_->emit(status::EvAlert{
+        "state_write_failed", util::LogLevel::Error, "state file write failed: " + what});
+  }
+
+  std::string path_;
+  const util::Options* opts_;
+  perf::PerfModel* perf_;
+  status::StatusModel* model_;
 };
 
 // ------------------------------------------------------- Shutdown view ------
@@ -378,6 +504,11 @@ int main(int argc, char** argv) {
   // Pipeline's event fan-out; surfaces under /stats "perf" only.
   perf::PerfModel perf_model;
   PerfTap perf_tap{perf_model};
+  // M6b persistence (self-tuning.md §6): opt-in; absent flag ⇒ zero file
+  // I/O. Load precedes serving so the first request already sees seeded
+  // stats; saves run on the ticker and once after the shutdown joins.
+  StateStore state(opts.state_file, opts, perf_model, model);
+  if (!opts.state_file.empty()) state.load();
   proxy::Pipeline::Deps deps{router,       affinity,  registry, models,
                              model,        opts,      std::move(raw_clients),
                              util::stop_requested(), &perf_tap, &perf_model};
@@ -409,6 +540,7 @@ int main(int argc, char** argv) {
     // EvictSink drain → Adapter::erase_idle_slots (--erase-on-evict, skipping
     // BackendDown notices; the Adapter debounces the calls itself, C11).
     util::TimePoint last_tick{};
+    util::TimePoint last_state_save = util::now();  // no eager save at boot
     for (;;) {
       if (!ticker_sleep(tick_ms)) {
         // §9 graceful-shutdown wake: the instant stop_requested is set (the
@@ -442,6 +574,15 @@ int main(int argc, char** argv) {
             adapters[id - 1]->erase_idle_slots(eerr, now);  // C11: debounced
           }
         }
+      }
+      // M6b periodic state write (self-tuning.md §6): file I/O happens ONLY
+      // here on T3 and in main's post-join shutdown save — never on a
+      // request path, never concurrent with itself.
+      if (!opts.state_file.empty() && opts.state_save_interval.count() > 0 &&
+          !util::is_indefinite(opts.state_save_interval) &&
+          now - last_state_save >= opts.state_save_interval) {
+        last_state_save = now;
+        state.save();
       }
     }
   });
@@ -480,6 +621,10 @@ int main(int argc, char** argv) {
   router.begin_shutdown();             // queued waiters → 503 (§9 latch)
   if (ticker.joinable()) ticker.join();
   if (health_poller_th.joinable()) health_poller_th.join();
+  // M6b final state write (§6): workers are drained (serve() returned), so
+  // the snapshot captures every request this process ever served. Before the
+  // T5 join so a state_write_failed alert still reaches the views.
+  if (!opts.state_file.empty()) state.save();
   view_thread.join();  // T5 last: ShutdownNoticeView logs the retirement line
   util::log(util::LogLevel::Info, kModule, "exited cleanly");
   return 0;

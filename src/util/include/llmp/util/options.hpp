@@ -56,6 +56,14 @@ struct Options {                 // default-constructible; every field defaulted
   bool     send_backend_header = true;  // --no-backend-header opt-out (§8)
   Duration client_idle_timeout = std::chrono::seconds(3600); // server-side keep-alive idle (§8)
   Duration connect_timeout     = std::chrono::seconds(5);    // client-side (§8)
+
+  // Self-tuning persistence (M6b, self-tuning.md §6, llmp-spec §5.6):
+  // state_file EMPTY (default) disables load AND save entirely — behavior
+  // byte-identical to v0.1.1. Save cadence additionally always includes the
+  // final write during the §9 shutdown drain. stat_ttl bounds load-time age.
+  std::string state_file;
+  Duration state_save_interval = std::chrono::seconds(60);   // 0 = shutdown-only
+  Duration stat_ttl = std::chrono::seconds(604800);          // 7 d
 };
 
 // Returns "" if OK: e.g. backends non-empty, unique names, ports in range,

@@ -118,6 +118,9 @@ TEST(defaults_when_only_backends) {
   CHECK_TRUE(o->send_backend_header);
   CHECK_EQ(o->client_idle_timeout, std::chrono::seconds(3600));
   CHECK_EQ(o->connect_timeout, std::chrono::seconds(5));
+  CHECK_EQ(o->state_file, "");  // M6b persistence OFF by default
+  CHECK_EQ(o->state_save_interval, std::chrono::seconds(60));
+  CHECK_EQ(o->stat_ttl, std::chrono::seconds(604800));  // 7 d
 }
 
 // The spec's CLI section, exercised as one invocation touching EVERY flag.
@@ -154,6 +157,9 @@ TEST(full_example_invocation_every_flag) {
       "--status-interval", "5",
       "--no-request-log",
       "--no-backend-header",
+      "--state-file", "/tmp/llmp-cli-test-state.json",
+      "--state-save-interval", "30",
+      "--stat-ttl", "48h",
   });
   const util::Options* o = opts_of(r);
   REQUIRE(o != nullptr);
@@ -200,6 +206,9 @@ TEST(full_example_invocation_every_flag) {
   CHECK_EQ(o->status_interval, std::chrono::seconds(5));
   CHECK_FALSE(o->request_log);
   CHECK_FALSE(o->send_backend_header);
+  CHECK_EQ(o->state_file, "/tmp/llmp-cli-test-state.json");
+  CHECK_EQ(o->state_save_interval, std::chrono::seconds(30));
+  CHECK_EQ(o->stat_ttl, std::chrono::hours(48));
   CHECK(util::validate(*o).empty());  // the whole invocation is a valid config
 }
 
@@ -213,6 +222,28 @@ TEST(key_value_equals_form) {
   REQUIRE(o->backends.size() == 1);
   CHECK_EQ(o->backends[0].name, "n");
   CHECK_EQ(static_cast<int>(o->backends[0].port), 9);
+}
+
+TEST(state_file_flags_edge_cases) {
+  {  // 0 is a LEGAL --state-save-interval (shutdown-only saves, M6b §6)
+    auto r = run({"--backend", "b=http://h:1", "--state-file", "/tmp/s.json",
+                  "--state-save-interval", "0"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK_EQ(o->state_save_interval, std::chrono::seconds(0));
+  }
+  {  // empty value rejected (a path-less state file is a config typo)
+    auto r = run({"--backend", "b=http://h:1", "--state-file", ""});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "--state-file must not be empty");
+  }
+  {  // missing value must not swallow the next flag
+    auto r = run({"--backend", "b=http://h:1", "--state-file", "--log-json"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "missing value for --state-file");
+  }
 }
 
 TEST(base_options_are_applied_onto_config_file_hook_point) {

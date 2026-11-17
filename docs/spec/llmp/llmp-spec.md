@@ -302,6 +302,10 @@ struct Options {                 // default-constructible; every field defaulted
   bool     send_backend_header = true;  // --no-backend-header opt-out (§8)
   Duration client_idle_timeout = 3600s; // server-side keep-alive idle (§8)
   Duration connect_timeout     = 5s;    // client-side (§8)
+  // Self-tuning state (M6b, §5.6): empty state_file disables all persistence.
+  std::string state_file;               // --state-file; unset = OFF
+  Duration state_save_interval = 60s;   // 0 = save on shutdown drain only
+  Duration stat_ttl = 7d;               // loaded samples older than this ignored
 };
 ```
 
@@ -487,8 +491,9 @@ using StatusEvent = std::variant<
   EvQueueTimeout,    // {session, backend|"", waited}   (429 path, from Router)
   EvAlert,           // {code, severity, detail}  one-shot runtime anomalies:
                      //  all_backends_down, erase_failed, slots_unsupported,
-                     //  evict_queue_overflow, probe_iteration_overrun
-                     //  (from Router/adapters/ticker/HealthPoller)
+                     //  evict_queue_overflow, probe_iteration_overrun,
+                     //  state_write_failed (M6b §5.6)
+                     //  (from Router/adapters/ticker/HealthPoller/app)
   EvSessionBound,    // {session, backend, reason: prefix|load|spill}
   EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
 class StatusSink { virtual void emit(const StatusEvent&) = 0; };  // non-blocking
@@ -565,7 +570,18 @@ extended `done` record IS the sample record (no separate perf event); the
 app wires `PerfTap` through a `FanoutSink` (C22) and, while the Pipeline
 `Deps.perf` pointer is set, `GET /stats` carries an extra top-level `"perf"`
 section — `PerfModel::snapshot_json`, which doubles as the M6b persistence
-serialization. Unwired (the pointer default) ⇒ `/stats` byte-identical to
+serialization. **Persistence (M6b, plan §6):** `--state-file` (opt-in, no
+magic paths; unset ⇒ zero file I/O) makes the app write
+`{ver:1, saved_ts, backends:{name:{…,url}}}` atomically (tmp + rename) on
+`--state-save-interval` (default 60 s) and once after the shutdown joins;
+write failure = `EvAlert(state_write_failed)` + continue. Load runs once at
+startup before serving: missing/corrupt/unknown-version ⇒ cold start + one
+INFO; entries for unknown backend names or **changed URLs are discarded**
+(identity = name, decision #30); wall-clock elapsed since `saved_ts` is
+added to each entry's `age_s` (steady clock cannot cross restarts), then
+`PerfModel::load_json` applies the half-life weight discount and drops
+samples older than `--stat-ttl` (default 7 d). The file never contains
+prompt content. Unwired (the pointer default) ⇒ `/stats` byte-identical to
 v0.1.1 and no stats state beyond the StatusModel's own. Contract:
 [`modules/perf.md`](modules/perf.md). Nothing routes on PerfModel data yet;
 routing tiers and `--tune=` land in M6c+ (plan: `self-tuning.md`).
@@ -939,6 +955,12 @@ Limits / logging / status:
                                   0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+  --state-file PATH               persist perf state across restarts (§5.6);
+                                  unset = OFF (no file I/O at all)
+  --state-save-interval SEC       default 60; 0 = save on shutdown drain only
+                                  (the final drain write always happens)
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored on load (§5.6)
   -h, --help                      usage; -V, --version →
                                   "llmp <version> (<build type>, <compiler>)"
                                   from llmp/version.hpp (version.hpp is the

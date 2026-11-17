@@ -64,4 +64,7 @@ exactness at dt = half_life (α = 0.5); short-stream noise gate; prefill and
 cache-ratio math; drift suspect + recovery; snapshot key-set/rounding
 golden; empty model. Integration (M6a wiring): done JSONL carries
 `prompt_n`/`cache_n`; `/stats.perf` appears with populated bins after N mock
-requests; `/stats` byte-identical when no PerfTap is wired.
+requests; `/stats` byte-identical when no PerfTap is wired. Integration
+(M6b, test_state_file): shutdown-drain save only with `--state-save-interval
+0`; ticker-cadence save while running; restart seeds values + counters while
+weights age; URL-change and corrupt-file discard paths; no `.tmp` litter.

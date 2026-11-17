@@ -69,6 +69,14 @@ Limits / logging / status:
   --status-interval SEC           default 10; 0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Self-tuning state (M6; observe-only until a --tune tier ships):
+  --state-file PATH               persist perf stats across restarts;
+                                  unset = OFF (no file I/O at all)
+  --state-save-interval SEC       default 60 (final write always happens
+                                  during shutdown drain); 0 = shutdown only
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored
   -h, --help                      show this help
   -V, --version                   show version
 )";
@@ -296,7 +304,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
                k == "--health-interval" || k == "--offline-probe-interval" ||
                k == "--probe-timeout" || k == "--idle-conn-reap" ||
                k == "--connect-timeout" || k == "--tick-interval" ||
-               k == "--status-interval") {
+               k == "--status-interval" || k == "--state-save-interval" ||
+               k == "--stat-ttl") {
       if (!take(val)) return ParseResult{"missing value for " + k};
       Duration d;
       if (!parse_duration(val, d))
@@ -312,6 +321,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--connect-timeout") o.connect_timeout = d;
       else if (k == "--tick-interval") o.tick_interval = d;
       else if (k == "--status-interval") o.status_interval = d;
+      else if (k == "--state-save-interval") o.state_save_interval = d;
+      else if (k == "--stat-ttl") o.stat_ttl = d;
       else o.client_idle_timeout = d;
     } else if (k == "--bound-full-policy") {
       if (!take(val)) return ParseResult{"missing value for --bound-full-policy"};
@@ -367,6 +378,10 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
     } else if (k == "--log-file") {
       if (!take(val)) return ParseResult{"missing value for --log-file"};
       o.log_file = std::string(val);
+    } else if (k == "--state-file") {
+      if (!take(val)) return ParseResult{"missing value for --state-file"};
+      if (val.empty()) return ParseResult{"--state-file must not be empty"};
+      o.state_file = std::string(val);
     } else if (k == "--erase-on-evict" || k == "--log-json" ||
                k == "--no-request-log" || k == "--no-backend-header" ||
                k == "--no-warm-penalty") {
