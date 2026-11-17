@@ -61,16 +61,21 @@ add_library(llmp_proxy STATIC)
 target_include_directories(llmp_proxy PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/include")
 target_link_libraries(llmp_proxy PUBLIC
-  llmp_util llmp_json llmp_http llmp_core llmp_status llmp_llamacpp)
+  llmp_util llmp_json llmp_http llmp_core llmp_status llmp_llamacpp llmp_perf)
 
-foreach(mod util json status http core llamacpp proxy)
+add_library(llmp_perf STATIC)
+target_include_directories(llmp_perf PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/perf/include")
+target_link_libraries(llmp_perf PUBLIC llmp_util llmp_json)
+
+foreach(mod util json status http core llamacpp proxy perf)
   file(GLOB ${mod}_srcs CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/src/${mod}/src/*.cpp")
   target_sources(llmp_${mod} PRIVATE ${${mod}_srcs})
 endforeach()
 
 foreach(tgt llmp_util llmp_json llmp_status llmp_http llmp_core
-            llmp_llamacpp llmp_proxy)
+            llmp_llamacpp llmp_proxy llmp_perf)
   llmp_warnings(${tgt})
 endforeach()
 
@@ -91,7 +96,7 @@ add_library(testkit INTERFACE)
 target_include_directories(testkit INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/testkit")
 target_link_libraries(testkit INTERFACE Threads::Threads)
 
-foreach(mod util json status http core llamacpp proxy)
+foreach(mod util json status http core llamacpp proxy perf)
   file(GLOB mod_tests CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/${mod}/test_*.cpp")
   foreach(tsrc ${mod_tests})

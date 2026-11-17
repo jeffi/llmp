@@ -15,7 +15,13 @@ struct EvRequestProgress { std::string session, backend;
                            uint64_t tokens; /* cumulative SSE events */ };
 struct EvRequestDone   { std::string session, backend; int status;
                          util::Duration ttft, dur; uint64_t tokens; double tps;
-                         bool client_aborted, upstream_failed, retried; };
+                         bool client_aborted, upstream_failed, retried;
+                         // C7c raw perf signals (modules/perf.md §5, decision
+                         // #33). prompt_n/prompt_ms/cache_n: upstream timings,
+                         // -1/-1.0 = not reported. k_admit/k_end: llmp active
+                         // slots on this backend incl. self at admit/done.
+                         int64_t prompt_n = -1; double prompt_ms = -1.0;
+                         int64_t cache_n = -1; int k_admit = 0, k_end = 0; };
 struct EvQueue         { std::string backend /* "" = global */; int depth; };
 struct EvQueueTimeout  { std::string session, backend /* "" if global queue */;
                          util::Duration waited; };

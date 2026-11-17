@@ -116,4 +116,20 @@ class StatusModel : public StatusSink {          // thread-safe
   mutable Impl impl_;                  // L4-guarded; const snapshot()/
 };                                     // events_since() lock it too
 
+// Event-bus COMPOSITION (modules/perf.md §5, decision #33): delivers every
+// event to all targets in registration order — the app wires
+// {StatusModel, PerfTap, …}. Targets are NOT owned; thread-safety rides on
+// the targets (each has its own lock). Emitting from worker threads is fine.
+class FanoutSink final : public StatusSink {
+ public:
+  explicit FanoutSink(std::vector<StatusSink*> targets)
+      : targets_(std::move(targets)) {}
+  void emit(const StatusEvent& ev) override {
+    for (StatusSink* t : targets_) t->emit(ev);
+  }
+
+ private:
+  std::vector<StatusSink*> targets_;
+};
+
 }  // namespace llmp::status

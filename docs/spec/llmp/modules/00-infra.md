@@ -24,6 +24,7 @@ llmp/
 │   ├── http/     include/llmp/http/*.hpp     src/*.cpp
 │   ├── core/     include/llmp/core/*.hpp     src/*.cpp
 │   ├── llamacpp/ include/llmp/llamacpp/*.hpp src/*.cpp
+│   ├── perf/     include/llmp/perf/*.hpp     src/*.cpp
 │   ├── proxy/    include/llmp/proxy/*.hpp    src/*.cpp
 │   └── app/      main.cpp
 ├── testkit/
@@ -37,6 +38,7 @@ llmp/
 │   ├── http/
 │   ├── core/
 │   ├── llamacpp/
+│   ├── perf/
 │   ├── proxy/
 │   └── integration/            # scenario tests using mockllama
 ├── scripts/
@@ -81,7 +83,7 @@ contract; "Violations fail review" applies to it as it does to the §10 graph.
 - `cmake_minimum_required(VERSION 3.25)`; `project(llmp CXX)`; default `CMAKE_CXX_STANDARD 20`,
   required, no extensions (`CXX_EXTENSIONS OFF`).
 - One static library target per module: `llmp_util`, `llmp_json`, `llmp_status`,
-  `llmp_http`, `llmp_core`, `llmp_llamacpp`, `llmp_proxy` with
+  `llmp_http`, `llmp_core`, `llmp_llamacpp`, `llmp_perf`, `llmp_proxy` with
   `target_link_libraries` exactly per the dependency graph in llmp-spec §10.
   Violations fail review.
 - `llmp` executable from `src/app` (links all). `mockllama` tool executable.
@@ -130,7 +132,7 @@ TEST_MAIN()                   // main(): runs all, prints per-case PASS/FAIL + s
   latency assertions; fake-clock tests unaffected.
 
 - Namespaces `llmp::util`, `llmp::json`, `llmp::http`, `llmp::core`,
-  `llmp::llamacpp`, `llmp::proxy`. Headers `<llmp/<mod>/<name>.hpp>`,
+  `llmp::llamacpp`, `llmp::perf`, `llmp::proxy`. Headers `<llmp/<mod>/<name>.hpp>`,
   `#pragma once`.
 - Error style: in-band — `std::optional` for "maybe", small per-module
   `enum class XxxError` + `to_string()`, or `std::variant<T, Error>` where two

@@ -54,6 +54,9 @@ TEST(route_matrix_and_method_gate) {
   CHECK(stj.has("bindings"));
   CHECK(stj.has("clients_active"));
   CHECK(stj.has("recent"));
+  // No PerfModel wired into Deps (the M6a pointer is null here) ⇒ /stats is
+  // byte-identical to v0.1.1: the optional "perf" section is ABSENT.
+  CHECK_FALSE(stj.has("perf"));
 
   // POST /v1/chat/completions → proxied (backend answers).
   const Resp ok = post_json(c, "/v1/chat/completions", chat_body("hi", false));

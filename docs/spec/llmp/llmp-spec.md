@@ -159,9 +159,10 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L5 | `util` logger internal | stderr/file serialization | **leaf** |
 | L6 | app EvictSink queue `mtx_` | bounded notice deque (cap 256) | push-side callable from under L3; overflow alert **L6 → L4**; otherwise leaf |
 | L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
+| L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers; never calls out while held |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
-(L1, L2, L4, L5, L7, L8) are never held while acquiring anything else; legal
+(L1, L2, L4, L5, L7, L8, L9) are never held while acquiring anything else; legal
 nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
 (including L3): the kernel's resolution path releases L3 *first*, then takes
 the ticket's L8 to store the outcome and notify. Consequences, pinned by
@@ -478,7 +479,10 @@ using StatusEvent = std::variant<
   EvBackendState,    // {name, healthy, detail}
   EvRequestStart,    // {session, backend, kind, stream, req_bytes} — per attempt
   EvRequestProgress, // {session, backend, tokens}      (throttled ≥1 s/request)
-  EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags}
+  EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags,
+                     //  prompt_n, prompt_ms, cache_n, k_admit, k_end} — raw
+                     //  perf signals (decision #33): -1 = upstream silent;
+                     //  k_* = backend active slots incl. self at admit/done
   EvQueue,           // {backend|""=global, depth}      (join/leave, from Router)
   EvQueueTimeout,    // {session, backend|"", waited}   (429 path, from Router)
   EvAlert,           // {code, severity, detail}  one-shot runtime anomalies:
@@ -489,6 +493,9 @@ using StatusEvent = std::variant<
   EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
 class StatusSink { virtual void emit(const StatusEvent&) = 0; };  // non-blocking
 class StatusModel : public StatusSink { Snapshot snapshot(TimePoint) const; };
+class FanoutSink final : public StatusSink {  // composition (decision #33):
+  FanoutSink(std::vector<StatusSink*>);       // delivers to ALL targets in
+};                                            //  order; app wires the perf tap
 class View { virtual void render(TimePoint, StatusModel&) = 0; };  // own thread
 ```
 
@@ -523,7 +530,7 @@ Every cross-module call channel. New channels require amending this table
 | C5 | proxy → core | `AffinityIndex::index / touch / add_ref / drop_ref` | session, digest, backend | admit, finish | L3 |
 | C6 | proxy → http | `Client::post_stream(path, headers, raw body, on_head, chunk_cb, cancel)` | raw bytes out; **head at receipt via on_head (#22)**, chunks live | per forward/attempt | L2 (checkout only) |
 | C7 | http → proxy | `SseObserver::on_event(data_payload)`, `done_seen` | raw `data:` payloads (observation) | streamed chunks | none (worker-local) |
-| C7b | proxy → json | parse final SSE `data:` payload / buffered body for `usage` + `timings.predicted_per_second` | tps/usage resolution (proxy OWNS this parse) | stream end | none (worker-local) |
+| C7b | proxy → json | parse final SSE `data:` payload / buffered body for `usage` + `timings` (predicted_per_second AND the perf signals prompt_n/prompt_ms/cache_n — C7c, modules/perf.md §5) | tps/usage resolution + PerfModel raw inputs (proxy OWNS this parse) | stream end | none (worker-local) |
 | C8 | proxy → status | `emit(EvRequestStart/Progress/Done)` | lifecycle facts (Start per attempt, Done once) | steps 6/8/9 | L3-free → L4 |
 | C9 | core → status | `emit(EvBackendState/EvQueue/EvQueueTimeout/EvSessionBound/EvSessionEvicted)` | state facts | transitions, queue join/leave, timeout | L3 → L4 |
 | C10 | core → app → llamacpp | **`EvictSink`** (`std::function<void(EvictNotice)>`, non-blocking) injected into `AffinityIndex` by app; app-owned bounded queue (cap 256, drop-oldest + `EvAlert(evict_queue_overflow)`), drained by T3 ticker | {session, backend, reason} | `sweep()` TTL/LRU and `evict_backend()` (backend death) both deliver here | L3 → **L6** (sink queue); overflow alert L6 → L4 |
@@ -538,6 +545,7 @@ Every cross-module call channel. New channels require amending this table
 | C19 | status → views | `View::render(now, model)` | rendering pass | view tick / notify | L4 read |
 | C20 | ticker → http | `Client::reap_idle(now)` | close idle pool conns | every tick | L2 |
 | C21 | signal → all | `util::stop_requested` atomic + wakeup pipe; `Server::stop()` | shutdown | SIGINT/TERM | atomics (§4.4 whitelist) |
+| C22 | proxy → perf (app-wired fan-out, decision #33) | `status::FanoutSink{StatusModel, app::PerfTap}` → `PerfModel::ingest(backend, Sample)` | extended-Done raw signals: upstream timings + `k_admit`/`k_end` | per Done (only when the app wires a tap; Deps pointers null ⇒ channel absent) | **L9** (leaf); L3-free, same emit context as L4 |
 
 Ownership notes: `RequestRecord` is **owned by status** (the store); proxy only
 supplies `EvRequestDone` field values. `PromptDigest` is produced by core
@@ -546,6 +554,21 @@ creation). No module reaches into another's internals; the only injected
 callbacks are `Server::Handler`, `chunk_cb`, `EvictSink`, gauge providers,
 `StatusSink`, and the kernel's `AdmitFn` (ticket completion; §5.2/§7.2
 exactly-once + never-under-L3 rules) — all listed above.
+
+### 5.6 Performance model (perf module, self-tuning program M6a — decision #33)
+
+`perf::PerfModel` turns the raw signals riding on every `EvRequestDone`
+(upstream `timings` + llmp's `k_admit`/`k_end`) into per-backend,
+per-concurrency-bin EWMA statistics — observe-only in v0.2.0, the routing
+input from M6c on. Pure logic, injected clock, one leaf mutex (L9). The
+extended `done` record IS the sample record (no separate perf event); the
+app wires `PerfTap` through a `FanoutSink` (C22) and, while the Pipeline
+`Deps.perf` pointer is set, `GET /stats` carries an extra top-level `"perf"`
+section — `PerfModel::snapshot_json`, which doubles as the M6b persistence
+serialization. Unwired (the pointer default) ⇒ `/stats` byte-identical to
+v0.1.1 and no stats state beyond the StatusModel's own. Contract:
+[`modules/perf.md`](modules/perf.md). Nothing routes on PerfModel data yet;
+routing tiers and `--tune=` land in M6c+ (plan: `self-tuning.md`).
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 

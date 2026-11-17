@@ -33,7 +33,13 @@ struct EvRequestProgress { std::string session, backend;
                            uint64_t tokens; /* cumulative SSE events */ };
 struct EvRequestDone   { std::string session, backend; int status;
                          util::Duration ttft, dur; uint64_t tokens; double tps;
-                         bool client_aborted, upstream_failed, retried; };
+                         bool client_aborted, upstream_failed, retried;
+                         // C7c raw perf signals (llmp-spec §5.4/§5.6, decision
+                         // #33): upstream timings (-1/-1.0 = not reported) +
+                         // llmp active-slot counts incl. self at admit/done.
+                         // The JSONL `done` record carries all five.
+                         int64_t prompt_n = -1; double prompt_ms = -1.0;
+                         int64_t cache_n = -1; int k_admit = 0, k_end = 0; };
 struct EvQueue         { std::string backend /* "" = global */; int depth; };
 struct EvQueueTimeout  { std::string session, backend /* "" if global queue */;
                          util::Duration waited; };
@@ -56,6 +62,10 @@ class StatusSink {                  // implemented by StatusModel
   virtual ~StatusSink() = default;
   virtual void emit(const StatusEvent&) = 0;   // never blocks (short lock),
 };                                              // non-virtual helper: emit_noop()
+class FanoutSink final : public StatusSink {   // event-bus COMPOSITION
+ public:                                       // (decision #33): delivers to
+  explicit FanoutSink(std::vector<StatusSink*>);  // all targets in order; the
+};  // Targets not owned.                      // app mounts the perf tap
 extern StatusSink& null_sink();     // default for tests/optional wiring
 }
 ```

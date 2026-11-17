@@ -410,10 +410,22 @@ json::Value usage_object(int64_t prompt_chars, int64_t tokens) {
 
 // §2: timing_ms carries prompt_eval_ms = f(uncached_chars / speed) so
 // integration tests can assert cache affinity through reported timings.
-json::Value timing_object(int64_t uncached_chars, int64_t tokens) {
+// Also carries the REAL llama.cpp `timings` key names additively
+// (modules/perf.md §5, decision #33): prompt_n/prompt_ms/cache_n/predicted_n/
+// predicted_per_second — mock doctrine: 1 char = 1 token, speed is nominal.
+json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
+                          int64_t tokens) {
+  const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / g_cfg.speed;
   json::Value t = json::Value::object();
-  t["prompt_eval_ms"] = json::Value(static_cast<double>(uncached_chars) * 1000.0 / g_cfg.speed);
+  t["prompt_eval_ms"] = json::Value(prompt_ms);
   t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / g_cfg.speed);
+  t["prompt_n"] = json::Value(uncached_chars);
+  t["prompt_ms"] = json::Value(prompt_ms);
+  t["cache_n"] = json::Value(prompt_chars > uncached_chars
+                                 ? prompt_chars - uncached_chars
+                                 : int64_t{0});
+  t["predicted_n"] = json::Value(tokens);
+  t["predicted_per_second"] = json::Value(g_cfg.speed);
   return t;
 }
 
@@ -444,7 +456,13 @@ std::string sse_chunk(std::string_view model, int64_t created, bool chat,
   root["choices"] = json_array({std::move(choice)});
   if (last) {
     if (usage) root["usage"] = *usage;
-    if (timing) root["timing_ms"] = *timing;
+    // `timing_ms` is mockllama's legacy key (§2); `timings` mirrors the REAL
+    // llama.cpp key name (modules/perf.md §5) so the proxy's C7c extraction
+    // exercises production key paths. Same object under both names.
+    if (timing) {
+      root["timing_ms"] = *timing;
+      root["timings"] = *timing;
+    }
   }
   return "data: " + json::dump(root) + "\n\n";
 }
@@ -637,7 +655,7 @@ bool stream_completion(Sink& sink, std::string_view model, bool chat, int64_t un
     if (g_cfg.fail_after > 0 && events >= g_cfg.fail_after) return false;  // mid-stream drop
   }
   const json::Value usage = usage_object(prompt_chars, g_cfg.tokens);
-  const json::Value timing = timing_object(uncached, g_cfg.tokens);
+  const json::Value timing = timing_object(uncached, prompt_chars, g_cfg.tokens);
   sink.write_chunk(bs(sse_chunk(model, created, chat, std::nullopt, true, &usage, &timing,
                                 g_cfg.tokens == 0)));
   ++events;
@@ -669,7 +687,8 @@ void full_completion(Sink& sink, std::string_view model, bool chat, int64_t unca
   root["model"] = json::Value(std::string(model));
   root["choices"] = json_array({std::move(choice)});
   root["usage"] = usage_object(prompt_chars, g_cfg.tokens);
-  root["timing_ms"] = timing_object(uncached, g_cfg.tokens);
+  root["timing_ms"] = timing_object(uncached, prompt_chars, g_cfg.tokens);
+  root["timings"] = root["timing_ms"];  // real llama.cpp key name (perf.md §5)
   Headers extra;
   if (g_cfg.echo_session && !session.empty()) extra.add("X-LLMP-Session", session);
   send_json(sink, 200, root, &extra);

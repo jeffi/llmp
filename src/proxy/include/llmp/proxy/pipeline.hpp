@@ -14,6 +14,8 @@
 #include <llmp/status/model.hpp>
 #include <llmp/util/options.hpp>
 
+namespace llmp::perf { class PerfModel; }  // fwd: Deps carries it by pointer
+
 namespace llmp::proxy {
 
 class Pipeline {
@@ -25,12 +27,20 @@ class Pipeline {
     const util::Options& opts;
     std::map<std::string, http::Client*> clients_by_backend;  // keyed by name
     std::atomic<bool>& stop_requested;
+    // M6a self-tuning wiring (modules/perf.md §5, decision #33). BOTH null
+    // (default) ⇒ behavior byte-identical to v0.1.1: events flow to the
+    // StatusModel only and /stats carries no "perf" section.
+    status::StatusSink* event_tap = nullptr;  // receives every event too
+    const perf::PerfModel* perf = nullptr;    // merged as /stats["perf"]
   };
   explicit Pipeline(Deps);
   void handle(http::Request&&, http::Server::Sink&);   // the http::Server handler
 
  private:
   Deps deps_;
+  // Every emit goes here: StatusModel always, plus the tap when wired. The
+  // vector is built ONCE in the ctor — the hot path allocates nothing.
+  status::FanoutSink bus_;
 };
 
 // Extracted pieces exposed for unit testing:

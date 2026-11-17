@@ -27,6 +27,7 @@
 
 #include <llmp/core/affinity.hpp>
 #include <llmp/core/backend.hpp>
+#include <llmp/perf/perf.hpp>
 #include <llmp/core/policy.hpp>
 #include <llmp/core/router.hpp>
 #include <llmp/http/client.hpp>
@@ -48,6 +49,7 @@ namespace {
 namespace core = llmp::core;
 namespace http = llmp::http;
 namespace llamacpp = llmp::llamacpp;
+namespace perf = llmp::perf;
 namespace proxy = llmp::proxy;
 namespace status = llmp::status;
 namespace util = llmp::util;
@@ -95,6 +97,34 @@ class EvictQueue {
   status::StatusModel* model_;
   std::mutex mtx_;  // L6, leaf (except the legal L6 → L4 overflow alert)
   std::deque<core::EvictNotice> queue_;
+};
+
+// ------------------------------------------------------------- PerfTap ------
+// M6a observe-only tap (modules/perf.md §5, decision #33): forwards every
+// EvRequestDone to the PerfModel as a raw sample; all other events pass
+// through unexamined. Mounted on the Pipeline's event fan-out alongside the
+// StatusModel. Nothing routes on this data yet (M6c+).
+class PerfTap final : public status::StatusSink {
+ public:
+  explicit PerfTap(perf::PerfModel& model) : model_(&model) {}
+
+  void emit(const status::StatusEvent& ev) override {
+    const auto* d = std::get_if<status::EvRequestDone>(&ev);
+    if (d == nullptr) return;
+    perf::Sample s;
+    s.ttft_ms = static_cast<double>(d->ttft.count());
+    s.tps = d->tps;
+    s.tokens = static_cast<int64_t>(d->tokens);
+    s.prompt_n = d->prompt_n;
+    s.prompt_ms = d->prompt_ms;
+    s.cache_n = d->cache_n;
+    s.k_admit = d->k_admit;
+    s.k_end = d->k_end;
+    model_->ingest(d->backend, s, util::now());
+  }
+
+ private:
+  perf::PerfModel* model_;
 };
 
 // ------------------------------------------------------- Shutdown view ------
@@ -344,9 +374,13 @@ int main(int argc, char** argv) {
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();
+  // M6a observe-only perf model + tap (modules/perf.md §5): fed from the
+  // Pipeline's event fan-out; surfaces under /stats "perf" only.
+  perf::PerfModel perf_model;
+  PerfTap perf_tap{perf_model};
   proxy::Pipeline::Deps deps{router,       affinity,  registry, models,
                              model,        opts,      std::move(raw_clients),
-                             util::stop_requested()};
+                             util::stop_requested(), &perf_tap, &perf_model};
   proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.4 http server: limits + handler ----

@@ -133,6 +133,14 @@ std::string jsonl_line(std::string_view ts, const StatusEvent& ev) {
           o["client_aborted"] = json::Value(e.client_aborted);
           o["upstream_failed"] = json::Value(e.upstream_failed);
           o["retried"] = json::Value(e.retried);
+          // C7c raw perf signals (decision #33): the done record IS the
+          // PerfModel sample record — upstream timings verbatim (-1 / -1.0 =
+          // not reported) + llmp's own active-slot counts at admit/completion.
+          o["prompt_n"] = json::Value(e.prompt_n);
+          o["prompt_ms"] = json::Value(e.prompt_ms);
+          o["cache_n"] = json::Value(e.cache_n);
+          o["k_admit"] = json::Value(static_cast<int64_t>(e.k_admit));
+          o["k_end"] = json::Value(static_cast<int64_t>(e.k_end));
         } else if constexpr (std::is_same_v<E, EvQueue>) {
           o["ev"] = json::Value(std::string("queue"));
           o["backend"] = json::Value(e.backend);  // "" = global (events.hpp)
