@@ -79,6 +79,11 @@ class AffinityIndex {               // one lock inside (documented)
                                             // delivers every notice via EvictSink
   void index(std::string_view session_id, const PromptDigest&, BackendId,
              util::TimePoint now);            // bind or refresh deepest checkpoint
+      // M6f: STATE-FILE RESTORE enters here too — the app synthesizes a
+      // PromptDigest{full,chain} from the persisted hashes (canonical is
+      // NEVER read by index(), only full+chain), so a restored binding is
+      // indistinguishable from a live one. Reload does NOT bypass the TTL:
+      // an entry already aged past --session-ttl is dropped before this call.
   struct Hit { BackendId backend; std::string session_id;
                size_t depth = 0; };  // M6d: leading checkpoints of the
                                      // QUERIED digest that matched

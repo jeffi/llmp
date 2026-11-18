@@ -72,6 +72,12 @@ std::string validate(const Options& o) {
   if (o.tune == TuneLevel::Off && !o.state_file.empty())
     return "--state-file requires --tune=observe or higher (at --tune=off "
            "nothing is collected, so nothing would be persisted)";
+  // M6f/decision #38: bindings ride the SAME doc as perf state — no second
+  // file, and the atomic-write discipline is already proven there. Fail fast
+  // on a dead flag, same doctrine as #35 above.
+  if (o.persist_bindings && o.state_file.empty())
+    return "--persist-bindings requires --state-file (bindings have no file "
+           "to live in without one)";
   if (o.tune_min_samples < 1)
     return "--tune-min-samples must be >= 1";
   return "";

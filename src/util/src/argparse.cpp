@@ -88,6 +88,10 @@ Self-tuning (M6):
   --tune-half-life SEC            default 600; EWMA half-life of the estimates
   --state-file PATH               persist perf stats across restarts (requires
                                   --tune=observe+); unset = OFF (no file I/O)
+  --persist-bindings              also persist affinity bindings in the state
+                                  file (requires --state-file); reload is
+                                  best-effort — a llama restart voids KV, and
+                                  one stale binding only mis-routes one request
   --state-save-interval SEC       default 60 (final write always happens
                                   during shutdown drain); 0 = shutdown only
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older
@@ -416,14 +420,15 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       o.state_file = std::string(val);
     } else if (k == "--erase-on-evict" || k == "--log-json" ||
                k == "--no-request-log" || k == "--no-backend-header" ||
-               k == "--no-warm-penalty") {
+               k == "--no-warm-penalty" || k == "--persist-bindings") {
       if (have_val)
         return ParseResult{k + " takes no value (got " + quoted(val) + ")"};
       if (k == "--erase-on-evict") o.erase_on_evict = true;
       else if (k == "--log-json") o.log_json = true;
       else if (k == "--no-request-log") o.request_log = false;
       else if (k == "--no-backend-header") o.send_backend_header = false;
-      else o.warm_penalty_enabled = false;
+      else if (k == "--no-warm-penalty") o.warm_penalty_enabled = false;
+      else o.persist_bindings = true;
     } else {
       return ParseResult{"unknown option: " + quoted(a) + " (try --help)"};
     }

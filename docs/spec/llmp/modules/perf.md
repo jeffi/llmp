@@ -99,6 +99,13 @@ requests; `/stats` byte-identical when no PerfTap is wired. Integration
 0`; ticker-cadence save while running; restart seeds values + counters while
 weights age; URL-change and corrupt-file discard paths; no `.tmp` litter;
 stray-`.tmp` load survival.
+Integration (M6f, test_persist_bindings): `--persist-bindings` writes the
+hash-only `bindings` array (ver stays 1) and restart REPLAYS a binding —
+proved against FLIPPED speed hints, so placement could only reach the
+original box via the reloaded index; `age_s + gap ≥ --session-ttl` drops a
+disk-stale row at load (survives into the SAVE — the drop is the filter's,
+not the sweep's); a boot WITHOUT the flag ignores the array (index empty,
+plain placement decides).
 Integration (M6c, test_perf_observations + test_tune_placement): default
 `--tune=off` leaves NO `/stats` perf section (and no alerts) while the done
 record keeps its fields; observe routes hint-only even with a hot contrary

@@ -306,9 +306,12 @@ struct Options {                 // default-constructible; every field defaulted
   std::string state_file;               // --state-file; unset = OFF
   Duration state_save_interval = 60s;   // 0 = save on shutdown drain only
   Duration stat_ttl = 7d;               // loaded samples older than this ignored
+  // M6f (decision #38): ALSO persist affinity bindings (same doc, additive
+  // root `bindings` key). validate(): requires state_file.
+  bool persist_bindings = false;
   // Self-tuning tiers (M6c, §7.1, decision #35): Off unwires the perf
   // pipeline completely. validate(): state_file requires a non-off tier;
-  // tune_min_samples >= 1.
+  // persist_bindings requires state_file; tune_min_samples >= 1.
   TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed | Load | Cache
   uint64_t  tune_min_samples = 20;      // PerfModel hot gate
   Duration  tune_half_life = 600s;      // PerfModel slow-EWMA half-life
@@ -602,6 +605,23 @@ samples older than `--stat-ttl` (default 7 d). The file never contains
 prompt content. Unwired (the pointer default) ⇒ `/stats` byte-identical to
 v0.1.1 and no stats state beyond the StatusModel's own. Contract:
 [`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed|load|cache` (§7.1).
+
+**Bindings persistence (M6f, plan §7, decision #38):** `--persist-bindings`
+(requires `--state-file`) adds a root-level `bindings` array to the SAME
+atomic doc — `[{session, backend(NAME), full:"<32 hex>", chain:["<32 hex>"
+…], age_s}]`. Hashes only (privacy invariant intact); `ver` stays 1, so old
+and new binaries interop both ways (unknown root keys ignored). Chain needs
+no extra cap: the §6.2 cost bound (#28) keeps it ≤ 64. Save reads the index
+through `for_each` (the leaf lock — §4.4); reload runs once at startup and
+rides the NORMAL `index()` path with a synthesized `PromptDigest{full,
+chain}` — `canonical` is never consulted there — so restored bindings emit
+ordinary `bind(load)` records and drive direct-admit like live ones. An
+entry's `age_s + (now − saved_ts) ≥ --session-ttl` drops it at load (the
+disk copy is simply already expired; the TTL sweep keeps runtime eviction
+ownership), survivors restart `last_seen` at boot (documented grace). No
+URL cross-check here, unlike perf stats: stale KV is HARMLESS — a stale
+binding mis-routes at most one request, which re-binds. Flag off ⇒ the
+array is neither written nor read; `--tune=off` still means zero file I/O.
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
@@ -1060,6 +1080,10 @@ Limits / logging / status:
   --state-file PATH               persist perf state across restarts (§5.6);
                                   unset = OFF (no file I/O at all); requires
                                   --tune=observe or higher
+  --persist-bindings              also persist affinity bindings in that
+                                  same doc (§5.6, decision #38); requires
+                                  --state-file; stale-after-restart bindings
+                                  are harmless (one re-route, then re-bind)
   --state-save-interval SEC       default 60; 0 = save on shutdown drain only
                                   (the final drain write always happens)
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older

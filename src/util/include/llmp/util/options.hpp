@@ -72,6 +72,11 @@ struct Options {                 // default-constructible; every field defaulted
   std::string state_file;
   Duration state_save_interval = std::chrono::seconds(60);   // 0 = shutdown-only
   Duration stat_ttl = std::chrono::seconds(604800);          // 7 d
+  // M6f (self-tuning.md §7, decision #38): additionally persist the affinity
+  // binding table inside the same state doc (root-level additive `bindings`
+  // array). Requires state_file (validate); reload is best-effort — stale KV
+  // after a llama restart only mis-routes ONE request, which re-binds.
+  bool persist_bindings = false;
 
   // Self-tuning tiers (M6c, self-tuning.md §5, decision #35). tune=Off (the
   // default) unwires the perf pipeline entirely; the two PerfModel knobs are

@@ -119,6 +119,7 @@ TEST(defaults_when_only_backends) {
   CHECK_EQ(o->client_idle_timeout, std::chrono::seconds(3600));
   CHECK_EQ(o->connect_timeout, std::chrono::seconds(5));
   CHECK_EQ(o->state_file, "");  // M6b persistence OFF by default
+  CHECK_FALSE(o->persist_bindings);  // M6f: bindings ride --state-file, off too
   CHECK_EQ(o->state_save_interval, std::chrono::seconds(60));
   CHECK_EQ(o->stat_ttl, std::chrono::seconds(604800));  // 7 d
   CHECK(o->tune == util::TuneLevel::Off);  // M6c: perf unwired by default
@@ -161,6 +162,7 @@ TEST(full_example_invocation_every_flag) {
       "--no-request-log",
       "--no-backend-header",
       "--state-file", "/tmp/llmp-cli-test-state.json",
+      "--persist-bindings",
       "--state-save-interval", "30",
       "--stat-ttl", "48h",
       "--tune", "speed",
@@ -213,6 +215,7 @@ TEST(full_example_invocation_every_flag) {
   CHECK_FALSE(o->request_log);
   CHECK_FALSE(o->send_backend_header);
   CHECK_EQ(o->state_file, "/tmp/llmp-cli-test-state.json");
+  CHECK(o->persist_bindings);
   CHECK_EQ(o->state_save_interval, std::chrono::seconds(30));
   CHECK_EQ(o->stat_ttl, std::chrono::hours(48));
   CHECK(o->tune == util::TuneLevel::Speed);
@@ -252,6 +255,30 @@ TEST(state_file_flags_edge_cases) {
     const std::string* e = err_of(r);
     REQUIRE(e != nullptr);
     CHECK_CONTAINS(*e, "missing value for --state-file");
+  }
+}
+
+TEST(persist_bindings_flags) {  // M6f, decision #38
+  {  // parses bare; validates alongside --state-file (tune already implies)
+    auto r = run({"--backend", "b=http://h:1", "--tune", "observe",
+                  "--state-file", "/tmp/s.json", "--persist-bindings"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK(o->persist_bindings);
+    CHECK(util::validate(*o).empty());
+  }
+  {  // dead-flag rule: needs a state file to live in (same doctrine as #35)
+    auto r = run({"--backend", "b=http://h:1", "--tune", "observe",
+                  "--persist-bindings"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);  // PARSES — validate() is what rejects the combo
+    CHECK_CONTAINS(util::validate(*o), "--persist-bindings requires --state-file");
+  }
+  {  // boolean: a value is a usage error, not a silent truthy
+    auto r = run({"--backend", "b=http://h:1", "--persist-bindings=1"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "takes no value");
   }
 }
 

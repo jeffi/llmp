@@ -200,11 +200,25 @@ class PerfPlacementOracle final : public core::PlacementOracle {
 // so the elapsed wall-clock gap is added to every entry's age_s before
 // handing the document to PerfModel::load_json, which owns the discount and
 // --stat-ttl semantics.
+// M6f (decision #38): with --persist-bindings the SAME atomic doc also
+// carries a root-level additive `bindings` array — session, backend NAME,
+// full/chain checkpoint hashes (hex, mirrors digest.cpp's local doctrine),
+// age_s. NO prompt content — hashes only, privacy invariant intact. Reload
+// synthesizes a PromptDigest{full, chain} and rides the normal index() path
+// (canonical is never consulted there — verified in affinity.cpp); entries
+// older than --session-ttl (save age + restart gap) drop at load, the rest
+// get a fresh last_seen (documented restart grace). No URL cross-check here
+// (plan §7): stale KV is HARMLESS — a stale binding mis-routes at most one
+// request, which re-binds. Flag off ⇒ the array is neither written nor read.
 class StateStore {
  public:
   StateStore(std::string path, const util::Options& opts, perf::PerfModel& perf,
-             status::StatusModel& model)
-      : path_(std::move(path)), opts_(&opts), perf_(&perf), model_(&model) {}
+             status::StatusModel& model, core::AffinityIndex* affinity)
+      : path_(std::move(path)),
+        opts_(&opts),
+        perf_(&perf),
+        model_(&model),
+        affinity_(affinity) {}
 
   void load() {
     std::ifstream in(path_, std::ios::binary);
@@ -261,6 +275,7 @@ class StateStore {
                   std::to_string(dropped) + " discarded (" +
                   std::to_string(static_cast<long long>(elapsed)) +
                   " s old) → " + (loaded ? "seeded" : "cold start"));
+    reload_bindings(*v, elapsed);
   }
 
   // Called by the ticker on --state-save-interval and once by main AFTER all
@@ -277,6 +292,7 @@ class StateStore {
     root["backends"] = std::move(be);
     if (snap.has("gen_tokens"))  // global EWMA (M6d) rides alongside backends
       root["gen_tokens"] = snap["gen_tokens"];
+    if (affinity_ != nullptr) root["bindings"] = save_bindings();
 
     const std::string tmp = path_ + ".tmp";
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -298,6 +314,131 @@ class StateStore {
   }
 
  private:
+  // ---- M6f bindings (decision #38): hash-only rows, same doc, ver stays 1.
+  // Hex = a||b, 16 nibbles each — mirrors digest.cpp's local-hex doctrine
+  // (util stays kitchen-sink-free, no shared helper demanded).
+  static std::string hash_hex(const util::Hash2& h) {
+    char buf[33];
+    std::snprintf(buf, sizeof buf, "%016llx%016llx",
+                  static_cast<unsigned long long>(h.a),
+                  static_cast<unsigned long long>(h.b));
+    return std::string(buf, 32);
+  }
+  static bool hash_unhex(std::string_view s, util::Hash2& out) {
+    if (s.size() != 32) return false;
+    uint64_t v[2] = {0, 0};
+    for (size_t i = 0; i < 32; ++i) {
+      const char c = s[i];
+      const int n = (c >= '0' && c <= '9')   ? c - '0'
+                    : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                    : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                             : -1;
+      if (n < 0) return false;
+      v[i / 16] = (v[i / 16] << 4) | static_cast<uint64_t>(n);
+    }
+    out = util::Hash2{v[0], v[1]};
+    return true;
+  }
+  // BackendId is positional (main assigns i+1 in Options order — §1.2).
+  const util::BackendOpt* backend_for_id(core::BackendId id) const {
+    if (id == 0 || id > opts_->backends.size()) return nullptr;
+    return &opts_->backends[static_cast<size_t>(id - 1)];
+  }
+  core::BackendId id_for_backend(std::string_view name) const {
+    for (size_t i = 0; i < opts_->backends.size(); ++i)
+      if (opts_->backends[i].name == name)
+        return static_cast<core::BackendId>(i + 1);
+    return 0;  // name gone from the config ⇒ entry is dropped (#34 doctrine)
+  }
+  // Frozen json API has no array-append (json.md §1) — established doctrine
+  // (perf.cpp, status/view.cpp): compose via dump→concat→parse.
+  static json::Value json_array(const std::vector<json::Value>& elems) {
+    std::string text = "[";
+    for (size_t i = 0; i < elems.size(); ++i) {
+      if (i != 0) text += ',';
+      text += json::dump(elems[i]);
+    }
+    text += ']';
+    auto parsed = json::parse(text);
+    if (auto* v = std::get_if<json::Value>(&parsed)) return std::move(*v);
+    return json::Value::array();  // unreachable: dumps of Values always parse
+  }
+
+  json::Value save_bindings() const {
+    const util::TimePoint now = util::now();
+    std::vector<json::Value> rows;
+    affinity_->for_each([&](const core::Binding& b) {
+      const util::BackendOpt* cfg = backend_for_id(b.backend);
+      if (cfg == nullptr) return;  // unnameable id: cannot key the row by NAME
+      json::Value e = json::Value::object();
+      e["session"] = json::Value(b.session_id);
+      e["backend"] = json::Value(cfg->name);
+      e["full"] = json::Value(hash_hex(b.digest_full));
+      std::vector<json::Value> chain;
+      chain.reserve(b.chain.size());
+      for (const auto& h : b.chain) chain.push_back(json::Value(hash_hex(h)));
+      e["chain"] = json_array(chain);  // ≤ 64 by the #28 cost cap — no clamp
+      e["age_s"] = json::Value(
+          static_cast<double>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - b.last_seen)
+                  .count()) /
+          1000.0);
+      rows.push_back(std::move(e));
+    });
+    return json_array(rows);
+  }
+
+  // Rides the NORMAL index() path: it consults ONLY full + chain (verified
+  // in affinity.cpp), so a synthesized digest is a faithful reload — and
+  // EvSessionBound("load") records make the restoration visible. Survivors
+  // restart their last_seen at boot (documented grace, decision #38); the
+  // age filter matches the sweep boundary (>= ttl ⇒ the sweep would have
+  // taken it — the disk copy is simply already expired).
+  void reload_bindings(const json::Value& root, double elapsed) {
+    if (affinity_ == nullptr) return;  // flag off ⇒ the array is ignored
+    const json::Value& arr = root.at("bindings");
+    if (!arr.is_array()) return;       // written by a flagless or old binary
+    const double ttl_s =
+        static_cast<double>(opts_->session_ttl.count()) / 1000.0;  // ms unit
+    size_t ok = 0, dropped = 0;
+    for (const auto& e : arr.elems()) {
+      util::Hash2 full{};
+      std::vector<util::Hash2> chain;
+      bool good = e.is_object() && !e.at("session").as_string().empty() &&
+                  id_for_backend(e.at("backend").as_string()) != 0 &&
+                  hash_unhex(e.at("full").as_string(), full);
+      if (good) {
+        for (const auto& c : e.at("chain").elems()) {
+          util::Hash2 h{};
+          if (!hash_unhex(c.as_string(), h)) {
+            good = false;
+            break;
+          }
+          chain.push_back(h);
+        }
+        if (chain.empty()) good = false;  // resolve needs ≥ 1 checkpoint
+      }
+      if (good && ttl_s > 0.0 &&
+          e.at("age_s").as_double(0.0) + elapsed >= ttl_s)
+        good = false;  // expired across the restart gap
+      if (!good) {
+        ++dropped;
+        continue;
+      }
+      core::PromptDigest d;  // canonical NEVER consulted by index()
+      d.full = full;
+      d.chain = std::move(chain);
+      affinity_->index(e.at("session").as_string(), d,
+                       id_for_backend(e.at("backend").as_string()),
+                       util::now());
+      ++ok;
+    }
+    util::log(util::LogLevel::Info, kModule,
+              "state: bindings restored " + std::to_string(ok) + ", dropped " +
+                  std::to_string(dropped));
+  }
+
   static int64_t wall_epoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -318,6 +459,7 @@ class StateStore {
   const util::Options* opts_;
   perf::PerfModel* perf_;
   status::StatusModel* model_;
+  core::AffinityIndex* affinity_;  // nullptr = --persist-bindings off (M6f)
 };
 
 // ------------------------------------------------------- Shutdown view ------
@@ -608,7 +750,8 @@ int main(int argc, char** argv) {
   // I/O, and validate() guarantees a tier is active whenever a file is set
   // (decision #35). Load precedes serving so the first request already sees
   // seeded stats; saves run on the ticker and once after the shutdown joins.
-  StateStore state(opts.state_file, opts, perf_model, model);
+  StateStore state(opts.state_file, opts, perf_model, model,
+                   opts.persist_bindings ? &affinity : nullptr);  // M6f
   if (!opts.state_file.empty()) state.load();
   // M6c tier gate: at --tune=off the fan-out and the /stats "perf" section
   // are BOTH unwired (Deps null defaults ⇒ /stats byte-identical v0.1.1).
