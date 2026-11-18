@@ -75,6 +75,13 @@ class PerfModel {
   // by drift_ratio. A REPORT, never a reset. Unknown backend ⇒ false.
   bool drift_suspect(const std::string& backend) const;
 
+  // Load-tier reads (M6d, self-tuning.md §5): hot-gated exactly like tps_at —
+  // callers MUST fall back when false. gen_tokens is the deployment-wide
+  // average generated length (tokens_est input; per-backend means would let
+  // history asymmetries skew same-request comparisons).
+  bool prefill_tps(const std::string& backend, double& out) const;
+  bool gen_tokens(double& out) const;
+
   // /stats "perf" section + M6b persistence source (perf.md §4). Includes
   // per-backend age_s (seconds since last_update) so load_json round-trips.
   json::Value snapshot_json(util::TimePoint now) const;
@@ -91,6 +98,9 @@ class PerfModel {
   Config cfg_;
   mutable std::mutex mtx_;
   std::unordered_map<std::string, State> states_;  // guarded by mtx_
+  // Deployment-wide average generated length (M6d tokens_est input). GLOBAL
+  // on purpose: a per-backend mean would skew same-request comparisons.
+  Ewma gen_tokens_;  // guarded by mtx_
 };
 
 }  // namespace llmp::perf

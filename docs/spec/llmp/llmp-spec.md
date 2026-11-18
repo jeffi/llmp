@@ -309,7 +309,7 @@ struct Options {                 // default-constructible; every field defaulted
   // Self-tuning tiers (M6c, §7.1, decision #35): Off unwires the perf
   // pipeline completely. validate(): state_file requires a non-off tier;
   // tune_min_samples >= 1.
-  TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed
+  TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed | Load
   uint64_t  tune_min_samples = 20;      // PerfModel hot gate
   Duration  tune_half_life = 600s;      // PerfModel slow-EWMA half-life
 };
@@ -580,7 +580,12 @@ persistence serialization. **Tier gate (M6c, decision #35):** those pointers
 are set only at `--tune != off` — at the default tier nothing is tapped, no
 `"perf"` section renders, no state I/O runs (`--state-file` there is a
 validate error). The speed tier reads hot bins through the core's pure
-`MeasuredSpeedSource` interface (§7.1); `PerfTap` additionally edge-triggers
+`MeasuredSpeedSource` interface (§7.1); the load tier adds
+`core::PlacementOracle` — `tps_at(k)` at the candidate's k_after,
+`prefill_tps(name)` and the deployment-wide `gen_tokens` (root-level snapshot
+key since M6d, persisted with its own `age_s`; the state doc stays `ver:1` —
+additive keys are compatible both ways) — bridged by one app adapter
+(`PerfPlacementOracle`). `PerfTap` additionally edge-triggers
 `EvAlert(perf_drift_suspect)` (Warn rising / Info recovery, debounced per
 backend; the model only reports via `drift_suspect(name)`).
 **Persistence (M6b, plan §6):** `--state-file` (opt-in, no
@@ -596,8 +601,8 @@ added to each entry's `age_s` (steady clock cannot cross restarts), then
 samples older than `--stat-ttl` (default 7 d). The file never contains
 prompt content. Unwired (the pointer default) ⇒ `/stats` byte-identical to
 v0.1.1 and no stats state beyond the StatusModel's own. Contract:
-[`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed` (§7.1);
-`load`/`cache` tiers remain in the plan (`self-tuning.md`).
+[`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed|load` (§7.1);
+`cache` remains in the plan (`self-tuning.md`).
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
@@ -745,7 +750,8 @@ in-flight status per narrative — the fake-clock choreography is pinned by
    flight; the integration test pins the choreography and asserts both
    variants.)
 
-`SelectionPolicy` is a virtual interface (`affinity_target()`, `score()`);
+`SelectionPolicy` is a virtual interface (`affinity_target()`, `affinity_info()`
+M6d, `score()`);
 **Speed tier — `TunedPolicy` (M6c, self-tuning.md §5, decision #35).** Same
 formula, one substitution: `speed(b)` resolves through a protected virtual
 `static_hint(b)` — the base is the `speed=` hint; the speed tier returns the
@@ -760,6 +766,41 @@ read (perf.md §4). Rationale: a lying `speed=` hint stops mattering once a
 backend has real samples; placement becomes `measured_tps/(active+1)`, so a
 quiet box whose measured rate beats another's hint wins without any scheduler.
 `test_tuned_policy` pins the math; `test_tune_placement` pins the flip.
+
+**Load tier — `LoadPolicy` (M6d, self-tuning.md §15, decision #36).** Scores
+predicted effective THROUGHPUT so the kernel's MAX law and the tie-break
+chain above stay verbatim: `score(b) = tokens_est ÷ T(b)` where
+
+```
+k            = active(b) + 1                          // this request = stream #k
+tps(k|b)     = hot tps@k       else speed(b)/k         // cold prior = §7.1 law
+tokens_est   = hot gen_tokens  else 128                // deployment-wide mean
+uncached_tok = (canonical.len − hit_bytes) ÷ 4         // hit ONLY on the
+                                                       // affinity backend
+prefill_term = prefill hot ? uncached_tok ÷ prefill_tps(b) : 0
+queue_term   = b.queued_hint × (tokens_est ÷ tps) ÷ b.slots   // bound-FIFO wait
+T(b)         = tokens_est ÷ tps + prefill_term + queue_term
+score        = (tokens_est ÷ T) × warm_penalty-if-due — or VERBATIM §7.1
+               when both extra terms are 0 (pure rate swap, same ops)
+```
+
+ALL-COLD is the §7.1 table **bit-identically**: no prefill (cold), no queue,
+prior = `speed/(active+1)` — the same division and the same warm multiply,
+hence the same ties and the same tie-break outcomes (`test_load_policy`
+asserts exact doubles, incl. slots beyond the 8 perf bins where the cold
+prior must stay unclamped). **Visible behavior change** (the feature): a
+flat-curve box under load keeps its per-stream rate, so `tps@2` can beat an
+idle box's rate and a second agent lands on the busy box; a reciprocal box's
+`tps@2` halves and traffic moves off it — both pinned by
+`test_tune_load` against mock `--load-curve flat|reciprocal` (decision #31
+curves). `hit_bytes` reaches the policy as `RouteRequest.affinity`, stamped
+by the Router from ONE `affinity_info()` resolve (`AffinityIndex::Hit.depth`
+→ `hit_bytes_for`, §6.2 chain geometry) — `score()` remains pure (§7.1),
+and the `Backend::queued_hint` projection is stamped in `best_locked` under
+L3 for the scoring pass only. `PlacementOracle` (tps_at/prefill_tps/
+gen_tokens, all hot-gated) keeps core dependency-free; the app adapts
+`perf::PerfModel` (perf.md §5). Queued-ticket synth decisions (no digest)
+omit the prefill term honestly.
 
 ### 7.2 Queuing (ticket kernel — shared by both llmp variants)
 
@@ -981,12 +1022,14 @@ Limits / logging / status:
                                   0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
-  --tune off|observe|speed        self-tuning tier (§7.1/§5.6, decision #35);
-                                  off (default) unwires the perf pipeline:
-                                  /stats and routing byte-identical to v0.1.1;
-                                  observe = collect only; speed = hot measured
-                                  tps@1 replaces the speed= hint; load|cache
-                                  parse-reject until they ship
+  --tune off|observe|speed|load   self-tuning tier (§7.1/§5.6, decisions
+                                  #35/#36); off (default) unwires the perf
+                                  pipeline: /stats and routing byte-identical
+                                  to v0.1.1; observe = collect only; speed =
+                                  hot measured tps@1 replaces the speed=
+                                  hint; load = predicted-throughput scoring
+                                  (tps@k_after, uncached prefill, queue);
+                                  cache parse-rejects until it ships
   --tune-min-samples N            default 20; hot gate for measurement use
   --tune-half-life SEC            default 600; slow-EWMA half-life
   --state-file PATH               persist perf state across restarts (§5.6);

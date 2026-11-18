@@ -33,7 +33,9 @@ class AffinityIndex {               // one lock inside (documented)
                                             // delivers every notice via EvictSink
   void index(std::string_view session_id, const PromptDigest&, BackendId,
              util::TimePoint now);            // bind or refresh deepest checkpoint
-  struct Hit { BackendId backend; std::string session_id; };
+  struct Hit { BackendId backend; std::string session_id;
+               size_t depth = 0; };  // leading checkpoints of the QUERIED
+                                      // digest that match (M6d hit_bytes_for)
   std::optional<Hit> resolve(const PromptDigest&, util::TimePoint now);
       // deepest-hit rule + ambiguity resolution (llmp-spec §6.2)
   void touch(std::string_view session_id, util::TimePoint);

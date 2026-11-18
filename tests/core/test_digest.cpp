@@ -31,6 +31,32 @@ std::string big_text(size_t n) {
 }
 }  // namespace
 
+TEST(hit_bytes_for_translates_resolve_depth) {
+  // M6d (llmp-spec §7.1 load tier): depth → shared-prefix BYTES. Chain
+  // entries live at exact B_eff multiples with `full` last, so a partial hit
+  // is depth·B_eff and a full-depth hit is the whole text.
+  using llmp::core::hit_bytes_for;
+  const auto d = digest_of(chat_body(big_text(3900)), /*block=*/1024);
+  const size_t L = d.canonical.size();  // > 3900 (framing), < 4·1024
+  REQUIRE(L > 3 * 1024);
+  REQUIRE(L < 4 * 1024);
+  CHECK_EQ(hit_bytes_for(d, 0, 1024), size_t{0});
+  CHECK_EQ(hit_bytes_for(d, 1, 1024), size_t{1024});
+  CHECK_EQ(hit_bytes_for(d, 3, 1024), size_t{3072});
+  CHECK_EQ(hit_bytes_for(d, d.chain.size(), 1024), L);      // full hit
+  CHECK_EQ(hit_bytes_for(d, d.chain.size() + 5, 1024), L);  // clamp
+  // Clamped arithmetic on an over-deep (hand-made) chain: depth·B_eff may
+  // never report more bytes than the text.
+  PromptDigest over;
+  over.canonical = std::string(100, 'x');
+  over.chain.push_back(llmp::util::Hash2{});
+  over.chain.push_back(llmp::util::Hash2{});
+  CHECK_EQ(hit_bytes_for(over, 1, 1024), size_t{100});  // 1024 clamped to len
+  // Empty canonical / zero depth ⇒ nothing cached, nothing to charge.
+  PromptDigest empty;
+  CHECK_EQ(hit_bytes_for(empty, 1, 1024), size_t{0});
+}
+
 TEST(chain_depth_matches_block_boundaries) {
   const auto body = chat_body(big_text(700));
   const auto d = digest_of(body, /*block=*/100);

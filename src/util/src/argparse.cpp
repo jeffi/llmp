@@ -71,12 +71,15 @@ Limits / logging / status:
   --no-backend-header             omit X-LLMP-Backend response header
 
 Self-tuning (M6):
-  --tune off|observe|speed        default off = perf pipeline fully unwired
+  --tune off|observe|speed|load   default off = perf pipeline fully unwired
                                   (routing and /stats identical to v0.1.1);
                                   observe = collect stats, route unchanged;
                                   speed = placement uses measured tps@1 where
                                   hot (falls back to the speed= hint cold);
-                                  load|cache planned, rejected here
+                                  load = placement predicts completion time
+                                  (tps@k_after, prefill of uncached bytes,
+                                  queue wait) and scores throughput (§7.1);
+                                  cache planned, rejected here
   --tune-min-samples N            default 20; hot gate: samples in a stat bin
                                   before a measurement outranks its hint
   --tune-half-life SEC            default 600; EWMA half-life of the estimates
@@ -393,13 +396,14 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       if (iequals(val, "off")) o.tune = TuneLevel::Off;
       else if (iequals(val, "observe")) o.tune = TuneLevel::Observe;
       else if (iequals(val, "speed")) o.tune = TuneLevel::Speed;
-      else if (iequals(val, "load") || iequals(val, "cache"))
+      else if (iequals(val, "load")) o.tune = TuneLevel::Load;
+      else if (iequals(val, "cache"))
         return ParseResult{"--tune=" + quoted(val) +
                            " is planned but not available in this release "
-                           "(valid here: off|observe|speed)"};
+                           "(valid here: off|observe|speed|load)"};
       else
         return ParseResult{"invalid value for --tune: " + quoted(val) +
-                           " (expected off|observe|speed; load|cache planned)"};
+                           " (expected off|observe|speed|load; cache planned)"};
     } else if (k == "--tune-min-samples") {
       if (!take(val)) return ParseResult{"missing value for --tune-min-samples"};
       uint64_t n = 0;

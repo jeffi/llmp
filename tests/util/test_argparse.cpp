@@ -259,7 +259,8 @@ TEST(tune_flag_values_and_gates) {
   {  // every currently-valid level parses (case-insensitive, = form too)
     for (auto [arg, want] : std::vector<std::pair<const char*, util::TuneLevel>>{
              {"off", util::TuneLevel::Off}, {"observe", util::TuneLevel::Observe},
-             {"OBSERVE", util::TuneLevel::Observe}, {"speed", util::TuneLevel::Speed}}) {
+             {"OBSERVE", util::TuneLevel::Observe}, {"speed", util::TuneLevel::Speed},
+             {"load", util::TuneLevel::Load}}) {
       auto r = run({"--backend", "b=http://h:1", "--tune", arg});
       const util::Options* o = opts_of(r);
       REQUIRE(o != nullptr);
@@ -267,14 +268,12 @@ TEST(tune_flag_values_and_gates) {
       CHECK(util::validate(*o).empty());
     }
   }
-  {  // planned tiers parse-reject with a named hint (decision #35)
-    for (const char* v : {"load", "cache"}) {
-      auto r = run({"--backend", "b=http://h:1", "--tune", v});
-      const std::string* e = err_of(r);
-      REQUIRE(e != nullptr);
-      CHECK_CONTAINS(*e, "planned but not available");
-      CHECK_CONTAINS(*e, "off|observe|speed");
-    }
+  {  // the planned tier parse-rejects with a named hint (decision #36)
+    auto r = run({"--backend", "b=http://h:1", "--tune", "cache"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "planned but not available");
+    CHECK_CONTAINS(*e, "off|observe|speed|load");
   }
   {  // garbage value
     auto r = run({"--backend", "b=http://h:1", "--tune=ultraspeed"});
@@ -312,8 +311,8 @@ TEST(state_file_requires_a_tune_tier) {
     const std::string verr = util::validate(*opts_of(r));
     CHECK_CONTAINS(verr, "--state-file requires --tune=observe");
   }
-  {  // both non-off tiers make persistence meaningful
-    for (const char* t : {"observe", "speed"}) {
+  {  // every non-off tier makes persistence meaningful
+    for (const char* t : {"observe", "speed", "load"}) {
       auto r = run({"--backend", "b=http://h:1", "--tune", t,
                     "--state-file", "/tmp/s.json"});
       const util::Options* o = opts_of(r);

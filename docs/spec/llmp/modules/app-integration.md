@@ -55,6 +55,10 @@ mockllama --port P [--slots N] [--model NAME[,NAME2]]
           [--echo-session]         # include received X-LLMP-Session in response
           [--speed-after N=VAL]    # generations N+1.. report VAL in timings
                                    # (pacing unchanged) — M6c drift witness
+          [--load-curve flat|reciprocal]
+                                   # REPORTED per-stream tps = speed/k at k
+                                   # concurrent streams (reciprocal, M6d
+                                   # curve tests); flat = speed always
           [--state-file PATH]      # dump JSON state on exit (conns seen, max
                                    # concurrent requests, per-slot prompt hashes,
                                    # health_probe_count, erase_count)

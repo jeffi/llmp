@@ -11,7 +11,8 @@ adapts — no core→perf link (decision #35). Decision #30 (program),
 Turn per-request signals the proxy already relays (upstream `timings`,
 llmp-measured TTFT/tps, llmp's own concurrency accounting) into per-backend,
 per-concurrency-bin statistics that survive restarts (M6b). From M6c the
-**speed tier** routes on hot `tps@1` (llmp-spec §7.1); at the default
+**speed tier** routes on hot `tps@1`; the **load tier** on `tps@k`/prefill/
+gen-tokens (llmp-spec §7.1); at the default
 `--tune=off` the module is unwired from the serving path entirely — no tap,
 no /stats section, no placement input; collection and consumption both
 require a tier.
@@ -19,12 +20,14 @@ require a tier.
 ## 2. Interface (contract)
 
 See `src/perf/include/llmp/perf/perf.hpp` — the header is the normative
-contract: `Sample`, `PerfModel::{Config, ingest, tps_at, drift_suspect,
-snapshot_json}`, `Ewma`. Discipline mirrors core/affinity: **no I/O, no clock
+contract: `Sample`, `PerfModel::{Config, ingest, tps_at, prefill_tps,
+gen_tokens, drift_suspect, snapshot_json}`, `Ewma`. Discipline mirrors
+core/affinity: **no I/O, no clock
 reads** (`now` injected), ONE internal mutex, short critical sections, never
 calls out while holding it. `tps_at` is the placement read (M6c+); it runs
 under L3 via the app adapter — its short leaf lock is the sanctioned nesting
-(llmp-spec §4.4 leaf rule).
+(llmp-spec §4.4 leaf rule). `prefill_tps(name)` and `gen_tokens` (M6d load
+tier) are hot-gated exactly the same way.
 
 ## 3. Semantics
 
@@ -34,6 +37,12 @@ under L3 via the app adapter — its short leaf lock is the sanctioned nesting
   including self — and at completion).
 - **prefill_tps = prompt_n ÷ (prompt_ms/1000)** — `prompt_n` is already the
   uncached tokens evaluated this turn (live-fleet validated; plan §3).
+- **gen_tokens (M6d)**: deployment-WIDE mean generated length (every sample
+  with `tokens > 0`), NOT per-backend — a per-backend mean would skew
+  same-request comparisons (load tier's `tokens_est`). Snapshot: root-level
+  `gen_tokens` object (`tokens`/`samples`/`hot`/`age_s`) alongside
+  `backends`/`config`; the state doc carries it verbatim and stays `ver:1`
+  (additive key — old and new binaries interop both ways).
 - **cache_hit_ratio = cache_n ÷ (prompt_n + cache_n)**.
 - **Concurrency attribution**: `k = clamp(round((k_admit + k_end)/2), 1,
   max_bins)`. Streams with `tokens < min_stream_tokens` or `tps ≤ 0` never
@@ -58,7 +67,7 @@ under L3 via the app adapter — its short leaf lock is the sanctioned nesting
 serialization (single source). Stable key set; doubles rounded to 2 decimals
 (view doctrine); bins listed only where `samples > 0`; backends sorted.
 
-## 5. Wiring (app layer, M6a–M6c)
+## 5. Wiring (app layer, M6a–M6d)
 
 `app::PerfTap : status::StatusSink` — forwards `EvRequestDone` → `ingest()`
 and edge-triggers the drift alert (above); the proxy composes it with the
@@ -68,7 +77,10 @@ events flow to the StatusModel alone and `/stats` is byte-identical to
 v0.1.1 (all existing golden tests unaffected). The speed tier additionally
 gets `app::PerfSpeedSource` — the ~5-line adapter that presents
 `tps_at(name, 1, out)` as `core::MeasuredSpeedSource` to
-`core::TunedPolicy` (llmp-spec §7.1). mockllama gains the REAL llama.cpp
+`core::TunedPolicy`; the load tier gets `app::PerfPlacementOracle` — the
+same-shape adapter presenting `tps_at(name, k, out)`/`prefill_tps`/
+`gen_tokens` as `core::PlacementOracle` to `core::LoadPolicy` (llmp-spec
+§7.1). mockllama gains the REAL llama.cpp
 `timings` keys (additive alongside its `timing_ms`): `prompt_n`, `prompt_ms`,
 `cache_n`, `predicted_n`, `predicted_per_second` (mock models 1 char = 1
 token).
@@ -95,3 +107,8 @@ the measured value); nonpositive/declining source falls back; no oracle read
 for filtered candidates. Drift (test_perf_observations): `--speed-after`
 mock flip ⇒ snapshot `drift_suspect` + exactly ONE Warn `EvAlert` on the
 rising edge (repeat-request spam guard; recovery rule pinned by unit).
+Load tier (M6d, test_perf + test_tune_load): `gen_tokens` global gate/value,
+`prefill_tps` per-backend hot gate, snapshot root key + age-rebased
+round-trip and staleness; end-to-end the busy FLAT box keeps traffic where
+tune=speed spreads it, and the reciprocal box's collapsed tps@2 moves it
+away (mock `--load-curve`).

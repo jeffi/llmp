@@ -91,6 +91,26 @@ void PerfModel::ingest(const std::string& backend, const Sample& s,
       st.bp.cache_hit.update(static_cast<double>(s.cache_n) / sum, now, cfg_);
   }
   if (s.ttft_ms > 0.0) st.bp.ttft.update(s.ttft_ms, now, cfg_);
+  if (s.tokens > 0)
+    gen_tokens_.update(static_cast<double>(s.tokens), now, cfg_);
+}
+
+bool PerfModel::prefill_tps(const std::string& backend, double& out) const {
+  std::lock_guard<std::mutex> g(mtx_);
+  auto it = states_.find(backend);
+  if (it == states_.end()) return false;
+  const Ewma& e = it->second.bp.prefill;
+  if (!e.hot(cfg_.min_samples) || e.slow <= 0.0) return false;
+  out = e.slow;
+  return true;
+}
+
+bool PerfModel::gen_tokens(double& out) const {
+  std::lock_guard<std::mutex> g(mtx_);
+  if (!gen_tokens_.hot(cfg_.min_samples) || gen_tokens_.slow <= 0.0)
+    return false;
+  out = gen_tokens_.slow;
+  return true;
 }
 
 bool PerfModel::tps_at(const std::string& backend, int k, double& out) const {
@@ -173,6 +193,14 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
   }
   json::Value root = json::Value::object();
   root["backends"] = std::move(backends);
+  // Deployment-wide generated-length EWMA (M6d tokens_est): root level like
+  // `config`; carries its own age_s for the M6b round-trip (self-contained —
+  // the backends entries' ages say nothing about it).
+  {
+    json::Value g = ewma_json(gen_tokens_, "tokens", cfg_.min_samples);
+    g["age_s"] = json::Value(round2(age_seconds(gen_tokens_.last, now)));
+    root["gen_tokens"] = std::move(g);
+  }
   json::Value cfg = json::Value::object();
   cfg["half_life_s"] = json::Value(cfg_.half_life_s);
   cfg["fast_half_life_s"] = json::Value(cfg_.fast_half_life_s);
@@ -191,6 +219,30 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
   std::lock_guard<std::mutex> g(mtx_);
   size_t loaded = 0;
   const double max_age_s = static_cast<double>(max_age.count()) / 1000.0;
+  auto seed = [&](Ewma& e, const json::Value& src, const char* key, double age,
+                  double discount) {
+    if (!src.is_object()) return;
+    const json::Value& n = src.at("samples");
+    const json::Value& val = src.at(key);
+    if (!n.is_int() || !val.is_number()) return;
+    const int64_t raw = n.as_int(0);
+    if (raw <= 0) return;
+    const auto kept = static_cast<uint64_t>(static_cast<double>(raw) * discount);
+    if (kept == 0) return;
+    e.slow = val.as_double();
+    e.fast = e.slow;
+    e.samples = kept;
+    e.last = now - std::chrono::duration_cast<util::Duration>(
+                       std::chrono::duration<double>(age));
+    ++loaded;
+  };
+  // Optional root-level gen_tokens seed (M6d; absent in pre-M6d files).
+  const json::Value& gv = v.at("gen_tokens");
+  if (gv.is_object() && gv.at("age_s").is_number()) {
+    const double gage = gv.at("age_s").as_double(-1.0);
+    if (gage >= 0.0 && gage <= max_age_s)
+      seed(gen_tokens_, gv, "tokens", gage, std::pow(0.5, gage / cfg_.half_life_s));
+  }
   for (const auto& [name, b] : v.at("backends").items()) {
     if (!b.is_object() || !b.at("age_s").is_number()) return false;
     const double age = b.at("age_s").as_double(-1.0);
@@ -204,24 +256,8 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
     st.bp.last_update = now - std::chrono::duration_cast<util::Duration>(
                                   std::chrono::duration<double>(age));
 
-    auto seed = [&](Ewma& e, const json::Value& src, const char* key) {
-      if (!src.is_object()) return;
-      const json::Value& n = src.at("samples");
-      const json::Value& val = src.at(key);
-      if (!n.is_int() || !val.is_number()) return;
-      const int64_t raw = n.as_int(0);
-      if (raw <= 0) return;
-      const auto kept = static_cast<uint64_t>(static_cast<double>(raw) * discount);
-      if (kept == 0) return;
-      e.slow = val.as_double();
-      e.fast = e.slow;
-      e.samples = kept;
-      e.last = now - std::chrono::duration_cast<util::Duration>(
-                         std::chrono::duration<double>(age));
-      ++loaded;
-    };
-    seed(st.bp.prefill, b.at("prefill"), "tps");
-    seed(st.bp.cache_hit, b.at("cache_hit"), "ratio");
+    seed(st.bp.prefill, b.at("prefill"), "tps", age, discount);
+    seed(st.bp.cache_hit, b.at("cache_hit"), "ratio", age, discount);
     if (b.at("tps_by_k").is_array()) {
       for (const auto& bin : b.at("tps_by_k").elems()) {
         if (!bin.is_object()) return false;
@@ -229,7 +265,7 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
         if (!kk.is_int()) return false;
         const int64_t ki = kk.as_int(0);
         if (ki >= 1 && ki <= cfg_.max_bins)
-          seed(st.bp.tps_by_k[static_cast<size_t>(ki)], bin, "tps");
+          seed(st.bp.tps_by_k[static_cast<size_t>(ki)], bin, "tps", age, discount);
       }
     }
     const json::Value& req = b.at("requests");

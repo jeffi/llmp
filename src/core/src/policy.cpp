@@ -27,30 +27,47 @@ bool StaticWeightPolicy::excluded(const RouteRequest& req, BackendId id) {
 // the BackendId "none" sentinel standing in for the frozen "nullptr = none"
 // comment (policy.hpp NOTE(M3)) — when the digest resolves to nothing.
 BackendId StaticWeightPolicy::affinity_target(const RouteRequest& req) const {
-  if (!req.digest || req.digest->chain.empty()) return 0;
+  return affinity_info(req).backend;
+}
+
+// One resolve serves both the binding target and (M6d) the hit-depth read.
+AffinityInfo StaticWeightPolicy::affinity_info(const RouteRequest& req) const {
+  if (!req.digest || req.digest->chain.empty()) return {};
   const auto hit = affinity_->resolve(*req.digest, req.now);
-  if (!hit) return 0;
-  return hit->backend;
+  if (!hit) return {};
+  return {hit->backend, hit->depth, 0};  // hit_bytes is Router-annotated
+}
+
+// §7.1 candidate filter: healthy, slot-free, not retry-blacklisted.
+bool StaticWeightPolicy::candidate_ok(const Backend& b,
+                                      const RouteRequest& req) {
+  if (!b.healthy()) return false;             // Unknown/Unhealthy: never (§7.4)
+  if (b.active >= b.cfg.slots) return false;  // slot-full filter (§7.1)
+  if (excluded(req, b.id)) return false;      // retry blacklist (§7.3): never a
+                                              // candidate at decision OR wake
+  return true;
+}
+
+// The §7.1 warm-reservation multiplier: 1.0, or warm_penalty while another
+// session's reservation window is open. A backend whose cache belongs to
+// another session and whose window (measured from the last admit AND release
+// — the cache is complete when a request FINISHES, llmp-spec §7.1) is still
+// open is penalized so it only wins when nothing better exists.
+// cache_reserve == 0 disables the penalty entirely (core.md §2).
+double StaticWeightPolicy::warm_factor(const Backend& b,
+                                       const RouteRequest& req) const {
+  if (!opts_.warm_penalty_enabled) return 1.0;
+  if (!b.warm_holder.has_value() || b.warm_holder.value() == req.session.id)
+    return 1.0;
+  const bool in_window = opts_.cache_reserve.count() > 0 &&
+                         req.now - b.warm_since <= opts_.cache_reserve;
+  return in_window ? opts_.warm_penalty : 1.0;
 }
 
 double StaticWeightPolicy::score(const Backend& b, const RouteRequest& req) const {
-  if (!b.healthy()) return -1.0;             // Unknown/Unhealthy: never (§7.4)
-  if (b.active >= b.cfg.slots) return -1.0;  // slot-full filter (§7.1)
-  if (excluded(req, b.id)) return -1.0;      // retry blacklist (§7.3): never a
-                                             // candidate at decision OR wake
-  double s = static_hint(b) / static_cast<double>(b.active + 1);
-  // Warm reservation: a backend whose cache belongs to another session and
-  // whose reservation window (measured from the last admit AND release — the
-  // cache is complete when a request FINISHES, llmp-spec §7.1) is still open
-  // is penalized so it only wins when nothing better exists.
-  // cache_reserve == 0 disables the penalty entirely (core.md §2).
-  const bool in_window = opts_.cache_reserve.count() > 0 &&
-                         req.now - b.warm_since <= opts_.cache_reserve;
-  if (opts_.warm_penalty_enabled && b.warm_holder.has_value() &&
-      b.warm_holder.value() != req.session.id && in_window) {
-    s *= opts_.warm_penalty;
-  }
-  return s;
+  if (!candidate_ok(b, req)) return -1.0;
+  const double s = static_hint(b) / static_cast<double>(b.active + 1);
+  return s * warm_factor(b, req);
 }
 
 // ----------------------------------------------------------- TunedPolicy ----
@@ -67,6 +84,66 @@ double TunedPolicy::static_hint(const Backend& b) const {
   if (src_ != nullptr && src_->measured_tps(b.cfg.name, m) && m > 0.0)
     return m;
   return b.cfg.speed;
+}
+
+// ------------------------------------------------------------- LoadPolicy ----
+namespace {
+// Fallback tokens_est when the deployment has no generated-length history:
+// a mid-conversation turn estimate (plan §15; the term only scales the
+// decode side, so the value shifts the prefill/decode trade, never the
+// all-cold equivalence — that path never reads it).
+constexpr double kDefaultTokensEst = 128.0;
+}  // namespace
+
+LoadPolicy::LoadPolicy(const AffinityIndex& affinity, const util::Options& opts,
+                       const PlacementOracle* oracle)
+    : StaticWeightPolicy(affinity, opts), oracle_(oracle) {}
+
+double LoadPolicy::score(const Backend& b, const RouteRequest& req) const {
+  if (!candidate_ok(b, req)) return -1.0;  // §7.1 filters verbatim
+  // Predicted completion time T, then score = tokens_est ÷ T (a rate — the
+  // kernel's MAX law and the §7.1 tie-break chain are untouched).
+  const int k = b.active + 1;  // k_after: this request would be stream #k
+  double tps = 0.0;
+  const bool tps_hot =
+      oracle_ != nullptr && oracle_->tps_at(b.cfg.name, k, tps) && tps > 0.0;
+  if (!tps_hot) tps = b.cfg.speed / static_cast<double>(k);  // §7.1-consistent
+                                                              // cold prior —
+                                                              // bit-identical
+                                                              // to §7.1's div
+  double tokens_est = kDefaultTokensEst;
+  if (oracle_ != nullptr) {
+    double g = 0.0;
+    if (oracle_->gen_tokens(g) && g > 0.0) tokens_est = g;
+  }
+  // Prefill of the UNCACHED remainder — honest per candidate: only the
+  // affinity backend (hit stamped by the Router, §7.1) may subtract bytes.
+  double t_pre = 0.0;
+  double pt = 0.0;
+  const bool prefill_hot =
+      oracle_ != nullptr && oracle_->prefill_tps(b.cfg.name, pt) && pt > 0.0;
+  if (prefill_hot && req.digest != nullptr && !req.digest->canonical.empty()) {
+    const size_t hb =
+        (req.affinity.backend == b.id) ? req.affinity.hit_bytes : 0;
+    const size_t len = req.digest->canonical.size();
+    const double uncached_tok =
+        static_cast<double>(len > hb ? len - hb : 0) / 4.0;  // §3 bytes÷4
+    t_pre = uncached_tok / pt;
+  }
+  // Bound-FIFO wait: each queued ticket ahead occupies a slot for roughly a
+  // mean turn; slots drain them concurrently (v1 approximation, plan §15).
+  double t_que = 0.0;
+  if (b.queued_hint > 0)
+    t_que = static_cast<double>(b.queued_hint) * (tokens_est / tps) /
+            static_cast<double>(b.cfg.slots > 0 ? b.cfg.slots : 1);
+
+  // No extra terms ⇒ pure rate swap: cold ⇒ speed/k × warm_factor — the
+  // EXACT §7.1 value, same ops, same ties (all-cold doctrine); hot ⇒ the
+  // measured per-stream rate (per-stream tps@k already prices congestion).
+  const double rate = (t_pre == 0.0 && t_que == 0.0)
+                          ? tps
+                          : tokens_est / (tokens_est / tps + t_pre + t_que);
+  return rate * warm_factor(b, req);
 }
 
 }  // namespace llmp::core

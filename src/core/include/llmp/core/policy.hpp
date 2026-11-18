@@ -26,6 +26,11 @@ class SelectionPolicy {
   virtual ~SelectionPolicy() = default;
   // Affinity target if resolvable (nullptr = none). Default impl uses index.
   virtual BackendId affinity_target(const RouteRequest&) const = 0;
+  // M6d: resolution WITH hit depth (load tier's prefill-cost input).
+  // Default = affinity_target + depth 0 for policies that resolve shallower.
+  virtual AffinityInfo affinity_info(const RouteRequest& req) const {
+    return {affinity_target(req), 0, 0};
+  }
   virtual double score(const Backend&, const RouteRequest&) const = 0;
       // §7.1 formula; returns -1.0 for "not a candidate"
 };
@@ -34,6 +39,7 @@ class StaticWeightPolicy : public SelectionPolicy {
  public:
   StaticWeightPolicy(const AffinityIndex&, const util::Options&);
   BackendId affinity_target(const RouteRequest&) const override;
+  AffinityInfo affinity_info(const RouteRequest&) const override;  // M6d
   double score(const Backend&, const RouteRequest&) const override;
   // NOTE(m0): spec shows "..." past the ctor; the two pure-virtual overrides
   // are the only remaining public surface named.
@@ -51,6 +57,10 @@ class StaticWeightPolicy : public SelectionPolicy {
   // is the cfg.speed hint; the formula shape, warm penalty and tiebreaks
   // stay in score() — a subclass swaps ONLY the prior's value source.
   virtual double static_hint(const Backend& b) const { return b.cfg.speed; }
+  // Shared §7.1 building blocks (M6d: LoadPolicy reuses the filter and the
+  // warm-reservation multiplier verbatim — one source of truth).
+  static bool candidate_ok(const Backend&, const RouteRequest&);
+  double warm_factor(const Backend&, const RouteRequest&) const;
 };
 
 // speed tier (self-tuning.md §5): effective_speed = hot ? measured tps@1 :
@@ -65,6 +75,39 @@ class TunedPolicy : public StaticWeightPolicy {
  private:
   double static_hint(const Backend&) const override;
   const MeasuredSpeedSource* src_;
+};
+
+// load tier inputs (self-tuning.md §5/§15, M6d): the hot-gated reads the
+// predicted-time formula needs. All three MUST be hot-gated — false means
+// "no trustworthy estimate", for which the policy substitutes documented
+// priors. The app adapts perf::PerfModel; reads are short leaf reads (L9)
+// under L3, never re-entering core.
+class PlacementOracle {
+ public:
+  virtual ~PlacementOracle() = default;
+  virtual bool tps_at(std::string_view backend, int k, double& out) const = 0;
+  virtual bool prefill_tps(std::string_view backend, double& out) const = 0;
+  virtual bool gen_tokens(double& out) const = 0;  // deployment-wide
+};
+
+// load tier (llmp-spec §7.1, plan §15): score(b) = predicted effective
+// THROUGHPUT = tokens_est ÷ predicted-completion-time(b), MAX wins (kernel
+// law unchanged). Terms: decode at tps@k_after (hot) else prior speed/k;
+// prefill of the UNCACHED prompt remainder (hit_bytes only for the affinity
+// backend — other boxes honestly re-prefill everything) at hot prefill_tps
+// else omitted; bound-FIFO wait ≈ queued·decode÷slots.
+// ALL-COLD degenerates EXACTLY to §7.1: no prefill term, no queue term ⇒
+// score = prior tps = speed/(active+1), bit-identical to StaticWeightPolicy
+// — same ties, same tie-break chain (the doctrine, not an approximation).
+// Warm penalty multiplies like §7.1. Cold-with-signals mixes honestly: cold
+// candidates fall back per-candidate (the fallback IS a rate).
+class LoadPolicy : public StaticWeightPolicy {
+ public:
+  LoadPolicy(const AffinityIndex&, const util::Options&, const PlacementOracle*);
+  double score(const Backend&, const RouteRequest&) const override;
+
+ private:
+  const PlacementOracle* oracle_;
 };
 
 }  // namespace llmp::core

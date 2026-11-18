@@ -169,6 +169,24 @@ class PerfSpeedSource final : public core::MeasuredSpeedSource {
   const perf::PerfModel* m_;
 };
 
+// Bridges perf::PerfModel to the load tier's placement oracle (M6d): the
+// three hot-gated reads, forwarded verbatim — the policy owns every fallback
+// (llmp-spec §7.1 load tier).
+class PerfPlacementOracle final : public core::PlacementOracle {
+ public:
+  explicit PerfPlacementOracle(const perf::PerfModel& m) : m_(&m) {}
+  bool tps_at(std::string_view name, int k, double& out) const override {
+    return m_->tps_at(std::string(name), k, out);
+  }
+  bool prefill_tps(std::string_view name, double& out) const override {
+    return m_->prefill_tps(std::string(name), out);
+  }
+  bool gen_tokens(double& out) const override { return m_->gen_tokens(out); }
+
+ private:
+  const perf::PerfModel* m_;
+};
+
 // ------------------------------------------------------------- StateStore ----
 // M6b persistence (self-tuning.md §6, llmp-spec §5.6): ALL file I/O is
 // app-owned; PerfModel stays pure. The file is PerfModel::snapshot_json's
@@ -214,6 +232,14 @@ class StateStore {
     }
     json::Value seed = json::Value::object();
     seed["backends"] = json::Value::object();
+    // Global gen_tokens EWMA (M6d): age-rebase like the entries, then
+    // load_json owns the discount. Absent in pre-M6d files — tolerated.
+    if (v->at("gen_tokens").is_object()) {
+      json::Value gv = v->at("gen_tokens");
+      if (gv.at("age_s").is_number())
+        gv["age_s"] = json::Value(gv.at("age_s").as_double(0.0) + elapsed);
+      seed["gen_tokens"] = std::move(gv);
+    }
     size_t kept = 0, dropped = 0;
     for (const auto& [name, b] : v->at("backends").items()) {
       const util::BackendOpt* cfg = nullptr;
@@ -249,6 +275,8 @@ class StateStore {
     root["ver"] = json::Value(static_cast<int64_t>(1));
     root["saved_ts"] = json::Value(static_cast<double>(wall_epoch()));
     root["backends"] = std::move(be);
+    if (snap.has("gen_tokens"))  // global EWMA (M6d) rides alongside backends
+      root["gen_tokens"] = snap["gen_tokens"];
 
     const std::string tmp = path_ + ".tmp";
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -482,15 +510,23 @@ int main(int argc, char** argv) {
                    tuned ? static_cast<status::StatusSink*>(&model) : nullptr};
 
   PerfSpeedSource speed_src{perf_model};
+  PerfPlacementOracle placement_src{perf_model};
 
   core::StaticWeightPolicy static_policy(affinity, opts);
   core::TunedPolicy tuned_policy(affinity, opts,
                                  opts.tune == util::TuneLevel::Speed
                                      ? &speed_src
                                      : nullptr);
-  core::SelectionPolicy& policy = opts.tune == util::TuneLevel::Speed
-                                      ? static_cast<core::SelectionPolicy&>(tuned_policy)
-                                      : static_cast<core::SelectionPolicy&>(static_policy);
+  core::LoadPolicy load_policy(affinity, opts,
+                               opts.tune == util::TuneLevel::Load
+                                   ? &placement_src
+                                   : nullptr);
+  core::SelectionPolicy& policy =
+      opts.tune == util::TuneLevel::Speed
+          ? static_cast<core::SelectionPolicy&>(tuned_policy)
+      : opts.tune == util::TuneLevel::Load
+          ? static_cast<core::SelectionPolicy&>(load_policy)
+          : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
 
   // C18 gauges — pulled BEFORE L4 (StatusModel enforces the unlocked window):

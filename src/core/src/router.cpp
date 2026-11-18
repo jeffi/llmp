@@ -7,6 +7,7 @@
 #include <llmp/core/router.hpp>
 
 #include <llmp/core/affinity.hpp>
+#include <llmp/core/digest.hpp>
 #include <llmp/core/policy.hpp>
 
 #include <algorithm>
@@ -102,6 +103,10 @@ BackendId Router::best_locked(const RouteRequest& req, BackendId forbid) {
   double best = -1.0;
   for (Backend* b : reg_.all()) {
     if (b->id == forbid) continue;
+    // M6d load tier: per-backend queue depth projection (bound FIFO only —
+    // the same queue this candidate would join). Static policies never read
+    // it; no other reader exists, so stamping in place is safe under L3.
+    b->queued_hint = queued_for_locked(b->id);
     const double s = policy_.score(*b, req);  // pure by contract (core.md §2)
     if (s < 0.0) continue;                    // not a candidate (§7.1)
     bool take = false;
@@ -245,7 +250,8 @@ void Router::run_pass(util::TimePoint now, std::vector<Resolution>& out) {
     TicketId tid = 0;
     Ticket* h = head_locked(false, 0, &tid);
     if (!h) break;
-    RouteRequest synth{SessionKey{h->session}, nullptr, {}, now, h->exclude};
+    RouteRequest synth{SessionKey{h->session}, nullptr, {}, now, h->exclude,
+                       {}};  // affinity {} : queued tickets re-decide cold
     const BackendId best = best_locked(synth, 0);
     if (!best) break;
     h->resolved = true;
@@ -339,11 +345,22 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
   if (!any_healthy_locked()) {
     result = Reject::NoHealthyBackend;
   } else {
-    const BackendId target = policy_.affinity_target(req);  // nests index lock
-    Backend* tb = reg_.by_id(target);  // 0 → nullptr: "none" sentinel
-    if (tb && excludes(req.exclude, tb->id))
+    // M6d: ONE resolution feeds both the binding decision and the scoring
+    // annotation. The load tier reads hit bytes; the static/speed tiers
+    // ignore req.affinity entirely, so the stamp is behavior-neutral there.
+    AffinityInfo info = policy_.affinity_info(req);  // nests index lock
+    Backend* tb = reg_.by_id(info.backend);  // 0 → nullptr: "none" sentinel
+    if (tb && excludes(req.exclude, tb->id)) {
       tb = nullptr;  // NOTE(M3): retry-blacklisted affinity target behaves as
                      // unbound (on_health(false) evicted its bindings anyway).
+      info = {};     // …and its hit must not price the spill candidates
+    }
+    // Scoring view: hit bytes only when a real hit backs the candidate set.
+    RouteRequest scored = req;
+    scored.affinity = info;
+    if (info.backend != 0 && info.hit_depth > 0 && req.digest != nullptr)
+      scored.affinity.hit_bytes =
+          hit_bytes_for(*req.digest, info.hit_depth, opts_.prefix_block);
     if (tb) {
       if (tb->healthy() && tb->active < tb->cfg.slots)
         result = std::variant<Lease, TicketId, Reject>{
@@ -354,8 +371,8 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
           result = Reject::BoundFull;  // 3rd + final legal at-enqueue Reject
           break;                         // (§7.2); `done` NOT called
         case util::BoundFullPolicy::Spill: {
-          const BackendId best = best_locked(req, tb->id);  // §7.1 minus the
-          if (best)  // bound backend…
+          const BackendId best = best_locked(scored, tb->id);  // §7.1 minus
+          if (best)  // the bound backend…
             result = std::variant<Lease, TicketId, Reject>{
                 std::in_place_type<Lease>,
                 Lease{this, admit_locked(reg_.by_id(best), req.session.id,
@@ -371,7 +388,7 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
           break;
       }
     } else {
-      const BackendId best = best_locked(req, 0);
+      const BackendId best = best_locked(scored, 0);
       if (best)
         result = std::variant<Lease, TicketId, Reject>{
             std::in_place_type<Lease>,

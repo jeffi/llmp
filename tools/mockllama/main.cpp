@@ -88,6 +88,11 @@ struct Cfg {
   // that got faster/slower mid-life so the M6c drift witness can be pinned.
   int64_t speed_after = 0;        // 0 = disabled
   double speed_after_val = 0.0;
+  // --load-curve reciprocal (M6d): the REPORTED per-stream tps follows
+  // speed/k at k concurrent streams (taddy-class, decision #31). "flat"
+  // (default) = speed regardless of k (jaguar-class). Timings-only like
+  // --speed-after: streaming pacing and prompt_ms keep the nominal --speed.
+  bool load_reciprocal = false;
   int64_t first_token_delay_ms = 0;
   int64_t tokens = 8;             // --tokens (completion length)
   bool hold = false;
@@ -429,16 +434,29 @@ json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
           static_cast<uint64_t>(g_cfg.speed_after))
     es = g_cfg.speed_after_val;
   const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / es;
+  // --load-curve reciprocal (M6d, decision #31): the reported DECODE rate
+  // falls with the number of streams sharing the box (self included — the
+  // slot gate has not released yet at timing time). Prefill timings stay
+  // nominal: prefill bandwidth is not what the curve models.
+  double decode = es;
+  if (g_cfg.load_reciprocal) {
+    int k = 1;
+    {
+      std::lock_guard<std::mutex> lk(g_mock.gate_mtx);
+      k = g_mock.inflight > 0 ? g_mock.inflight : 1;
+    }
+    if (k > 1) decode = es / static_cast<double>(k);
+  }
   json::Value t = json::Value::object();
   t["prompt_eval_ms"] = json::Value(prompt_ms);
-  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / es);
+  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / decode);
   t["prompt_n"] = json::Value(uncached_chars);
   t["prompt_ms"] = json::Value(prompt_ms);
   t["cache_n"] = json::Value(prompt_chars > uncached_chars
                                  ? prompt_chars - uncached_chars
                                  : int64_t{0});
   t["predicted_n"] = json::Value(tokens);
-  t["predicted_per_second"] = json::Value(es);
+  t["predicted_per_second"] = json::Value(decode);
   return t;
 }
 
@@ -923,6 +941,15 @@ bool parse_args(int argc, char** argv) {
       g_cfg.speed_after_val = std::strtod(vstr.c_str(), &end2);
       if (errno != 0 || !end2 || *end2 != '\0' || !(g_cfg.speed_after_val > 0.0)) {
         std::fprintf(stderr, "mockllama: bad --speed-after VAL\n");
+        return false;
+      }
+    } else if (key == "--load-curve") {
+      // M6d: reported per-stream tps vs concurrency (timings only, see Cfg).
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val == "flat") g_cfg.load_reciprocal = false;
+      else if (val == "reciprocal") g_cfg.load_reciprocal = true;
+      else {
+        std::fprintf(stderr, "mockllama: --load-curve wants flat|reciprocal\n");
         return false;
       }
     } else if (key == "--first-token-delay") {

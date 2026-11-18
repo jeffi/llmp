@@ -126,6 +126,50 @@ TEST(drift_suspect_then_recovery) {
   CHECK_FALSE(m.drift_suspect("s"));
 }
 
+TEST(gen_tokens_and_prefill_readers_m6d) {
+  PerfModel::Config c;
+  c.min_samples = 3;
+  PerfModel m(c);
+  double v = 0.0;
+  CHECK_FALSE(m.gen_tokens(v));        // nothing ingested yet
+  CHECK_FALSE(m.prefill_tps("s", v));
+  Sample s = decode_ks(40.0, 100, 1, 1);
+  s.prompt_n = 50;
+  s.prompt_ms = 25.0;  // prefill = 50 ÷ 0.025 s = 2000 tok/s
+  m.ingest("a", s, at(0));
+  m.ingest("b", s, at(1));
+  CHECK_FALSE(m.gen_tokens(v));  // 2 < min_samples 3 ⇒ cold
+  CHECK_FALSE(m.prefill_tps("a", v));
+  m.ingest("a", s, at(2));
+  m.ingest("a", s, at(3));  // "a" reaches 3 hot samples; gen is global
+  CHECK_TRUE(m.gen_tokens(v));
+  CHECK_EQ(v, 100.0);
+  CHECK_TRUE(m.prefill_tps("a", v));
+  CHECK_EQ(v, 2000.0);
+  CHECK_FALSE(m.prefill_tps("b", v));   // "b" alone is still 1 sample ⇒ cold
+  CHECK_FALSE(m.prefill_tps("ghost", v));  // unknown ⇒ false, never a guess
+  // gen_tokens is deployment-wide: "b" saw one sample, "a" three — the
+  // global count (4) gates, and the value is the pooled mean (all 100).
+  const json::Value snap = m.snapshot_json(at(3));
+  const json::Value& g = snap.at("gen_tokens");
+  CHECK_EQ(g.at("samples").as_int(0), int64_t{4});
+  CHECK_EQ(g.at("tokens").as_double(0.0), 100.0);
+  CHECK_TRUE(g.at("hot").as_bool(false));
+  CHECK_TRUE(g.at("age_s").is_number());
+  {  // state-file round-trip (StateStore forwards this root key verbatim)
+    const json::Value fresh = m.snapshot_json(at(3));  // age 0 ⇒ no truncation
+    PerfModel m2(c);
+    CHECK_TRUE(m2.load_json(fresh, at(3), days(1)));
+    CHECK_TRUE(m2.gen_tokens(v));
+    CHECK_EQ(v, 100.0);
+  }
+  {  // staleness applies to the global stat too (own age_s)
+    PerfModel m3(c);
+    m3.load_json(m.snapshot_json(at(1e6)), at(1e6), days(1));
+    CHECK_FALSE(m3.gen_tokens(v));  // ancient ⇒ dropped
+  }
+}
+
 TEST(k_attribution_rounds_mean_of_admit_and_end) {
   PerfModel m;
   for (int i = 0; i < 25; ++i)
@@ -155,6 +199,10 @@ TEST(snapshot_shape_sorted_rounded_config) {
   CHECK_EQ(bins[0].at("k").as_int(), int64_t{1});
   CHECK_TRUE(bins[0].at("hot").as_bool(false));
   CHECK_EQ(bs.at("b-second").at("age_s").as_double(), 976.0);  // 1000 − last(24)
+  const json::Value& g = snap.at("gen_tokens");  // root key since M6d
+  CHECK_EQ(g.at("samples").as_int(0), int64_t{50});
+  CHECK_EQ(g.at("tokens").as_double(0.0), 100.0);
+  CHECK_EQ(g.at("age_s").as_double(-1.0), 976.0);  // same clock as the entries
 }
 
 TEST(load_roundtrip_discount_and_staleness) {
