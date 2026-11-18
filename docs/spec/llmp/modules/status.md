@@ -46,7 +46,8 @@ struct EvQueueTimeout  { std::string session, backend /* "" if global queue */;
 struct EvAlert         { std::string code /* all_backends_down|erase_failed|
                                            slots_unsupported|evict_queue_overflow|
                                            probe_iteration_overrun|
-                                           state_write_failed */,
+                                           state_write_failed|
+                                           perf_drift_suspect */,
                          util::LogLevel severity; std::string detail; };
                          // code list is SHARED across llmp variants (additive);
                          // the poll variant additionally produces loop_exception,

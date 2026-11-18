@@ -53,6 +53,8 @@ mockllama --port P [--slots N] [--model NAME[,NAME2]]
                                    # isolation, llamacpp §4)
           [--fail-after N]         # drop connection mid-stream after N events
           [--echo-session]         # include received X-LLMP-Session in response
+          [--speed-after N=VAL]    # generations N+1.. report VAL in timings
+                                   # (pacing unchanged) — M6c drift witness
           [--state-file PATH]      # dump JSON state on exit (conns seen, max
                                    # concurrent requests, per-slot prompt hashes,
                                    # health_probe_count, erase_count)

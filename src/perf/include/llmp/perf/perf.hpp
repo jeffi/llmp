@@ -70,6 +70,11 @@ class PerfModel {
   // Hot-gated read (M6c+ consumers MUST fall back when this returns false).
   bool tps_at(const std::string& backend, int k, double& out) const;
 
+  // Drift witness for alert wiring (perf.md §3, M6c): same rule the snapshot
+  // reports per backend — a HOT tps bin whose fast EWMA diverges from slow
+  // by drift_ratio. A REPORT, never a reset. Unknown backend ⇒ false.
+  bool drift_suspect(const std::string& backend) const;
+
   // /stats "perf" section + M6b persistence source (perf.md §4). Includes
   // per-backend age_s (seconds since last_update) so load_json round-trips.
   json::Value snapshot_json(util::TimePoint now) const;

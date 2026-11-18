@@ -114,12 +114,16 @@ TEST(drift_suspect_then_recovery) {
         .as_bool(true);
   };
   CHECK_FALSE(suspect());
+  CHECK_FALSE(m.drift_suspect("s"));      // accessor agrees with snapshot
+  CHECK_FALSE(m.drift_suspect("ghost"));  // unknown backend ⇒ false
   for (int i = 0; i < 8; ++i)  // hardware got slower: fast collapses, slow lags
     m.ingest("s", decode_ks(10.0, 100, 1, 1), at(10 + 10.0 * i));
   CHECK_TRUE(suspect());  // fast/slow diverged past drift_ratio
+  CHECK_TRUE(m.drift_suspect("s"));  // accessor follows the snapshot rule
   for (int i = 0; i < 20; ++i)  // slow catches up (200 s of new truth) ⇒ clears
     m.ingest("s", decode_ks(10.0, 100, 1, 1), at(100 + 10.0 * i));
   CHECK_FALSE(suspect());
+  CHECK_FALSE(m.drift_suspect("s"));
 }
 
 TEST(k_attribution_rounds_mean_of_admit_and_end) {

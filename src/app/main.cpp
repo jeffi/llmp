@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -109,7 +110,8 @@ class EvictQueue {
 // StatusModel. Nothing routes on this data yet (M6c+).
 class PerfTap final : public status::StatusSink {
  public:
-  explicit PerfTap(perf::PerfModel& model) : model_(&model) {}
+  PerfTap(perf::PerfModel& model, status::StatusSink* alerts)
+      : model_(&model), alerts_(alerts) {}
 
   void emit(const status::StatusEvent& ev) override {
     const auto* d = std::get_if<status::EvRequestDone>(&ev);
@@ -124,10 +126,47 @@ class PerfTap final : public status::StatusSink {
     s.k_admit = d->k_admit;
     s.k_end = d->k_end;
     model_->ingest(d->backend, s, util::now());
+    if (alerts_ == nullptr) return;
+    // Drift alert (M6c, perf.md §3): EDGE-triggered, debounced per backend —
+    // one Warn on the rising edge, one INFO line on recovery, nothing while
+    // the state holds. The model only reports; the tap owns alert state.
+    const bool suspect = model_->drift_suspect(d->backend);
+    bool rising = false, falling = false;
+    {
+      std::lock_guard<std::mutex> g(mtx_);
+      // Only SUSPECT names enter the set — inserting clean ones would shadow
+      // the next rising edge. erase-count decides the recovery edge.
+      if (suspect) rising = suspect_.insert(d->backend).second;
+      else falling = suspect_.erase(d->backend) > 0;
+    }
+    if (rising)
+      alerts_->emit(status::EvAlert{
+          "perf_drift_suspect", util::LogLevel::Warn,
+          d->backend + ": measured performance diverged > 2x from the "
+                        "established estimate (see /stats perf)"});
+    else if (falling)
+      alerts_->emit(status::EvAlert{"perf_drift_suspect", util::LogLevel::Info,
+                                    d->backend + ": measurements re-established"});
   }
 
  private:
   perf::PerfModel* model_;
+  status::StatusSink* alerts_;  // usually the StatusModel; null = no alerts
+  std::mutex mtx_;              // the tap runs on every worker thread
+  std::set<std::string> suspect_;
+};
+
+// Bridges perf::PerfModel to the dependency-free core speed source (M6c):
+// the k=1 hot decode-tps estimate, hot-gated exactly as tps_at dictates.
+class PerfSpeedSource final : public core::MeasuredSpeedSource {
+ public:
+  explicit PerfSpeedSource(const perf::PerfModel& m) : m_(&m) {}
+  bool measured_tps(std::string_view name, double& out) const override {
+    return m_->tps_at(std::string(name), 1, out);  // speed tier = k=1 bin
+  }
+
+ private:
+  const perf::PerfModel* m_;
 };
 
 // ------------------------------------------------------------- StateStore ----
@@ -428,7 +467,30 @@ int main(int argc, char** argv) {
   core::AffinityIndex affinity(
       core::AffinityIndex::Config{opts.session_ttl, opts.max_bindings}, &model,
       [&evicts](core::EvictNotice n) { evicts.push(std::move(n)); });  // C10
-  core::StaticWeightPolicy policy(affinity, opts);
+  // M6 perf stack (self-tuning.md §5, decision #35) — constructed HERE (not
+  // at the Pipeline wiring below) because TunedPolicy needs it. At
+  // --tune=off the tier is unwired: no tap, no /stats section, no placement
+  // input — byte-identical v0.1.1. The speed tier reads it through the
+  // dependency-free core interface; the adapter below is the only bridge.
+  perf::PerfModel::Config pcfg;
+  pcfg.half_life_s = static_cast<double>(opts.tune_half_life.count()) / 1000.0;
+  pcfg.min_samples = opts.tune_min_samples;
+  perf::PerfModel perf_model{pcfg};
+  const bool tuned = opts.tune != util::TuneLevel::Off;
+  // Drift alerts only when the tap runs at all (observe + speed tiers).
+  PerfTap perf_tap{perf_model,
+                   tuned ? static_cast<status::StatusSink*>(&model) : nullptr};
+
+  PerfSpeedSource speed_src{perf_model};
+
+  core::StaticWeightPolicy static_policy(affinity, opts);
+  core::TunedPolicy tuned_policy(affinity, opts,
+                                 opts.tune == util::TuneLevel::Speed
+                                     ? &speed_src
+                                     : nullptr);
+  core::SelectionPolicy& policy = opts.tune == util::TuneLevel::Speed
+                                      ? static_cast<core::SelectionPolicy&>(tuned_policy)
+                                      : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
 
   // C18 gauges — pulled BEFORE L4 (StatusModel enforces the unlocked window):
@@ -500,18 +562,20 @@ int main(int argc, char** argv) {
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();
-  // M6a observe-only perf model + tap (modules/perf.md §5): fed from the
-  // Pipeline's event fan-out; surfaces under /stats "perf" only.
-  perf::PerfModel perf_model;
-  PerfTap perf_tap{perf_model};
   // M6b persistence (self-tuning.md §6): opt-in; absent flag ⇒ zero file
-  // I/O. Load precedes serving so the first request already sees seeded
-  // stats; saves run on the ticker and once after the shutdown joins.
+  // I/O, and validate() guarantees a tier is active whenever a file is set
+  // (decision #35). Load precedes serving so the first request already sees
+  // seeded stats; saves run on the ticker and once after the shutdown joins.
   StateStore state(opts.state_file, opts, perf_model, model);
   if (!opts.state_file.empty()) state.load();
+  // M6c tier gate: at --tune=off the fan-out and the /stats "perf" section
+  // are BOTH unwired (Deps null defaults ⇒ /stats byte-identical v0.1.1).
   proxy::Pipeline::Deps deps{router,       affinity,  registry, models,
                              model,        opts,      std::move(raw_clients),
-                             util::stop_requested(), &perf_tap, &perf_model};
+                             util::stop_requested(),
+                             tuned ? static_cast<status::StatusSink*>(&perf_tap)
+                                   : nullptr,
+                             tuned ? &perf_model : nullptr};
   proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.4 http server: limits + handler ----

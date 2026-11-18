@@ -2,6 +2,9 @@
 // §5.6): --state-file persistence across restarts of the real binaries.
 //
 // Pinned here:
+//   * every boot carries --tune=observe (M6c, decision #35): at the default
+//     --tune=off the perf pipeline — and therefore persistence — is fully
+//     unwired, and validate() rejects --state-file there;
 //   * --state-save-interval 0 ⇒ NOTHING is written while running; the
 //     shutdown drain writes {ver, saved_ts, backends} atomically (no .tmp
 //     litter); backend entries carry the url identity stamp;
@@ -11,7 +14,9 @@
 //     survive; weights age out (samples ≥ 1, may truncate down — §6 discount);
 //   * merge on restart: counter continues (2 → 3 requests), EWMA stays 20;
 //   * URL change for a backend NAME discards its stats (decision #30);
-//   * corrupt file ⇒ INFO cold start, process healthy, exit 0 — never fatal.
+//   * corrupt file ⇒ INFO cold start, process healthy, exit 0 — never fatal;
+//   * a stray `.tmp` (crash between write and rename) is ignored at load and
+//     overwritten by the next save (plan §8 crash matrix, phase E).
 #include "proc_env.hpp"
 
 #include <llmp/test/test.hpp>
@@ -64,7 +69,7 @@ TEST(state_file_persistence_round_trip) {
   // ---- A: cold boot, traffic, shutdown-drain save (interval 0 = none else) ----
   {
     const std::vector<std::string> args{
-        "--port", "0", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
+        "--port", "0", "--tune", "observe", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
         "--state-file", state.path(), "--state-save-interval", "0"};
     const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
     REQUIRE_MSG(llmp->port() != 0, "boot A: " + llmp->log_contents());
@@ -99,7 +104,7 @@ TEST(state_file_persistence_round_trip) {
   // ---- B: restart seeds /stats.perf BEFORE traffic; ticker save cadence ----
   {
     const std::vector<std::string> args{
-        "--port", "0", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
+        "--port", "0", "--tune", "observe", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
         "--state-file", state.path(), "--state-save-interval", "0.2"};
     const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
     REQUIRE_MSG(llmp->port() != 0, "boot B: " + llmp->log_contents());
@@ -139,7 +144,7 @@ TEST(state_file_persistence_round_trip) {
     // the URL differs ⇒ §6 discards the stats.
     const std::string bogus = "http://127.0.0.1:1";
     const std::vector<std::string> args{
-        "--port", "0", "--backend", "solo=" + bogus + ",slots=2,speed=20",
+        "--port", "0", "--tune", "observe", "--backend", "solo=" + bogus + ",slots=2,speed=20",
         "--state-file", state.path(), "--state-save-interval", "0"};
     const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
     REQUIRE_MSG(llmp->port() != 0, "boot C: " + llmp->log_contents());
@@ -157,7 +162,7 @@ TEST(state_file_persistence_round_trip) {
       out << "}{ not json {{{";
     }
     const std::vector<std::string> args{
-        "--port", "0", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
+        "--port", "0", "--tune", "observe", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
         "--state-file", state.path(), "--state-save-interval", "0"};
     const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
     REQUIRE_MSG(llmp->port() != 0, "boot D: " + llmp->log_contents());
@@ -170,6 +175,31 @@ TEST(state_file_persistence_round_trip) {
     send_one(llmp->port(), "state delta four");  // serving is unimpaired
     CHECK_EQ(llmp->terminate(), 0);
     CHECK_EQ(file_requests(state.path()), int64_t{1});  // file rewrote clean
+  }
+
+  // ---- E: stray .tmp (crash between write and rename) never confuses ----
+  //      the loader — the main file stays authoritative, and the next save
+  //      overwrites the litter via the atomic rename (plan §8 crash matrix).
+  {
+    {
+      std::ofstream junk(state.path() + ".tmp", std::ios::binary | std::ios::trunc);
+      junk << "half a document {{{";
+    }
+    const std::vector<std::string> args{
+        "--port", "0", "--tune", "observe", "--backend", "solo=" + mock_url + ",slots=2,speed=20",
+        "--state-file", state.path(), "--state-save-interval", "0"};
+    const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+    REQUIRE_MSG(llmp->port() != 0, "boot E: " + llmp->log_contents());
+    REQUIRE_MSG(wait_backends_healthy(llmp->port(), latency(15000)),
+                "E never healthy:\n" + llmp->log_contents());
+    const Value st = stats(llmp->port());
+    REQUIRE(st.has("perf"));
+    REQUIRE_MSG(st.at("perf").at("backends").has("solo"),
+                "stray .tmp broke the load:\n" + llmp->log_contents());
+    CHECK_EQ(st.at("perf").at("backends").at("solo").at("requests").as_int(0),
+             int64_t{1});  // D's document seeded — junk ignored
+    CHECK_EQ(llmp->terminate(), 0);   // final save renames over the litter
+    CHECK_FALSE(std::filesystem::exists(state.path() + ".tmp"));
   }
 
   CHECK_EQ(solo.terminate(), 0);

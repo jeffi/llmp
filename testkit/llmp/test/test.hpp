@@ -200,6 +200,17 @@ inline int run_all(const char* filter) {
                                "> lacks <" + ::llmp::test::show(llmp_n) + ">"); \
   } while (0)
 
+#define CHECK_EQ_MSG(a, b, msg)                                               \
+  do {                                                                        \
+    const auto& llmp_a = (a);                                                 \
+    const auto& llmp_b = (b);                                                 \
+    if (!(llmp_a == llmp_b))                                                  \
+      ::llmp::test::report(__FILE__, __LINE__,                                \
+                           std::string("CHECK_EQ(" #a ", " #b "): ") + (msg) +\
+                               " -> " + ::llmp::test::show(llmp_a) + " vs " + \
+                               ::llmp::test::show(llmp_b));                   \
+  } while (0)
+
 #define REQUIRE(expr)                                                     \
   do {                                                                    \
     if (!(expr)) {                                                        \

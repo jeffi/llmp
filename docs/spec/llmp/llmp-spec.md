@@ -159,7 +159,7 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L5 | `util` logger internal | stderr/file serialization | **leaf** |
 | L6 | app EvictSink queue `mtx_` | bounded notice deque (cap 256) | push-side callable from under L3; overflow alert **L6 → L4**; otherwise leaf |
 | L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
-| L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers; never calls out while held |
+| L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers, hot-bin reads from `score()` under L3 (M6c §7.1 — short read, never re-enters core); never calls out while held |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
 (L1, L2, L4, L5, L7, L8, L9) are never held while acquiring anything else; legal
@@ -306,6 +306,12 @@ struct Options {                 // default-constructible; every field defaulted
   std::string state_file;               // --state-file; unset = OFF
   Duration state_save_interval = 60s;   // 0 = save on shutdown drain only
   Duration stat_ttl = 7d;               // loaded samples older than this ignored
+  // Self-tuning tiers (M6c, §7.1, decision #35): Off unwires the perf
+  // pipeline completely. validate(): state_file requires a non-off tier;
+  // tune_min_samples >= 1.
+  TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed
+  uint64_t  tune_min_samples = 20;      // PerfModel hot gate
+  Duration  tune_half_life = 600s;      // PerfModel slow-EWMA half-life
 };
 ```
 
@@ -492,7 +498,8 @@ using StatusEvent = std::variant<
   EvAlert,           // {code, severity, detail}  one-shot runtime anomalies:
                      //  all_backends_down, erase_failed, slots_unsupported,
                      //  evict_queue_overflow, probe_iteration_overrun,
-                     //  state_write_failed (M6b §5.6)
+                     //  state_write_failed (M6b §5.6), perf_drift_suspect
+                     //  (M6c perf.md §3: Warn rising edge, Info recovery)
                      //  (from Router/adapters/ticker/HealthPoller/app)
   EvSessionBound,    // {session, backend, reason: prefix|load|spill}
   EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
@@ -564,13 +571,19 @@ exactly-once + never-under-L3 rules) — all listed above.
 
 `perf::PerfModel` turns the raw signals riding on every `EvRequestDone`
 (upstream `timings` + llmp's `k_admit`/`k_end`) into per-backend,
-per-concurrency-bin EWMA statistics — observe-only in v0.2.0, the routing
-input from M6c on. Pure logic, injected clock, one leaf mutex (L9). The
-extended `done` record IS the sample record (no separate perf event); the
-app wires `PerfTap` through a `FanoutSink` (C22) and, while the Pipeline
-`Deps.perf` pointer is set, `GET /stats` carries an extra top-level `"perf"`
-section — `PerfModel::snapshot_json`, which doubles as the M6b persistence
-serialization. **Persistence (M6b, plan §6):** `--state-file` (opt-in, no
+per-concurrency-bin EWMA statistics. Pure logic, injected clock, one leaf
+mutex (L9). The extended `done` record IS the sample record (no separate perf
+event); the app wires `PerfTap` through a `FanoutSink` (C22) and, while the
+Pipeline `Deps.perf` pointer is set, `GET /stats` carries an extra top-level
+`"perf"` section — `PerfModel::snapshot_json`, which doubles as the M6b
+persistence serialization. **Tier gate (M6c, decision #35):** those pointers
+are set only at `--tune != off` — at the default tier nothing is tapped, no
+`"perf"` section renders, no state I/O runs (`--state-file` there is a
+validate error). The speed tier reads hot bins through the core's pure
+`MeasuredSpeedSource` interface (§7.1); `PerfTap` additionally edge-triggers
+`EvAlert(perf_drift_suspect)` (Warn rising / Info recovery, debounced per
+backend; the model only reports via `drift_suspect(name)`).
+**Persistence (M6b, plan §6):** `--state-file` (opt-in, no
 magic paths; unset ⇒ zero file I/O) makes the app write
 `{ver:1, saved_ts, backends:{name:{…,url}}}` atomically (tmp + rename) on
 `--state-save-interval` (default 60 s) and once after the shutdown joins;
@@ -583,8 +596,8 @@ added to each entry's `age_s` (steady clock cannot cross restarts), then
 samples older than `--stat-ttl` (default 7 d). The file never contains
 prompt content. Unwired (the pointer default) ⇒ `/stats` byte-identical to
 v0.1.1 and no stats state beyond the StatusModel's own. Contract:
-[`modules/perf.md`](modules/perf.md). Nothing routes on PerfModel data yet;
-routing tiers and `--tune=` land in M6c+ (plan: `self-tuning.md`).
+[`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed` (§7.1);
+`load`/`cache` tiers remain in the plan (`self-tuning.md`).
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
@@ -733,7 +746,20 @@ in-flight status per narrative — the fake-clock choreography is pinned by
    variants.)
 
 `SelectionPolicy` is a virtual interface (`affinity_target()`, `score()`);
-`MeasuredPolicy` (future) would blend `RequestRecord`-derived tok/s EWMA.
+**Speed tier — `TunedPolicy` (M6c, self-tuning.md §5, decision #35).** Same
+formula, one substitution: `speed(b)` resolves through a protected virtual
+`static_hint(b)` — the base is the `speed=` hint; the speed tier returns the
+**hot** measured `tps@1` when available (else the hint). `MeasuredSpeedSource`
+(core, pure interface) keeps core dependency-free; the app adapts
+`perf::PerfModel` to it (k=1 bin only at this tier). Filters, warm penalty,
+active degradation, and tie-breaks are the code path above verbatim — one
+implementation, no fork — and a cold model yields the exact v0.1.1 table
+above (invariant: cold stat ⇒ static formula; `--tune=off` never constructs
+this policy at all). The hot read runs under L3 and must stay a short leaf
+read (perf.md §4). Rationale: a lying `speed=` hint stops mattering once a
+backend has real samples; placement becomes `measured_tps/(active+1)`, so a
+quiet box whose measured rate beats another's hint wins without any scheduler.
+`test_tuned_policy` pins the math; `test_tune_placement` pins the flip.
 
 ### 7.2 Queuing (ticket kernel — shared by both llmp variants)
 
@@ -955,8 +981,17 @@ Limits / logging / status:
                                   0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+  --tune off|observe|speed        self-tuning tier (§7.1/§5.6, decision #35);
+                                  off (default) unwires the perf pipeline:
+                                  /stats and routing byte-identical to v0.1.1;
+                                  observe = collect only; speed = hot measured
+                                  tps@1 replaces the speed= hint; load|cache
+                                  parse-reject until they ship
+  --tune-min-samples N            default 20; hot gate for measurement use
+  --tune-half-life SEC            default 600; slow-EWMA half-life
   --state-file PATH               persist perf state across restarts (§5.6);
-                                  unset = OFF (no file I/O at all)
+                                  unset = OFF (no file I/O at all); requires
+                                  --tune=observe or higher
   --state-save-interval SEC       default 60; 0 = save on shutdown drain only
                                   (the final drain write always happens)
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older

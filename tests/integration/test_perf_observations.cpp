@@ -14,7 +14,9 @@
 //     plan §3 semantics: prompt_n is what was prefilled THIS turn.
 //
 // The null-pointer path (no PerfModel ⇒ /stats byte-identical to v0.1.1) is
-// pinned in tests/proxy/test_classify_parse (Deps.perf == nullptr there).
+// pinned in tests/proxy/test_classify_parse (Deps.perf == nullptr there) AND
+// end-to-end below: the DEFAULT --tune=off unwires the app tap entirely
+// (M6c, decision #35) while the extended done record stays (additive).
 #include "proc_env.hpp"
 
 #include <llmp/test/test.hpp>
@@ -61,6 +63,7 @@ TEST(perf_observations_end_to_end) {
       "--port", "0",
       "--backend",
       "solo=http://127.0.0.1:" + std::to_string(solo.port()) + ",slots=2,speed=20",
+      "--tune", "observe",  // M6c: /stats["perf"] requires a tier (decision #35)
       "--log-json"};
   const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
   REQUIRE_MSG(llmp->started(), "llmp spawn failed");
@@ -135,6 +138,101 @@ TEST(perf_observations_end_to_end) {
   CHECK_TRUE(d3.at("cache_n").as_int(0) > 0);
   CHECK_EQ(d3.at("tokens").as_int(0), int64_t{31});  // 30 tokens + usage event
   CHECK_EQ(llmp->terminate(), 0);
+  CHECK_EQ(solo.terminate(), 0);
+}
+
+TEST(tune_off_leaves_no_perf_trace) {
+  // Decision #35 doctrine: at the DEFAULT tier the perf pipeline is entirely
+  // unwired — /stats has no "perf" section at all (byte-identity surface),
+  // while the extended done record (M6a) stays: it is pure log output.
+  MockProc solo{{"--port", "0", "--slots", "1", "--speed", "20", "--tokens", "10"}};
+  REQUIRE_MSG(solo.started(), "mockllama spawn failed");
+  const std::vector<std::string> args{
+      "--port", "0",
+      "--backend",
+      "solo=http://127.0.0.1:" + std::to_string(solo.port()) + ",slots=1,speed=20",
+      "--log-json"};  // no --tune ⇒ off
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE_MSG(llmp->port() != 0, "llmp never reported a port:\n" + llmp->log_contents());
+  REQUIRE_MSG(wait_backends_healthy(llmp->port(), latency(15000)),
+              "backend never came UP:\n" + llmp->log_contents());
+
+  RawConn r;
+  REQUIRE(r.connect(llmp->port()));
+  REQUIRE(r.post("/v1/chat/completions", body("off tier probe", false)));
+  REQUIRE(r.await_complete(latency(30000)));
+
+  const Value st = stats(llmp->port());
+  CHECK_FALSE(st.has("perf"));  // leaked perf section at --tune=off = FAIL
+  CHECK(llmp->log_contents().find("perf_drift_suspect") == std::string::npos);
+
+  CHECK_EQ(llmp->terminate(), 0);  // flush the final records
+  const std::vector<Value> done = done_records(llmp->log_contents());
+  REQUIRE(done.size() == 1);
+  CHECK_TRUE(done[0].at("prompt_n").is_number());   // additive fields stay
+  CHECK_TRUE(done[0].at("k_admit").is_number());
+  CHECK_EQ(done[0].at("tps").as_double(0.0), 20.0);
+  CHECK_EQ(solo.terminate(), 0);
+}
+
+TEST(perf_drift_alert_is_edge_triggered) {
+  // M6c alert wiring (perf.md §3): the mock reports 40 t/s for its first
+  // three generations, then 5 (--speed-after, timings-only). With a short
+  // --tune-half-life the SLOW estimate follows within a few samples while
+  // the 60 s fast witness stays near 40 ⇒ drift_suspect. The tap must emit
+  // exactly ONE Warn alert on the rising edge — never per-request spam —
+  // and recovery cannot happen inside the test window (fast half-life
+  // 60 s), so any later alert line would be a debounce bug.
+  MockProc solo{{"--port", "0", "--slots", "1", "--speed", "40", "--tokens", "30",
+                 "--speed-after", "3=5"}};
+  REQUIRE_MSG(solo.started(), "mockllama spawn failed");
+  const std::vector<std::string> args{
+      "--port", "0",
+      "--backend",
+      "solo=http://127.0.0.1:" + std::to_string(solo.port()) + ",slots=1,speed=40",
+      "--tune", "observe", "--tune-min-samples", "3", "--tune-half-life", "0.05",
+      "--log-json"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE_MSG(llmp->port() != 0, "llmp never reported a port:\n" + llmp->log_contents());
+  REQUIRE_MSG(wait_backends_healthy(llmp->port(), latency(15000)),
+              "backend never came UP:\n" + llmp->log_contents());
+
+  bool drift = false;
+  int sent = 0;
+  while (sent < 100 && !drift) {
+    RawConn r;
+    REQUIRE(r.connect(llmp->port()));
+    REQUIRE(r.post("/v1/chat/completions", body("drift probe " + std::to_string(sent), false)));
+    REQUIRE(r.await_complete(latency(30000)));
+    ++sent;
+    const Value st = stats(llmp->port());
+    drift = st.has("perf") && st.at("perf").at("backends").has("solo") &&
+            st.at("perf").at("backends").at("solo").at("drift_suspect").as_bool(false);
+  }
+  REQUIRE_MSG(drift, "drift never reported after " + std::to_string(sent) +
+                         " samples (slow half-life 50 ms, values 40→5)");
+  // Two more served turns WITH the suspect state held ⇒ no repeat alerts.
+  for (int i = 0; i < 2; ++i) {
+    RawConn r;
+    REQUIRE(r.connect(llmp->port()));
+    REQUIRE(r.post("/v1/chat/completions", body("drift probe hold " + std::to_string(i), false)));
+    REQUIRE(r.await_complete(latency(30000)));
+  }
+  CHECK_EQ(llmp->terminate(), 0);  // flush the log
+
+  int warns = 0, infos = 0;
+  const std::string log = llmp->log_contents();
+  size_t pos = 0;
+  while ((pos = log.find("\"perf_drift_suspect\"", pos)) != std::string::npos) {
+    const size_t ls = log.rfind('\n', pos);
+    const std::string line = log.substr(ls == std::string::npos ? 0 : ls + 1,
+                                        log.find('\n', pos) - (ls == std::string::npos ? 0 : ls + 1));
+    if (line.find("\"warn\"") != std::string::npos) ++warns;
+    if (line.find("\"info\"") != std::string::npos) ++infos;
+    ++pos;
+  }
+  CHECK_EQ_MSG(warns, 1, "rising-edge alert must fire exactly once");
+  CHECK_EQ_MSG(infos, 0, "no recovery alert while drift holds");
   CHECK_EQ(solo.terminate(), 0);
 }
 

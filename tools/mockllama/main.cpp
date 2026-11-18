@@ -83,6 +83,11 @@ struct Cfg {
   int slots = 1;                  // --slots (mirrors llama-server -np)
   std::vector<std::string> models{ "mock-model" };
   double speed = 4.0;             // --speed tok/s (streaming pace + timings)
+  // --speed-after N=VAL: generations 1..N report --speed, N+1.. report VAL
+  // (TIMINGS REPORTING ONLY — streaming pacing keeps --speed). Models a box
+  // that got faster/slower mid-life so the M6c drift witness can be pinned.
+  int64_t speed_after = 0;        // 0 = disabled
+  double speed_after_val = 0.0;
   int64_t first_token_delay_ms = 0;
   int64_t tokens = 8;             // --tokens (completion length)
   bool hold = false;
@@ -415,17 +420,25 @@ json::Value usage_object(int64_t prompt_chars, int64_t tokens) {
 // predicted_per_second — mock doctrine: 1 char = 1 token, speed is nominal.
 json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
                           int64_t tokens) {
-  const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / g_cfg.speed;
+  // --speed-after: one call == one reported generation (both completion
+  // paths call exactly once), so the switch point counts itself.
+  static std::atomic<uint64_t> reported{0};
+  double es = g_cfg.speed;
+  if (g_cfg.speed_after > 0 &&
+      reported.fetch_add(1, std::memory_order_relaxed) >=
+          static_cast<uint64_t>(g_cfg.speed_after))
+    es = g_cfg.speed_after_val;
+  const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / es;
   json::Value t = json::Value::object();
   t["prompt_eval_ms"] = json::Value(prompt_ms);
-  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / g_cfg.speed);
+  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / es);
   t["prompt_n"] = json::Value(uncached_chars);
   t["prompt_ms"] = json::Value(prompt_ms);
   t["cache_n"] = json::Value(prompt_chars > uncached_chars
                                  ? prompt_chars - uncached_chars
                                  : int64_t{0});
   t["predicted_n"] = json::Value(tokens);
-  t["predicted_per_second"] = json::Value(g_cfg.speed);
+  t["predicted_per_second"] = json::Value(es);
   return t;
 }
 
@@ -829,7 +842,7 @@ void handle_control_only(Request&& req, Sink& sink) {
 void usage() {
   std::printf(
       "usage: mockllama --port P [--slots N] [--model NAME[,NAME2]]\n"
-      "                 [--speed TOKS] [--first-token-delay MS] [--tokens N]\n"
+      "                 [--speed TOKS] [--speed-after N=VAL] [--first-token-delay MS] [--tokens N]\n"
       "                 [--hold] [--control-port P]\n"
       "                 [--fail-connect] [--fail-health] [--no-slots-endpoint]\n"
       "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
@@ -891,6 +904,27 @@ bool parse_args(int argc, char** argv) {
         return false;
       }
       g_cfg.speed = s;
+    } else if (key == "--speed-after") {
+      // N=VAL — report VAL in timings from generation N+1 on (drift tests).
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      const size_t eqp = val.find('=');
+      if (eqp == std::string::npos) {
+        std::fprintf(stderr, "mockllama: --speed-after wants N=VAL\n");
+        return false;
+      }
+      if (!parse_i64(val.substr(0, eqp), g_cfg.speed_after) ||
+          g_cfg.speed_after <= 0) {
+        std::fprintf(stderr, "mockllama: bad --speed-after N\n");
+        return false;
+      }
+      errno = 0;
+      const std::string vstr(val.substr(eqp + 1));  // must OUTLIVE end2
+      char* end2 = nullptr;
+      g_cfg.speed_after_val = std::strtod(vstr.c_str(), &end2);
+      if (errno != 0 || !end2 || *end2 != '\0' || !(g_cfg.speed_after_val > 0.0)) {
+        std::fprintf(stderr, "mockllama: bad --speed-after VAL\n");
+        return false;
+      }
     } else if (key == "--first-token-delay") {
       if (!take_value(argc, argv, i, arg, val)) return false;
       if (!parse_i64(val, g_cfg.first_token_delay_ms) || g_cfg.first_token_delay_ms < 0) {

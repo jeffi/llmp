@@ -102,6 +102,26 @@ class StaticWeightPolicy : public SelectionPolicy {
  public:
   StaticWeightPolicy(const AffinityIndex&, const util::Options&);
   ...
+ protected:
+  // M6c (llmp-spec §7.1): the §7.1 "speed(b)" prior, factored out so the
+  // speed tier swaps ONLY the prior's source — one formula implementation.
+  virtual double static_hint(const Backend& b) const { return b.cfg.speed; }
+};
+// M6c speed tier: hot measured tps@1 replaces the hint; cold/declining
+// source ⇒ exact static formula. The source interface lives here so core
+// stays dependency-free; the app adapts perf::PerfModel (perf.md §5).
+class MeasuredSpeedSource {
+ public:
+  virtual ~MeasuredSpeedSource() = default;
+  // true ONLY for a hot estimate (§7.1 fallback contract). Short leaf read;
+  // score() runs under L3 — never call back into core from here.
+  virtual bool measured_tps(std::string_view backend_name,
+                            double& out) const = 0;
+};
+class TunedPolicy : public StaticWeightPolicy {
+ public:
+  TunedPolicy(const AffinityIndex&, const util::Options&,
+              const MeasuredSpeedSource*);  // nullptr ⇒ identical to base
 };
 ```
 
@@ -350,6 +370,11 @@ now literally implementable.
   scoring table-driven — every case of §7.1 (warm penalty on/off,
   cache_reserve=0, active degradation, unhealthy filter, slot-full filter,
   all tie-break rules).
+- `test_tuned_policy` (M6c, fake `MeasuredSpeedSource`): cold/declining/
+  nonpositive source ⇒ score identical to `StaticWeightPolicy` (exact
+  v0.1.1); hot value replaces only the prior — active degradation and warm
+  penalty multiply the MEASURED number; filters return −1.0 without ever
+  consulting the oracle (score runs under L3 — no cost on filtered rows).
 
 **THREADED-ONLY WRAPPER SUITE** (blocking-wrapper and transport tests are
 threaded-only; not compiled in the poll build):

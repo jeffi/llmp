@@ -129,6 +129,13 @@ bool drift_of(const PerfModel::BackendPerf& bp, const PerfModel::Config& cfg) {
 
 }  // namespace
 
+bool PerfModel::drift_suspect(const std::string& backend) const {
+  std::lock_guard<std::mutex> g(mtx_);
+  auto it = states_.find(backend);
+  if (it == states_.end()) return false;
+  return drift_of(it->second.bp, cfg_);
+}
+
 json::Value PerfModel::snapshot_json(util::TimePoint now) const {
   std::lock_guard<std::mutex> g(mtx_);
   std::vector<const State*> all;

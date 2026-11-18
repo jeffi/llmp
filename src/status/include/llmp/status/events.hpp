@@ -28,7 +28,7 @@ struct EvQueueTimeout  { std::string session, backend /* "" if global queue */;
 struct EvAlert         { std::string code /* all_backends_down|erase_failed|
                                             slots_unsupported|evict_queue_overflow|
                                             probe_iteration_overrun|
-                                            state_write_failed */;
+                                            state_write_failed|perf_drift_suspect */;
                          // NOTE(m0): spec text had `,` after the comment (parses
                          // as one decl list); `;` is the evident intent.
                          util::LogLevel severity; std::string detail; };

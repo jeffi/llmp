@@ -1,6 +1,7 @@
 // StaticWeightPolicy — llmp-spec §7.1, verbatim:
 //   candidates = { b healthy, active(b) < b.slots }
-//   base(b)    = speed(b) / (active(b) + 1)
+//   base(b)    = speed(b) / (active(b) + 1)   [speed(b) = static_hint(b),
+//                 virtual for M6c's TunedPolicy; base impl = cfg.speed hint]
 //   warm penalty → base *= warm_penalty
 //   tie-break: fewer active → least recently used → cfg.name
 // score() is pure math over the Backend snapshot + request (called under L3;
@@ -37,7 +38,7 @@ double StaticWeightPolicy::score(const Backend& b, const RouteRequest& req) cons
   if (b.active >= b.cfg.slots) return -1.0;  // slot-full filter (§7.1)
   if (excluded(req, b.id)) return -1.0;      // retry blacklist (§7.3): never a
                                              // candidate at decision OR wake
-  double s = b.cfg.speed / static_cast<double>(b.active + 1);
+  double s = static_hint(b) / static_cast<double>(b.active + 1);
   // Warm reservation: a backend whose cache belongs to another session and
   // whose reservation window (measured from the last admit AND release — the
   // cache is complete when a request FINISHES, llmp-spec §7.1) is still open
@@ -50,6 +51,22 @@ double StaticWeightPolicy::score(const Backend& b, const RouteRequest& req) cons
     s *= opts_.warm_penalty;
   }
   return s;
+}
+
+// ----------------------------------------------------------- TunedPolicy ----
+TunedPolicy::TunedPolicy(const AffinityIndex& affinity, const util::Options& opts,
+                         const MeasuredSpeedSource* src)
+    : StaticWeightPolicy(affinity, opts), src_(src) {}
+
+// The §7.1 prior, hot-swapped (decision #35): a hot k=1 measurement replaces
+// the cfg.speed hint; cold/unknown/nonpositive falls back to the hint — the
+// exact v0.1.1 formula (plan §5 invariant). The source read is a short leaf
+// read under L3 (perf.md §4); no core re-entry.
+double TunedPolicy::static_hint(const Backend& b) const {
+  double m = 0.0;
+  if (src_ != nullptr && src_->measured_tps(b.cfg.name, m) && m > 0.0)
+    return m;
+  return b.cfg.speed;
 }
 
 }  // namespace llmp::core
