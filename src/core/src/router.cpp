@@ -371,6 +371,10 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
           result = Reject::BoundFull;  // 3rd + final legal at-enqueue Reject
           break;                         // (§7.2); `done` NOT called
         case util::BoundFullPolicy::Spill: {
+          // M6e: the spill candidates are priced by the cache tier WITHOUT
+          // the binary penalty (arithmetic_covers) — this request was
+          // evicted by capacity, it is not contesting anyone's reservation.
+          scored.bound_overflow = true;
           const BackendId best = best_locked(scored, tb->id);  // §7.1 minus
           if (best)  // the bound backend…
             result = std::variant<Lease, TicketId, Reject>{

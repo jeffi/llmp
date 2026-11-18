@@ -14,12 +14,13 @@ namespace llmp::util {
 // as chrono literals — spelled out here to keep headers using-free.
 enum class BoundFullPolicy { Wait, Spill, Reject };
 
-// Self-tuning tiers (self-tuning.md §5, decisions #35/#36). Off = perf
+// Self-tuning tiers (self-tuning.md §5, decisions #35/#36/#37). Off = perf
 // completely unwired (byte-identical v0.1.1). Observe = collect + expose,
 // route as off. Speed = placement uses measured tps@1 where hot
 // (core::TunedPolicy). Load = predicted-throughput scoring (core::
-// LoadPolicy, §7.1 load tier). Cache is planned (M6e) and parse-rejected.
-enum class TuneLevel { Off, Observe, Speed, Load };
+// LoadPolicy, §7.1 load tier). Cache = load + arithmetic replaces the
+// binary warm penalty where it can price the trade (core::CachePolicy).
+enum class TuneLevel { Off, Observe, Speed, Load, Cache };
 
 struct BackendOpt {
   std::string name;              // "jaguar"

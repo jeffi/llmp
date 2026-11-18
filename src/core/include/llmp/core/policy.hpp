@@ -58,9 +58,11 @@ class StaticWeightPolicy : public SelectionPolicy {
   // stay in score() — a subclass swaps ONLY the prior's value source.
   virtual double static_hint(const Backend& b) const { return b.cfg.speed; }
   // Shared §7.1 building blocks (M6d: LoadPolicy reuses the filter and the
-  // warm-reservation multiplier verbatim — one source of truth).
+  // warm-reservation multiplier verbatim — one source of truth). M6e: the
+  // multiplier is virtual so the cache tier can replace the BINARY penalty
+  // with arithmetic exactly where the arithmetic exists.
   static bool candidate_ok(const Backend&, const RouteRequest&);
-  double warm_factor(const Backend&, const RouteRequest&) const;
+  virtual double warm_factor(const Backend&, const RouteRequest&) const;
 };
 
 // speed tier (self-tuning.md §5): effective_speed = hot ? measured tps@1 :
@@ -106,8 +108,35 @@ class LoadPolicy : public StaticWeightPolicy {
   LoadPolicy(const AffinityIndex&, const util::Options&, const PlacementOracle*);
   double score(const Backend&, const RouteRequest&) const override;
 
+ protected:
+  const PlacementOracle* oracle() const { return oracle_; }
+
  private:
   const PlacementOracle* oracle_;
+};
+
+// cache tier (llmp-spec §7.1, self-tuning.md §17, decision #37): load's
+// predicted-throughput scoring, with the BINARY warm penalty replaced by
+// the arithmetic — the stay-warm cost is the congestion the request pays at
+// tps@k_after, the move cost is the full-prefill charge non-holders already
+// carry; both are in T(b). The binary ×warm_penalty is dropped for a
+// candidate ONLY where that arithmetic actually exists for this request↔
+// candidate pair: a digest to price prefill, hot prefill_tps and hot tps@
+// k_after on the candidate, and a real cache relationship — either the
+// request's chain hit lands on this very candidate (shared-prefix teams
+// stop paying a stranger's reservation fee) or the candidate set is a
+// bound-overflow spill (the request was pinned and evicted by capacity,
+// not choosing sides). Anything unpriced keeps the §7.1 penalty VERBATIM —
+// cold doctrine again: empty model ⇒ cache tier scores are LoadPolicy's,
+// and load's all-cold equals StaticWeightPolicy's.
+class CachePolicy : public LoadPolicy {
+ public:
+  using LoadPolicy::LoadPolicy;
+
+ private:
+  double warm_factor(const Backend&, const RouteRequest&) const override;
+  // True iff the stay-warm/move trade is priced for THIS pair (see above).
+  bool arithmetic_covers(const Backend&, const RouteRequest&) const;
 };
 
 }  // namespace llmp::core

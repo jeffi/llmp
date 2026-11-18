@@ -146,4 +146,29 @@ double LoadPolicy::score(const Backend& b, const RouteRequest& req) const {
   return rate * warm_factor(b, req);
 }
 
+// ------------------------------------------------------------- CachePolicy ----
+// The trade is priced for THIS request↔candidate pair only when every term
+// that replaces the penalty is measured and a real cache relationship
+// exists (header comment; self-tuning.md §17). Per-candidate on purpose:
+// one unmeasured box keeps the §7.1 penalty, its measured neighbour may not.
+bool CachePolicy::arithmetic_covers(const Backend& b,
+                                    const RouteRequest& req) const {
+  if (oracle() == nullptr || req.digest == nullptr ||
+      req.digest->canonical.empty())
+    return false;  // no prefill to price ⇒ nothing replaced the penalty
+  double pt = 0.0;
+  if (!oracle()->prefill_tps(b.cfg.name, pt) || pt <= 0.0) return false;
+  double t = 0.0;
+  if (!oracle()->tps_at(b.cfg.name, b.active + 1, t) || t <= 0.0)
+    return false;  // the stay-warm congestion is unmeasured
+  const bool own_hit =
+      req.affinity.backend == b.id && req.affinity.hit_depth > 0;
+  return own_hit || req.bound_overflow;
+}
+
+double CachePolicy::warm_factor(const Backend& b, const RouteRequest& req) const {
+  if (arithmetic_covers(b, req)) return 1.0;
+  return StaticWeightPolicy::warm_factor(b, req);  // §7.1 penalty verbatim
+}
+
 }  // namespace llmp::core

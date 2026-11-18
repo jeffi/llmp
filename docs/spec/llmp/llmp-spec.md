@@ -309,7 +309,7 @@ struct Options {                 // default-constructible; every field defaulted
   // Self-tuning tiers (M6c, §7.1, decision #35): Off unwires the perf
   // pipeline completely. validate(): state_file requires a non-off tier;
   // tune_min_samples >= 1.
-  TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed | Load
+  TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed | Load | Cache
   uint64_t  tune_min_samples = 20;      // PerfModel hot gate
   Duration  tune_half_life = 600s;      // PerfModel slow-EWMA half-life
 };
@@ -601,8 +601,7 @@ added to each entry's `age_s` (steady clock cannot cross restarts), then
 samples older than `--stat-ttl` (default 7 d). The file never contains
 prompt content. Unwired (the pointer default) ⇒ `/stats` byte-identical to
 v0.1.1 and no stats state beyond the StatusModel's own. Contract:
-[`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed|load` (§7.1);
-`cache` remains in the plan (`self-tuning.md`).
+[`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed|load|cache` (§7.1).
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
@@ -801,6 +800,30 @@ L3 for the scoring pass only. `PlacementOracle` (tps_at/prefill_tps/
 gen_tokens, all hot-gated) keeps core dependency-free; the app adapts
 `perf::PerfModel` (perf.md §5). Queued-ticket synth decisions (no digest)
 omit the prefill term honestly.
+
+**Cache tier — `CachePolicy` (M6e, self-tuning.md §17, decision #37).**
+Load scoring unchanged, except the BINARY warm penalty (the `×warm_penalty`
+above) is replaced by the arithmetic exactly where that arithmetic exists:
+the stay-warm cost is the congestion the request itself pays at `tps@k+1`
+(already in T) and the move cost is the full-prefill charge every non-holder
+candidate carries (already in T). The binary factor is dropped for a
+candidate ONLY when the pair is priced — digest present (prefill exists to
+charge), hot `prefill_tps` AND hot `tps@k_after` on THAT candidate, and a
+real cache relationship: the request's chain hit lands on this candidate
+(shared-prefix teams stop paying a stranger's reservation fee — defensive:
+with affinity resolving, the Router's direct-admit path normally bypasses
+scoring anyway), or the pass is a **bound-overflow spill**
+(`RouteRequest.bound_overflow`, stamped by the Router when the bound backend
+is full — the request was evicted by capacity, not contesting a
+reservation). Per-candidate gating: an unmeasured box keeps the penalty
+while its measured neighbour escapes in the same pass. Cold doctrine again:
+an empty model ⇒ `CachePolicy` scores are `LoadPolicy`'s bit-identically
+(and load's all-cold are §7.1's). The `ttft` stat deliberately stays OUT
+of the formula — TTFT differences are queue + prefill, both already terms
+of T; adding it double-counts. `test_cache_policy` pins the gating
+arithmetic; `test_tune_cache` pins the one Router-reachable divergence
+end-to-end (spill onto a foreign-held, fully measured fast box: penalized
+at `load`, admitted at `cache`).
 
 ### 7.2 Queuing (ticket kernel — shared by both llmp variants)
 
@@ -1022,14 +1045,16 @@ Limits / logging / status:
                                   0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
-  --tune off|observe|speed|load   self-tuning tier (§7.1/§5.6, decisions
-                                  #35/#36); off (default) unwires the perf
+  --tune off|observe|speed|load|cache
+                                  self-tuning tier (§7.1/§5.6, decisions
+                                  #35–#37); off (default) unwires the perf
                                   pipeline: /stats and routing byte-identical
                                   to v0.1.1; observe = collect only; speed =
                                   hot measured tps@1 replaces the speed=
                                   hint; load = predicted-throughput scoring
                                   (tps@k_after, uncached prefill, queue);
-                                  cache parse-rejects until it ships
+                                  cache = load + arithmetic replaces the
+                                  binary warm penalty where priced
   --tune-min-samples N            default 20; hot gate for measurement use
   --tune-half-life SEC            default 600; slow-EWMA half-life
   --state-file PATH               persist perf state across restarts (§5.6);

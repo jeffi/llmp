@@ -521,11 +521,17 @@ int main(int argc, char** argv) {
                                opts.tune == util::TuneLevel::Load
                                    ? &placement_src
                                    : nullptr);
+  core::CachePolicy cache_policy(affinity, opts,
+                                 opts.tune == util::TuneLevel::Cache
+                                     ? &placement_src
+                                     : nullptr);
   core::SelectionPolicy& policy =
       opts.tune == util::TuneLevel::Speed
           ? static_cast<core::SelectionPolicy&>(tuned_policy)
       : opts.tune == util::TuneLevel::Load
           ? static_cast<core::SelectionPolicy&>(load_policy)
+      : opts.tune == util::TuneLevel::Cache
+          ? static_cast<core::SelectionPolicy&>(cache_policy)
           : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
 

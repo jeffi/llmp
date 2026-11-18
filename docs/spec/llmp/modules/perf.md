@@ -1,4 +1,4 @@
-# perf — self-tuning performance model (M6a–M6c)
+# perf — self-tuning performance model (M6a–M6e)
 
 Depends on: util, json. Depended on by: app (wiring), proxy (nullable pointer
 for /stats merge). core stays dependency-free: the speed tier consumes this
@@ -12,7 +12,9 @@ Turn per-request signals the proxy already relays (upstream `timings`,
 llmp-measured TTFT/tps, llmp's own concurrency accounting) into per-backend,
 per-concurrency-bin statistics that survive restarts (M6b). From M6c the
 **speed tier** routes on hot `tps@1`; the **load tier** on `tps@k`/prefill/
-gen-tokens (llmp-spec §7.1); at the default
+gen-tokens (llmp-spec §7.1); the **cache tier** consumes the same oracle and
+replaces the binary warm penalty where those reads price the trade
+(decision #37); at the default
 `--tune=off` the module is unwired from the serving path entirely — no tap,
 no /stats section, no placement input; collection and consumption both
 require a tier.
@@ -111,4 +113,7 @@ Load tier (M6d, test_perf + test_tune_load): `gen_tokens` global gate/value,
 `prefill_tps` per-backend hot gate, snapshot root key + age-rebased
 round-trip and staleness; end-to-end the busy FLAT box keeps traffic where
 tune=speed spreads it, and the reciprocal box's collapsed tps@2 moves it
-away (mock `--load-curve`).
+away (mock `--load-curve`). Cache tier (M6e, test_cache_policy +
+test_tune_cache): penalty dropped exactly where priced (unit); end-to-end a
+capacity-evicted bound session spills onto a foreign-held fully-measured box
+at `--tune=cache` while `--tune=load` keeps it penalized.

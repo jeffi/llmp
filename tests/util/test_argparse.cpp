@@ -256,11 +256,11 @@ TEST(state_file_flags_edge_cases) {
 }
 
 TEST(tune_flag_values_and_gates) {
-  {  // every currently-valid level parses (case-insensitive, = form too)
+  {  // every tier parses (case-insensitive, = form too)
     for (auto [arg, want] : std::vector<std::pair<const char*, util::TuneLevel>>{
              {"off", util::TuneLevel::Off}, {"observe", util::TuneLevel::Observe},
              {"OBSERVE", util::TuneLevel::Observe}, {"speed", util::TuneLevel::Speed},
-             {"load", util::TuneLevel::Load}}) {
+             {"load", util::TuneLevel::Load}, {"cache", util::TuneLevel::Cache}}) {
       auto r = run({"--backend", "b=http://h:1", "--tune", arg});
       const util::Options* o = opts_of(r);
       REQUIRE(o != nullptr);
@@ -268,18 +268,12 @@ TEST(tune_flag_values_and_gates) {
       CHECK(util::validate(*o).empty());
     }
   }
-  {  // the planned tier parse-rejects with a named hint (decision #36)
-    auto r = run({"--backend", "b=http://h:1", "--tune", "cache"});
-    const std::string* e = err_of(r);
-    REQUIRE(e != nullptr);
-    CHECK_CONTAINS(*e, "planned but not available");
-    CHECK_CONTAINS(*e, "off|observe|speed|load");
-  }
   {  // garbage value
     auto r = run({"--backend", "b=http://h:1", "--tune=ultraspeed"});
     const std::string* e = err_of(r);
     REQUIRE(e != nullptr);
     CHECK_CONTAINS(*e, "invalid value for --tune");
+    CHECK_CONTAINS(*e, "off|observe|speed|load|cache");
   }
   {  // missing value must not swallow the next flag
     auto r = run({"--backend", "b=http://h:1", "--tune", "--log-json"});
@@ -312,7 +306,7 @@ TEST(state_file_requires_a_tune_tier) {
     CHECK_CONTAINS(verr, "--state-file requires --tune=observe");
   }
   {  // every non-off tier makes persistence meaningful
-    for (const char* t : {"observe", "speed", "load"}) {
+    for (const char* t : {"observe", "speed", "load", "cache"}) {
       auto r = run({"--backend", "b=http://h:1", "--tune", t,
                     "--state-file", "/tmp/s.json"});
       const util::Options* o = opts_of(r);

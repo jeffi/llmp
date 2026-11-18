@@ -45,7 +45,13 @@ class AffinityIndex {               // one lock inside (documented)
   void evict_backend(BackendId, util::TimePoint);
       // reason BackendDown; called by Router on Healthy→Unhealthy (cache is gone);
       // notices go to the same EvictSink — nothing is lost regardless of caller
-  size_t size() const { return bindings_.size(); }
+  size_t size() const {
+    // const READERS take the same leaf lock as every writer (M6e-era TSan:
+    // the /stats gauge raced unsynchronized with index()/sweep() writes —
+    // exactly the race the banner lines in test_console_output witnessed).
+    std::lock_guard<std::mutex> g(mtx_);
+    return bindings_.size();
+  }
   // for /stats:
   template <class Fn> void for_each(Fn&&) const;   // fn(const Binding&)
 
@@ -55,6 +61,8 @@ class AffinityIndex {               // one lock inside (documented)
   // calls nest it INSIDE Router::mtx_ (L3 → index lock, acyclic — the index
   // never calls into Router while holding it; llmp-spec §4.4 names L3→{L4,L6}
   // as legal nesting, and index→L4/L6 mirrors that as a leaf-relative order).
+  // Every PUBLIC method — const readers included — holds it; nothing reads
+  // the storage unlocked (mutable only so `size()`/`for_each()` can).
   friend class Router;  // core-internal wiring only (no public surface)
   using WarmClearFn = std::function<void(std::string_view session_id, BackendId)>;
   using NameFn = std::function<std::string(BackendId)>;
@@ -73,7 +81,7 @@ class AffinityIndex {               // one lock inside (documented)
   std::string name_of(BackendId id) const;
   void remove_locked(std::vector<Binding>::iterator it);
 
-  std::mutex mtx_;
+  mutable std::mutex mtx_;
   Config cfg_;
   status::StatusSink* sink_ = nullptr;
   EvictSink evict_;
@@ -86,7 +94,8 @@ class AffinityIndex {               // one lock inside (documented)
 
 template <class Fn>
 void AffinityIndex::for_each(Fn&& fn) const {
-  for (const Binding& b : bindings_) fn(b);
+  std::lock_guard<std::mutex> g(mtx_);  // fn runs UNDER the lock: it must
+  for (const Binding& b : bindings_) fn(b);  // not call back into the index
 }
 
 }  // namespace llmp::core

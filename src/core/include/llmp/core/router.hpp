@@ -39,7 +39,11 @@ struct RouteRequest { SessionKey session; const PromptDigest* digest;
                       // under L3 just before the selection loop; callers
                       // leave the default {0} ⇒ "no hit" (static policies
                       // ignore it entirely — v0.1.1 behavior unchanged).
-                      AffinityInfo affinity = {}; };
+                      AffinityInfo affinity = {};
+                      // M6e cache tier: true while the BOUND backend is full
+                      // and the spill candidates are being scored (the
+                      // request was evicted by capacity, not choosing sides).
+                      bool bound_overflow = false; };
 enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
 

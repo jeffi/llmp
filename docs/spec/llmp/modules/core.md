@@ -90,9 +90,11 @@ class AffinityIndex {               // one lock inside (documented)
   void evict_backend(BackendId, util::TimePoint);
       // reason BackendDown; called by Router on Healthy→Unhealthy (cache is gone);
       // notices go to the same EvictSink — nothing is lost regardless of caller
-  size_t size() const;
-  // for /stats:
+  size_t size() const;      // M6e fix: const READERS hold the same leaf
+  // for /stats:             // lock as writers (TSan caught the unlocked
   template <class Fn> void for_each(Fn&&) const;   // fn(const Binding&)
+      // gauge read racing index()/sweep()). fn runs UNDER the lock and
+      // must not call back into the index.
 };
 ```
 
@@ -120,9 +122,11 @@ class StaticWeightPolicy : public SelectionPolicy {
   // speed tier swaps ONLY the prior's source — one formula implementation.
   virtual double static_hint(const Backend& b) const { return b.cfg.speed; }
   // M6d shared building blocks (LoadPolicy reuses filter + warm multiplier
-  // verbatim — one source of truth for §7.1).
+  // verbatim — one source of truth for §7.1). M6e: the multiplier is virtual
+  // so the cache tier drops the BINARY penalty exactly where its arithmetic
+  // prices the stay-warm vs move trade.
   static bool candidate_ok(const Backend&, const RouteRequest&);
-  double warm_factor(const Backend&, const RouteRequest&) const;
+  virtual double warm_factor(const Backend&, const RouteRequest&) const;
 };
 // M6c speed tier: hot measured tps@1 replaces the hint; cold/declining
 // source ⇒ exact static formula. The source interface lives here so core
@@ -155,6 +159,16 @@ class LoadPolicy : public StaticWeightPolicy {
   LoadPolicy(const AffinityIndex&, const util::Options&,
              const PlacementOracle*);  // nullptr ⇒ identical to base
 };
+// M6e cache tier (llmp-spec §7.1, self-tuning.md §17): load scoring, with
+// the binary warm penalty dropped ONLY where the stay-warm vs move trade is
+// priced for this request↔candidate pair (digest + hot prefill_tps + hot
+// tps@k_after on THAT candidate + chain-hit-on-this-candidate or a bound-
+// overflow spill). Anything unpriced ⇒ §7.1 penalty verbatim (cold doctrine:
+// empty model ⇒ scores identical to LoadPolicy, bit-identical).
+class CachePolicy : public LoadPolicy {
+ public:
+  using LoadPolicy::LoadPolicy;
+};
 ```
 
 ### `<llmp/core/router.hpp>`
@@ -169,6 +183,9 @@ struct RouteRequest { SessionKey session; const PromptDigest* digest;
 struct AffinityInfo { BackendId backend = 0;  // 0 = no hit
                       size_t hit_depth = 0;   // leading checkpoints matched
                       size_t hit_bytes = 0; };  // depth → bytes (Router-stamped)
+// M6e: true while scoring the spill candidates of a BOUND backend that is
+// full (cache-tier gating; stamped by the Router, Spill branch only).
+// RouteRequest gains: bool bound_overflow = false;
 enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
 
@@ -423,6 +440,11 @@ now literally implementable.
   queued_hint·(tokens_est/tps)/slots; filters short-circuit before any
   oracle read. `test_digest`: `hit_bytes_for` depth translation (0/partial/
   full/clamped, §6.2 chain geometry).
+- `test_cache_policy` (M6e): cold model ⇒ bit-identical to LoadPolicy (the
+  penalty survives unpriced); partial pricing (tps-only, prefill-only, no
+  digest) keeps it; chain-hit-on-candidate and bound-overflow escape EXACTLY
+  the 0.25 (×4 exactness asserted); per-candidate gating in one pass (a
+  measured box escapes while its unmeasured neighbour keeps its penalty).
 
 **THREADED-ONLY WRAPPER SUITE** (blocking-wrapper and transport tests are
 threaded-only; not compiled in the poll build):
