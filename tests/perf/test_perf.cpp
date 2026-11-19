@@ -6,6 +6,8 @@
 
 #include <llmp/perf/perf.hpp>
 
+#include <cmath>
+#include <limits>
 #include <string>
 
 using namespace llmp;       // util::, json:: spelled short, perf.md §6 style
@@ -250,6 +252,55 @@ TEST(redelivery_same_instant_is_idempotent) {
   m.ingest("s", s, at(6));           // dt > 0 resumes normal folding
   CHECK_TRUE(m.tps_at("s", 1, v));   // 20 samples now
   CHECK_EQ(v, 40.0);                 // α=0 kept the constant intact
+}
+
+// Hardening pass: an adversarial/broken upstream cannot poison an EWMA with
+// ±inf/NaN (the blend makes inf permanent: inf + α(finite − inf) = NaN, and
+// NaN is sticky under every alpha — the hot gate would stay lit forever).
+// The parser already rejects out-of-range literals (parse.cpp: isinf ⇒ fail)
+// and dump writes null — what remains are ARITHMETIC paths inside the model.
+TEST(nonfinite_samples_cannot_poison) {
+  PerfModel::Config c;
+  c.min_samples = 3;
+  PerfModel m(c);
+  double v = 0.0;
+  // tps = +inf passes the ingest `> 0` gate and dies at the update boundary;
+  // tps = NaN never passes `> 0`. Neither may COUNT toward the hot gate.
+  m.ingest("s", decode_ks(HUGE_VAL, 100, 1, 1), at(0));
+  m.ingest("s", decode_ks(std::nan(""), 100, 1, 1), at(1));
+  CHECK_FALSE(m.tps_at("s", 1, v));  // 0 accepted samples — not 2
+  for (int i = 0; i < 3; ++i) m.ingest("s", decode_ks(50.0, 100, 1, 1), at(2 + i));
+  CHECK_TRUE(m.tps_at("s", 1, v));
+  CHECK_EQ(v, 50.0);  // the truth survives; no NaN shadow
+  // prompt_ms = 1e-323 ⇒ ms/1000 UNDERFLOWS to exactly 0.0 (both inputs are
+  // parse-legal finite doubles): the divide must not happen at all (UBSan
+  // float-divide-by-zero), and the bin must stay cold.
+  Sample bad = decode_ks(50.0, 0, 1, 1);  // tokens 0: keeps gen-stats clean
+  bad.prompt_n = int64_t{4000000000000000000};
+  bad.prompt_ms = 1e-323;
+  for (int i = 0; i < 4; ++i) m.ingest("p", bad, at(10 + i));
+  CHECK_FALSE(m.prefill_tps("p", v));
+  // prompt_ms = 1e-320 ⇒ /1000 gives a subnormal ≠ 0; the quotient overflows
+  // to +inf — the update gate is the backstop, prefill stays cold.
+  bad.prompt_ms = 1e-320;
+  for (int i = 0; i < 4; ++i) m.ingest("q", bad, at(20 + i));
+  CHECK_FALSE(m.prefill_tps("q", v));
+  // load_json seed path: the PARSER cannot produce inf, but json::Value can
+  // be CONSTRUCTED with it (hand-built doc / future parser change) — the
+  // seed refuses non-finite values and adopts nothing.
+  json::Value doc = json::Value::object();
+  json::Value backends = json::Value::object();
+  json::Value be = json::Value::object();
+  be["age_s"] = json::Value(0.0);
+  json::Value pre = json::Value::object();
+  pre["tps"] = json::Value(std::numeric_limits<double>::infinity());
+  pre["samples"] = json::Value(int64_t{10});
+  be["prefill"] = std::move(pre);
+  backends["evil"] = std::move(be);
+  doc["backends"] = std::move(backends);
+  PerfModel m2(c);
+  CHECK_FALSE(m2.load_json(doc, at(0), days(1)));  // zero stats adopted
+  CHECK_FALSE(m2.prefill_tps("evil", v));
 }
 
 TEST_MAIN()

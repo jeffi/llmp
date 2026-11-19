@@ -405,9 +405,14 @@ class StateStore {
     for (const auto& e : arr.elems()) {
       util::Hash2 full{};
       std::vector<util::Hash2> chain;
+      // Chain cap: our writer emits ≤ 64 (#28 cost cap); 4096 is 64× headroom
+      // for a future cap raise. A bigger array means a tampered/corrupt file —
+      // drop the row, never copy megabytes into checkpoints_ (1:1 map fan-out).
+      constexpr size_t kMaxChain = 4096;
       bool good = e.is_object() && !e.at("session").as_string().empty() &&
                   id_for_backend(e.at("backend").as_string()) != 0 &&
-                  hash_unhex(e.at("full").as_string(), full);
+                  hash_unhex(e.at("full").as_string(), full) &&
+                  e.at("chain").elems().size() <= kMaxChain;
       if (good) {
         for (const auto& c : e.at("chain").elems()) {
           util::Hash2 h{};

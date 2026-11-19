@@ -96,6 +96,13 @@ add_library(testkit INTERFACE)
 target_include_directories(testkit INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/testkit")
 target_link_libraries(testkit INTERFACE Threads::Threads)
 
+# Hardened sanitizer gates (hardening pass): Apple clang's UBSan runtime
+# defaults to halt_on_error=0 — a runtime error PRINTS a banner and the test
+# still exits 0 (ctest hides passing-test output, so latent UB is invisible).
+# Make any UBSan report FAIL, with a stack trace, in every build (the var is
+# inert where no sanitizer runtime is linked; harmless under TSan).
+set(llmp_san_env "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
 foreach(mod util json status http core llamacpp proxy perf)
   file(GLOB mod_tests CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/${mod}/test_*.cpp")
@@ -110,7 +117,7 @@ foreach(mod util json status http core llamacpp proxy perf)
       set(labels "${labels};concurrency")
     endif()
     set_tests_properties(${tname} PROPERTIES
-      ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}"
+      ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK};${llmp_san_env}"
       LABELS "${labels}")
   endforeach()
 endforeach()
@@ -125,7 +132,8 @@ foreach(tsrc ${integ_tests})
   llmp_warnings(${tname})
   add_test(NAME ${tname} COMMAND ${tname})
   set_tests_properties(${tname} PROPERTIES
-    ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}" LABELS "integration")
+    ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK};${llmp_san_env}"
+    LABELS "integration")
 endforeach()
 
 # test_acquire_wrapper uses real threads (L8 ticket waits + foreign releases)

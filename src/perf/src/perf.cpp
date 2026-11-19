@@ -46,6 +46,11 @@ json::Value array_of(const std::vector<json::Value>& elems) {
 PerfModel::PerfModel(Config cfg) : cfg_(cfg) {}
 
 void PerfModel::Ewma::update(double v, util::TimePoint now, const Config& c) {
+  // Finiteness at the boundary (hardening pass): a non-finite v would poison
+  // the blend forever (inf − inf = NaN, and NaN is sticky under any alpha).
+  // Rejecting the sample WITHOUT counting it keeps the hot gate honest —
+  // garbage can never make a bin trustworthy.
+  if (!std::isfinite(v)) return;
   if (samples == 0) {
     slow = v;
     fast = v;
@@ -82,9 +87,15 @@ void PerfModel::ingest(const std::string& backend, const Sample& s,
     const int k = std::clamp(b, 1, cfg_.max_bins);
     st.bp.tps_by_k[static_cast<size_t>(k)].update(s.tps, now, cfg_);
   }
-  if (s.prompt_n > 0 && s.prompt_ms > 0.0)
-    st.bp.prefill.update(static_cast<double>(s.prompt_n) / (s.prompt_ms / 1000.0),
-                         now, cfg_);
+  if (s.prompt_n > 0 && s.prompt_ms > 0.0) {
+    // prompt_ms is parse-guarded finite+>0 — but ms/1000 can still UNDERFLOW
+    // to 0.0 (upstream sending prompt_ms ≈ 1e-320), which would float-divide
+    // by zero (UBSan float-divide-by-zero) and poison the EWMA with inf.
+    // Guard the denominator; the update() finiteness gate is the backstop.
+    const double sec = s.prompt_ms / 1000.0;
+    if (sec > 0.0)
+      st.bp.prefill.update(static_cast<double>(s.prompt_n) / sec, now, cfg_);
+  }
   if (s.prompt_n >= 0 && s.cache_n >= 0) {
     const double sum = static_cast<double>(s.prompt_n) + static_cast<double>(s.cache_n);
     if (sum > 0.0)
@@ -197,9 +208,9 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
   // `config`; carries its own age_s for the M6b round-trip (self-contained —
   // the backends entries' ages say nothing about it).
   {
-    json::Value g = ewma_json(gen_tokens_, "tokens", cfg_.min_samples);
-    g["age_s"] = json::Value(round2(age_seconds(gen_tokens_.last, now)));
-    root["gen_tokens"] = std::move(g);
+    json::Value gen = ewma_json(gen_tokens_, "tokens", cfg_.min_samples);
+    gen["age_s"] = json::Value(round2(age_seconds(gen_tokens_.last, now)));
+    root["gen_tokens"] = std::move(gen);
   }
   json::Value cfg = json::Value::object();
   cfg["half_life_s"] = json::Value(cfg_.half_life_s);
@@ -227,6 +238,7 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
     if (!n.is_int() || !val.is_number()) return;
     const int64_t raw = n.as_int(0);
     if (raw <= 0) return;
+    if (!std::isfinite(val.as_double())) return;  // parse already rejects
     const auto kept = static_cast<uint64_t>(static_cast<double>(raw) * discount);
     if (kept == 0) return;
     e.slow = val.as_double();

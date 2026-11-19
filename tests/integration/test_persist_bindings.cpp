@@ -99,6 +99,61 @@ std::string is_hex32(const std::string& s) {
   return "";
 }
 
+std::string hex32(char fill) { return std::string(32, fill); }  // any hex char
+
+// TEST C pins (hardening pass): a hand-edited/corrupt/tampered state file can
+// NEVER abort boot or poison the index — every malformed bindings row is
+// DROPPED, good rows still restore. Covers: empty session, unknown backend,
+// bad full hex, empty chain, non-array chain, non-string chain element,
+// non-object element, and a chain past the reload cap (4097 entries — the
+// writer's own cap is 64 (#28), so this is a tamper, not a future format).
+// Accepted leniencies pinned too: UPPERCASE hex, missing age_s ⇒ fresh.
+TEST(persist_bindings_corrupt_rows_are_dropped_not_fatal) {
+  Fleet f;
+  TempPath state("bindings-corrupt");
+  {  // hand the next boot a hostile doc: valid skeleton, rotten rows
+    std::string big_chain;
+    for (int i = 0; i < 4097; ++i)
+      big_chain += (i ? "," : "") + std::string("\"") + hex32('a') + "\"";
+    const std::string doc =
+        R"({"ver":1,"backends":{},"bindings":[)"
+        R"({"session":"p1","backend":"alpha","full":")" + hex32('1') +
+        R"(","chain":[")" + hex32('2') + R"("],"age_s":0.5},)"
+        R"({"session":"","backend":"alpha","full":")" + hex32('1') +
+        R"(","chain":[")" + hex32('2') + R"("],"age_s":0},)"
+        R"({"session":"p2","backend":"ghost","full":")" + hex32('1') +
+        R"(","chain":[")" + hex32('2') + R"("],"age_s":0},)"
+        R"({"session":"p3","backend":"beta","full":"zz","chain":[")" +
+        hex32('2') + R"("],"age_s":0},)"
+        R"({"session":"p4","backend":"beta","full":")" + hex32('1') +
+        R"(","chain":[],"age_s":0},)"
+        R"({"session":"p5","backend":"beta","full":"1234567890ABCDEF1234567890ABCDEF",)"
+        R"("chain":[")" + hex32('2') + R"("],"age_s":0},)"
+        R"({"session":"p6","backend":"beta","full":")" + hex32('1') +
+        R"(","chain":[")" + hex32('2') + R"(",7],"age_s":0},)"
+        R"({"session":"p7","backend":"beta","full":")" + hex32('1') +
+        R"(","chain":"nope","age_s":0},)"
+        R"("junk",)"
+        R"({"session":"p8","backend":"beta","full":")" + hex32('1') +
+        R"(","chain":[")" + hex32('2') + R"("]},)"
+        R"({"session":"p9","backend":"beta","full":")" + hex32('1') +
+        R"(","chain":[)" + big_chain + R"(],"age_s":0}]})";
+    std::ofstream out(state.path(), std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    out << doc;
+    REQUIRE(out.good());
+  }
+  {
+    const std::unique_ptr<LmpProc> b = f.boot(60, 60, state.path(), true, {});
+    // 3 survive (p1, p5 uppercase, p8 age-lenient); 8 rot rows dropped.
+    CHECK_EQ_MSG(bindings_of(b->port()), 3,
+                 ("corrupt rows must degrade per-row:\n" + b->log_contents())
+                     .c_str());
+    CHECK_CONTAINS(b->log_contents(), "bindings restored 3, dropped 8");
+    CHECK_EQ(b->terminate(), 0);
+  }
+}
+
 }  // namespace
 
 TEST(persist_bindings_restart_replays_binding) {
