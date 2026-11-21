@@ -74,14 +74,36 @@ TEST(perf_observations_end_to_end) {
   RawConn r1, r2, r3;
   REQUIRE(r1.connect(llmp->port()) && r2.connect(llmp->port()) &&
           r3.connect(llmp->port()));
+  // k-attribution serializer: the proxy's LEASE RELEASE trails the final
+  // response byte by microseconds (handler unwind). macOS loopback never
+  // re-admits inside that tail; Linux does, and the honest k-admit reading
+  // of the next request is then 2 — pushing one sample out of the k=1 bin
+  // this test pins. Gate each next request on the router's own active count.
+  const auto settle = [&] {
+    std::string seen;  // context-on-failure (test_console_output doctrine)
+    const auto idle = [&] {
+      const Value st = stats(llmp->port());
+      seen = llmp::json::dump(st);
+      for (const Value& b : st.at("backends").elems())
+        if (b.at("name").as_string() == "solo")
+          return b.at("active").as_int(-1) == 0;
+      return false;  // backend row missing ⇒ keep polling
+    };
+    REQUIRE_MSG(wait_until(idle, latency(5000)),
+                "lease never released; last /stats: " + seen +
+                    "\n" + llmp->log_contents());
+  };
   // r1: cold buffered turn. r2: SAME prompt buffered → full LCP hit.
   // r3: different prompt, streamed.
   REQUIRE(r1.post("/v1/chat/completions", body("perf probe alpha turn", false)));
   REQUIRE(r1.await_complete(latency(30000)));
+  settle();
   REQUIRE(r2.post("/v1/chat/completions", body("perf probe alpha turn", false)));
   REQUIRE(r2.await_complete(latency(30000)));
+  settle();
   REQUIRE(r3.post("/v1/chat/completions", body("perf probe beta turn", true)));
   REQUIRE(r3.await_complete(latency(30000)));
+  settle();
 
   // ---- /stats["perf"] while state is warm (before shutdown) ----
   {

@@ -299,6 +299,11 @@ TEST(failure_topology_kill_during_queue_wait) {
   // linger past the timeout budget (+ slack).
   REQUIRE_MSG(c2.await_head(latency(20000)),
               "c2 never rejected:\n" + llmp->log_contents());
+  // await_head only guarantees the HEAD; on Linux loopback the 429 body can
+  // ride a second segment (macOS coalesces them). Complete the framing before
+  // touching body() or the JSON parse races the arrival.
+  REQUIRE_MSG(c2.await_complete(latency(5000)),
+              "429 framing never completed");
   const long long elapsed_ms = static_cast<long long>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - t_kill)

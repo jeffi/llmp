@@ -1,6 +1,8 @@
 #pragma once
 // Shared helpers for tests/http (testkit extension, NOT a test itself).
 // Loopback only (00-infra §2), timing only through test::latency (§4).
+#include <llmp/test/send_nosignal.hpp>
+
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/resource.h>
@@ -115,7 +117,8 @@ class RawConn {
   bool send(std::string_view data) {
     std::size_t done = 0;
     while (done < data.size()) {
-      const ssize_t n = ::send(fd_, data.data() + done, data.size() - done, 0);
+      const ssize_t n = ::send(fd_, data.data() + done, data.size() - done,
+                               LLMP_SEND_NOSIGNAL);
       if (n > 0) {
         done += static_cast<std::size_t>(n);
         continue;

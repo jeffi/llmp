@@ -1,5 +1,6 @@
 // llmp::http::Client over loopback (http.md §4 test_client_basic/_stream/_probe).
 #include <llmp/test/test.hpp>
+#include <llmp/test/send_nosignal.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -132,9 +133,11 @@ class RawUpstream {
         std::lock_guard<std::mutex> lock(mtx_);
         lines_.push_back(request_line);
       }
-      if (hold_ && !reply_.empty()) (void)::send(c, reply_.data(), reply_.size(), 0);
+      if (hold_ && !reply_.empty())
+        (void)::send(c, reply_.data(), reply_.size(), LLMP_SEND_NOSIGNAL);
       if (!hold_) {
-        if (!reply_.empty()) (void)::send(c, reply_.data(), reply_.size(), 0);
+        if (!reply_.empty())
+          (void)::send(c, reply_.data(), reply_.size(), LLMP_SEND_NOSIGNAL);
         ::close(c);
       } else {
         std::lock_guard<std::mutex> lock(mtx_);

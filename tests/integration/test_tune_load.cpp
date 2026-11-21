@@ -41,15 +41,44 @@ std::string body(const std::string& content, bool stream) {
          content + "\"}],\"stream\":" + (stream ? "true" : "false") + "}";
 }
 
+int total_active(uint16_t port) {
+  const Value st = stats(port);
+  int n = 0;
+  for (const Value& b : st.at("backends").elems())
+    n += static_cast<int>(b.at("active").as_int(0));
+  return n;
+}
+
 // One request to completion; returns the X-LLMP-Backend placement decision.
-// Streamed bodies are fully drained (no abort noise).
+// Streamed bodies are fully drained (no abort noise). Blocks until the ROUTER
+// count returns to its PRE-chat value: lease release trails the last response
+// byte by microseconds, and Linux loopback re-admits inside that tail — the
+// next sample would honestly land in the k+1 bin and skew the k-bin hot
+// choreography this file pins (see test_perf_observations). Waiting for the
+// PRE-chat count (not 0) keeps the busy-phase probes, which legitimately ride
+// a parked stream's slot, working too.
 std::string chat(uint16_t port, const std::string& prompt, bool stream = false) {
   RawConn c;
   REQUIRE_MSG(c.connect(port), "client connect failed");
+  const int base = total_active(port);
   REQUIRE(c.post("/v1/chat/completions", body(prompt, stream)));
   REQUIRE_MSG(c.await_complete(latency(30000)), "request did not complete");
   REQUIRE_MSG(c.status() == 200, "chat not 200");
-  return c.header("X-LLMP-Backend");
+  const std::string backend = c.header("X-LLMP-Backend");
+  std::string seen;  // context-on-failure (test_console_output doctrine)
+  REQUIRE_MSG(wait_until(
+                  [&] {
+                    const Value st = stats(port);
+                    seen = llmp::json::dump(st);
+                    int n = 0;
+                    for (const Value& b : st.at("backends").elems())
+                      n += static_cast<int>(b.at("active").as_int(0));
+                    return n == base;
+                  },
+                  latency(5000)),
+              "router never returned to pre-chat load (" + std::to_string(base) +
+                  "); last /stats: " + seen);
+  return backend;
 }
 
 int active_of(uint16_t port, const std::string& be) {

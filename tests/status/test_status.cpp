@@ -38,8 +38,11 @@ class StderrCapture {
  public:
   StderrCapture() {
     static int counter = 0;
+    // getpid(): concurrent instances of the same binary reset the static
+    // counter — shared paths let O_TRUNC eat each other's captures.
     path_ = (std::filesystem::temp_directory_path() /
-             ("llmp-status-cap-" + std::to_string(counter++) + ".log"))
+             ("llmp-status-cap-" + std::to_string(::getpid()) + "-" +
+              std::to_string(counter++) + ".log"))
                 .string();
     const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;

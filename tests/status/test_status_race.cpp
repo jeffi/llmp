@@ -44,8 +44,13 @@ class StderrCapture {  // dup2 fd 2 → temp file (see test_status.cpp)
  public:
   StderrCapture() {
     static int counter = 0;
+    // getpid(): ctest (and stress loops) can run instances of the SAME binary
+    // concurrently, and static counters reset per process — without the pid
+    // two processes share the path and O_TRUNC eats each other's captures
+    // (Linux -j8 TSan flake: 0 lines where 3 were emitted).
     path_ = (std::filesystem::temp_directory_path() /
-             ("llmp-status-race-" + std::to_string(counter++) + ".log"))
+             ("llmp-status-race-" + std::to_string(::getpid()) + "-" +
+              std::to_string(counter++) + ".log"))
                 .string();
     const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -193,7 +198,11 @@ TEST(test_fuzz_event_storm) {
   constexpr int K = 100000;
 
   std::thread watchdog([&] {
-    for (int i = 0; i < 150 && !done.load(); ++i)  // 7.5 s watchdog
+    // Slack-scaled hard-hang net (same LLMP_TEST_SLACK doctrine as every
+    // time gate): the 100k-event storm is fast on an idle box but shares
+    // cores with TSan slowdown and parallel ctest load.
+    const int slices = static_cast<int>(llmp::test::latency(7500).count()) / 50;
+    for (int i = 0; i < slices && !done.load(); ++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (!done.load()) {
       std::fprintf(stderr, "FUZZ WATCHDOG FIRED\n");

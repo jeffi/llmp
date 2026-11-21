@@ -38,14 +38,30 @@ std::string body(const std::string& content) {
          content + "\"}],\"stream\":false}";
 }
 
-// One buffered chat; returns the X-LLMP-Backend placement decision.
+// One buffered chat; returns the X-LLMP-Backend placement decision. Blocks
+// until the ROUTER is idle too: lease release trails the last response byte
+// by microseconds, and Linux loopback will re-admit inside that tail — the
+// next sample would then honestly land in the k=2 bin and skew the k=1
+// hot-gate/flip choreography this file pins (see test_perf_observations).
 std::string chat(uint16_t port, const std::string& prompt) {
   RawConn c;
   REQUIRE_MSG(c.connect(port), "client connect failed");
   REQUIRE(c.post("/v1/chat/completions", body(prompt)));
   REQUIRE_MSG(c.await_complete(latency(30000)), "request did not complete");
   REQUIRE_MSG(c.status() == 200, "chat not 200");
-  return c.header("X-LLMP-Backend");
+  const std::string backend = c.header("X-LLMP-Backend");
+  std::string seen;  // context-on-failure (test_console_output doctrine)
+  REQUIRE_MSG(wait_until(
+                  [&] {
+                    const Value st = stats(port);
+                    seen = llmp::json::dump(st);
+                    for (const Value& b : st.at("backends").elems())
+                      if (b.at("active").as_int(-1) != 0) return false;
+                    return true;
+                  },
+                  latency(5000)),
+              "router never went idle after chat; last /stats: " + seen);
+  return backend;
 }
 
 // The k=1 bin exists, is hot, and carries >= min_samples.

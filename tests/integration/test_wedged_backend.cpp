@@ -275,6 +275,12 @@ TEST(wedged_stats_gauges_move_and_return_to_zero) {
   release_held(*alpha_ctrl, 1);
   CHECK_TRUE(r3.await_complete(latency(15000)));
   CHECK_TRUE(r3.body().find("[DONE]") != std::string::npos);
+  // Park gate BEFORE release (test_wedged_backend pattern, and the class
+  // that deadlocks prefix-affinity when released): r2 must be parked on
+  // charlie (held==1), or this release would match zero tickets.
+  REQUIRE_MSG(wait_until([&] { return state_int(*charlie_ctrl, "held_requests") == 1; },
+                          latency(8000)),
+              "r2 never parked on charlie");
   release_held(*charlie_ctrl, 1);
   CHECK_TRUE(r2.await_complete(latency(15000)));
   CHECK_TRUE(r2.body().find("[DONE]") != std::string::npos);

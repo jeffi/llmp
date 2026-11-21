@@ -11,6 +11,8 @@
 // open, never REQUIRE — use the Cleanup RAII (kill mocks → shut env → join
 // threads) so a failure can neither orphan children nor unwind past joinable
 // std::threads.
+#include <llmp/test/send_nosignal.hpp>
+
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -90,23 +92,28 @@ class ProxyEnv {
     router_ = std::make_unique<core::Router>(*registry_, *affinity_, *policy_, opts_,
                                              &status_, nullptr);
     // The app wires gauge providers for §5.3's gauge-owned fields; the
-    // harness mirrors that wiring: the pull SUPPLIES the backend rows (the
-    // event mirror then merges health on top) and the queue/bindings gauges.
-    status_.set_pull_gauges([reg = registry_.get(), rt = router_.get(),
-                             af = affinity_.get()](status::StatusModel::Snapshot& s) {
-      for (const auto* be : reg->all()) {
-        status::StatusModel::BackendSnap* bs = nullptr;
-        for (auto& b : s.backends)
-          if (b.name == be->cfg.name) bs = &b;
-        if (!bs) {
+    // harness mirrors that wiring EXACTLY (main.cpp): the L3-guarded
+    // Router::snapshot SUPPLIES the backend rows (the event mirror then
+    // merges health on top). Never reach into Backend fields here — reading
+    // active/warm_holder unguarded races the admit/release writers under
+    // L3 (Linux TSan caught precisely that in a raw reg->all() version).
+    status_.set_pull_gauges([rt = router_.get(), af = affinity_.get()](
+                                status::StatusModel::Snapshot& s) {
+      for (const auto& b : rt->snapshot(util::now())) {
+        status::StatusModel::BackendSnap* row = nullptr;
+        for (auto& e : s.backends)
+          if (e.name == b.cfg.name) row = &e;
+        if (!row) {
           s.backends.emplace_back();
-          bs = &s.backends.back();
-          bs->name = be->cfg.name;
+          row = &s.backends.back();
+          row->name = b.cfg.name;
         }
-        bs->url = "http://" + be->cfg.host + ":" + std::to_string(be->cfg.port);
-        bs->slots = be->cfg.slots;
-        bs->active = be->active;
-        if (be->warm_holder) bs->warm_holder = *be->warm_holder;
+        row->url = "http://" + b.cfg.host + ":" + std::to_string(b.cfg.port);
+        row->slots = b.cfg.slots;
+        row->active = b.active;
+        row->queued = b.queued;
+        row->oldest_lease_age_s = b.oldest_lease_age_s;
+        if (!b.warm_holder.empty()) row->warm_holder = b.warm_holder;
       }
       s.queue_depth = rt->queued_total();
       s.bindings_total = static_cast<int>(af->size());
@@ -431,7 +438,7 @@ inline bool raw_send_then_close(uint16_t port, std::string_view request, int hol
   const char* p = request.data();
   size_t left = request.size();
   while (left > 0) {
-    const ssize_t w = ::send(fd, p, left, 0);
+    const ssize_t w = ::send(fd, p, left, LLMP_SEND_NOSIGNAL);
     if (w <= 0) {
       ::close(fd);
       return false;
@@ -518,7 +525,8 @@ inline std::string raw_request(uint16_t port, std::string_view request, int idle
   }
   size_t sent = 0;
   while (sent < request.size()) {
-    const ssize_t n = ::send(fd, request.data() + sent, request.size() - sent, 0);
+    const ssize_t n =
+        ::send(fd, request.data() + sent, request.size() - sent, LLMP_SEND_NOSIGNAL);
     if (n <= 0) break;
     sent += static_cast<size_t>(n);
   }
