@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
 # llmp CI (00-infra.md §5). The local macOS run is the gating path;
-# Ubuntu (--gcc / --docker) is best-effort until a Linux host exists
-# (llmp README decision #19c).
+# Ubuntu (--gcc / --docker) runs on GitHub Actions (ubuntu-24.04 runners
+# satisfy the decision #19c Linux host; --docker reproduces it locally).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-RUN_GCC=0 RUN_DOCKER=0 RUN_TSAN=0
+RUN_GCC=0 RUN_DOCKER=0 RUN_TSAN=0 RUN_SWEEP=1
 for a in "$@"; do
   case "$a" in
     --gcc) RUN_GCC=1 ;;
     --docker) RUN_DOCKER=1; RUN_GCC=1 ;;
     --tsan) RUN_TSAN=1 ;;
-    -h|--help) echo "usage: scripts/ci.sh [--gcc] [--docker] [--tsan]"; exit 0 ;;
+    --skip-sweep) RUN_SWEEP=0 ;;
+    -h|--help) echo "usage: scripts/ci.sh [--gcc] [--docker] [--tsan] [--skip-sweep]"; exit 0 ;;
     *) echo "unknown arg: $a" >&2; exit 2 ;;
   esac
 done
 
 if [[ $RUN_DOCKER == 1 ]]; then
   exec docker run --rm -v "$PWD":/src -w /src ubuntu:24.04 bash -c \
-    'apt-get update -qq && apt-get install -y -qq build-essential cmake ninja-build >/dev/null && scripts/ci.sh --gcc'
+    'apt-get update -qq && apt-get install -y -qq build-essential cmake ninja-build >/dev/null && scripts/ci.sh --gcc --skip-sweep'
 fi
 
 run_preset() {
@@ -56,11 +57,11 @@ if [[ $RUN_TSAN == 1 ]]; then
   fi
 fi
 
-# GCC portability sweep (M1 "clang & gcc" gate support). Self-skips when no
-# real g++ is present, so it is safe to always run; when a real GCC IS present
-# it gates on clang-vs-gcc divergence. Non-substitute for Ubuntu gcc-13
-# build+run (--docker, when a host exists).
-if [[ $RUN_DOCKER == 0 ]]; then
+# GCC portability sweep (M1 "clang & gcc" gate support). macOS-local early
+# warning: self-skips when no real g++ is present, and relies on
+# build/mac-debug-asan/generated (always configured by the paths above), so
+# Linux CI hosts pass --skip-sweep — they gate on a real Ubuntu GCC build.
+if [[ $RUN_SWEEP == 1 ]]; then
   echo "==> gcc portability sweep"
   scripts/gcc-portability.sh
 fi

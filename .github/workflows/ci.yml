@@ -1,0 +1,28 @@
+# CI gate (00-infra.md §5). Everything runs through scripts/ci.sh so local
+# and CI runs stay identical; the ubuntu job provides the Linux host that
+# decision #19c was waiting on.
+name: ci
+
+on:
+  push:
+    branches: [main, v0.2.0]
+  pull_request:
+
+jobs:
+  macos:
+    name: macOS gate (ASan/UBSan + TSan + GCC portability)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: scripts/ci.sh --tsan
+        run: scripts/ci.sh --tsan
+
+  ubuntu:
+    name: Ubuntu GCC host (ASan/UBSan build + ctest)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Runner is Ubuntu 24.04 with g++-13, cmake and ninja preinstalled —
+      # same image as scripts/ci.sh --docker, without the nested container.
+      - name: scripts/ci.sh --gcc
+        run: scripts/ci.sh --gcc --skip-sweep
