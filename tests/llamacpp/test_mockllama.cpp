@@ -225,6 +225,23 @@ TEST(mockllama_slots_endpoint_and_erase) {
   int status = 0;
   post_json(c, "/v1/chat/completions", chat_body("abc", false), &status);
   CHECK_EQ(status, 200);
+  // Gate on the SETTLED slot, not the response arrival: handle_generate
+  // commits slot bookkeeping (finish_slot) AFTER flushing the completion —
+  // the same commit-after-response ordering as llama.cpp — so a bare GET
+  // racing a descheduled completion handler reads state=processing with
+  // n_*=0 (observed: Ubuntu run 46167980018, this exact CHECK block).
+  // "idle" implies the counters: finish_slot writes them and clears busy
+  // under one slots_mtx hold, so settling to idle subsumes the value
+  // preconditions below. Budget is latency()-scaled like every real-time
+  // gate (00-infra §4); it never binds on a host keeping up (settle lands
+  // within one scheduling quantum).
+  REQUIRE_MSG(llmp::test::wait_until(
+                  [&] {
+                    return std::string(get_json(c, "/slots").at(0).at("state").as_string()) ==
+                           "idle";
+                  },
+                  llmp::test::latency(2000)),
+              "slot never settled to idle after the completion");
   json::Value slots = get_json(c, "/slots");
   REQUIRE_MSG(slots.size() == std::size_t{1}, "REQUIRE_EQ mismatch");
   CHECK_EQ(slots.at(0).at("n_prompt").as_int(), 9);  // "user\nabc\n"
