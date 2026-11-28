@@ -285,11 +285,17 @@ TEST(mockllama_chat_stream_pacing) {
   CHECK_EQ(last->at("usage").at("completion_tokens").as_int(), 10);
   CHECK(last->at("timing_ms").has("prompt_eval_ms"));  // §2 field in response
 
-  // pacing ≈ 10 tokens / 40 tok/s = 250 ms, both bounds with latency slack
+  // pacing ≈ 10 tokens / 40 tok/s = 250 ms. The LOWER bound keeps the
+  // fixed expectation — it proves pacing was honored on hosts fast enough
+  // for the window to bind. The UPPER bound is a slack-scaled budget
+  // (issue #2): the backend's absolute pacing sleep can only overshoot by
+  // scheduling delay, so a fixed expected+latency(150) measures host
+  // capacity, not mockllama — 2-core shared runners legitimately outran it
+  // even at slack 8. At slack 1 the bound is byte-identical to the old one.
   const auto expected = std::chrono::milliseconds(250);
   const auto tol = llmp::test::latency(150);
   CHECK(elapsed >= expected - tol);
-  CHECK(elapsed <= expected + tol);
+  CHECK(elapsed <= llmp::test::latency(400));
   CHECK_EQ(m.terminate(), 0);
 }
 
@@ -308,7 +314,11 @@ TEST(mockllama_first_token_delay) {
   const auto expected = std::chrono::milliseconds(300);
   const auto tol = llmp::test::latency(150);
   CHECK(elapsed >= expected - tol);
-  CHECK(elapsed <= expected + tol);
+  // Upper bound slack-scaled for the same reason as mockllama_chat_stream_
+  // pacing (issue #2): --first-token-delay is an absolute 300 ms sleep and
+  // elapsed includes client-side connect/setup, which starves hardest on
+  // shared runners. 300 + 150 = 450 nominal, ×host slack; identical at 1.
+  CHECK(elapsed <= llmp::test::latency(450));
   CHECK_EQ(m.terminate(), 0);
 }
 

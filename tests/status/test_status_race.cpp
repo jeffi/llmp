@@ -1,7 +1,8 @@
 // status module — concurrency stress suite (name matches the CMake
-// `concurrency` label → also runs under scripts/ci.sh --tsan, 10 s watchdog
-// per ctest test). Companions: test_status_thread.cpp (view-thread +
-// snapshot/emit deadlock regression).
+// `concurrency` label → also runs under scripts/ci.sh --tsan, where the
+// per-test ctest cap is slack-derived — the in-test nets are progress
+// stalls, not fixed wall-clock). Companions: test_status_thread.cpp
+// (view-thread + snapshot/emit deadlock regression).
 //
 //  - test_blocking_view_no_stall: test double sleeping 2 s in render (a
 //    wedged/flow-controlled stderr, status.md §2) must not stall emit()
@@ -195,18 +196,34 @@ TEST(test_fuzz_event_storm) {
   StatusModel m;
   std::atomic<bool> done{false};
   std::atomic<uint64_t> drained{0};
+  std::atomic<uint64_t> progress{0};  // emit+drain liveness signal (watchdog)
   constexpr int K = 100000;
 
+  // Progress event counter feeding the hang net (issue #2 rework): the
+  // watchdog measures STALLS, not wall-clock. A wall-clock budget on a
+  // fixed-work storm is a machine-capacity measurement dressed up as a
+  // liveness check — on 2-core shared runners under ASan/TSan and parallel
+  // ctest load the 100k-event storm legitimately outlasted any fixed
+  // budget (observed: fired ~10 s in at the silent-slack-1 effective
+  // 7.5 s). A wedge stops event progress immediately, so a zero-progress
+  // window of latency(7500) catches deadlocks as sharply as before while
+  // staying silent for slow-but-live hosts; ctest --timeout stays the
+  // backstop for the corner case of wedging AFTER done was set.
   std::thread watchdog([&] {
-    // Slack-scaled hard-hang net (same LLMP_TEST_SLACK doctrine as every
-    // time gate): the 100k-event storm is fast on an idle box but shares
-    // cores with TSan slowdown and parallel ctest load.
-    const int slices = static_cast<int>(llmp::test::latency(7500).count()) / 50;
-    for (int i = 0; i < slices && !done.load(); ++i)
+    const int stall_limit =
+        static_cast<int>(llmp::test::latency(7500).count()) / 50;
+    uint64_t last = progress.load();
+    int stalled = 0;
+    while (!done.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if (!done.load()) {
-      std::fprintf(stderr, "FUZZ WATCHDOG FIRED\n");
-      ::_exit(97);
+      const uint64_t seen = progress.load();
+      if (seen != last) {
+        last = seen;
+        stalled = 0;
+      } else if (++stalled >= stall_limit) {
+        std::fprintf(stderr, "FUZZ WATCHDOG FIRED\n");
+        ::_exit(97);
+      }
     }
   });
 
@@ -227,6 +244,7 @@ TEST(test_fuzz_event_storm) {
         case 7: m.emit(EvSessionBound{sess, be, "spill"}); break;
         default: m.emit(EvSessionEvicted{sess, be, "backend_down"}); break;
       }
+      progress.fetch_add(1, std::memory_order_relaxed);
     }
   });
   std::thread peeker([&] {
@@ -247,6 +265,7 @@ TEST(test_fuzz_event_storm) {
       if (!evs.empty()) {
         cur = evs.back().seq;
         drained.fetch_add(evs.size());
+        progress.fetch_add(evs.size(), std::memory_order_relaxed);
       } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
