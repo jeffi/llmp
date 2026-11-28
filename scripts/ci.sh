@@ -48,14 +48,20 @@ if [[ $RUN_TSAN == 1 ]]; then
   echo "==> tsan build ${preset}"
   cmake --preset "${preset}"
   cmake --build --preset "${preset}" --parallel
-  # concurrency-labeled suites only, 10 s deadlock watchdog per test
+  # concurrency-labeled suites only. Per-test cap is slack-derived, NOT a
+  # fixed 10 s (issue #2): slack-aware budgets (the fuzz storm's progress
+  # watchdog, latency()-bounded gates) must stay UNDER the ctest cap on the
+  # host's own slack, or slow-but-live tests die as Timeout. The in-test
+  # stall watchdogs remain the real deadlock nets.
   # NOTE(M2): capture the list first — `ctest -N | grep -q` under
   # `set -o pipefail` false-negatives when grep exits early and ctest gets
   # SIGPIPE (latent at M0: no concurrency tests existed to trigger it).
   tsan_list=$(ctest --test-dir "build/${preset}" -N -L concurrency 2>/dev/null || true)
   if printf '%s\n' "${tsan_list}" | grep -q 'Test *#'; then
-    LLMP_TEST_SLACK=4 ctest --test-dir "build/${preset}" -L concurrency \
-      --timeout 10 --output-on-failure
+    tsan_slack="${LLMP_TEST_SLACK:-4}"
+    tsan_timeout="${LLMP_TSAN_TIMEOUT:-$(awk -v s="${tsan_slack}" 'BEGIN{printf "%d", s*10}')}"
+    LLMP_TEST_SLACK="${tsan_slack}" ctest --test-dir "build/${preset}" -L concurrency \
+      --timeout "${tsan_timeout}" --output-on-failure
   else
     echo "==> tsan: no concurrency-labeled tests yet — skipping run"
   fi
