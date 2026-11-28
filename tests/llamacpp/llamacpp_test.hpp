@@ -11,6 +11,8 @@
 //  - PollerEnv: Options → BackendRegistry/AffinityIndex/Policy/Router →
 //    Clients → Adapters → ModelRegistry → HealthPoller wiring with correct
 //    destruction order (reverse declaration: poller first, registry bits last).
+#include <llmp/test/send_nosignal.hpp>
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -118,7 +120,7 @@ class CannedServer {
       a.sin_port = htons(port_);
       if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) {
         char c = 'x';
-        ssize_t n = ::send(fd, &c, 1, 0);
+        ssize_t n = ::send(fd, &c, 1, LLMP_SEND_NOSIGNAL);
         (void)n;
       }
       ::close(fd);
@@ -185,7 +187,8 @@ class CannedServer {
         std::to_string(r.body.size()) + "\r\nConnection: close\r\n\r\n" + r.body;
     size_t off = 0;
     while (off < out.size()) {
-      const ssize_t n = ::send(cfd, out.data() + off, out.size() - off, 0);
+      const ssize_t n =
+          ::send(cfd, out.data() + off, out.size() - off, LLMP_SEND_NOSIGNAL);
       if (n <= 0) {
         if (n < 0 && errno == EINTR) continue;
         break;

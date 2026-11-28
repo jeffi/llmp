@@ -278,8 +278,9 @@ TEST(console_jsonl_replaces_human_lines) {
       {"start", {"backend", "ev", "kind", "req_bytes", "session", "stream", "ts"}},
       {"progress", {"backend", "ev", "session", "tokens", "ts"}},
       {"done",
-       {"backend", "client_aborted", "dur_ms", "ev", "retried", "session", "status",
-        "tokens", "tps", "ttft_ms", "ts", "upstream_failed"}},
+       {"backend", "cache_n", "client_aborted", "dur_ms", "ev", "k_admit", "k_end",
+        "prompt_ms", "prompt_n", "retried", "session", "status", "tokens", "tps",
+        "ttft_ms", "ts", "upstream_failed"}},
       {"queue", {"backend", "depth", "ev", "ts"}},
       {"timeout", {"backend", "ev", "session", "ts", "waited_ms"}},
       {"alert", {"code", "detail", "ev", "severity", "ts"}},
@@ -292,12 +293,19 @@ TEST(console_jsonl_replaces_human_lines) {
   size_t n_events = 0, n_loglines = 0, n_keyset_bad = 0;
   std::vector<std::string> seen_evs;
   bool done_session_full = false, backend_up = false;
-  for (const auto& line : split_lines(log)) {
+  const auto lines = split_lines(log);
+  for (size_t li = 0; li < lines.size(); ++li) {
+    const std::string& line = lines[li];
     if (line.empty()) continue;
     CHECK_TRUE(line.front() == '{');  // EVERY line is JSON — human lines are gone
     const auto parsed = llmp::json::parse(line);
     const Value* v = std::get_if<Value>(&parsed);
-    REQUIRE_MSG(v != nullptr, ("stderr line is not JSON: " + line).c_str());
+    if (v == nullptr) {  // diagnostics: raw context around the offender
+      std::string ctx = "stderr line is not JSON: " + line + "\n  context:";
+      for (size_t c = li > 3 ? li - 3 : 0; c + 1 < li + 8 && c < lines.size(); ++c)
+        ctx += "\n  | " + lines[c];
+      REQUIRE_MSG(v != nullptr, ctx.c_str());
+    }
     CHECK_TRUE(v->is_object());
     std::vector<std::string> keys;
     for (const auto& kv : v->items()) keys.push_back(kv.first);

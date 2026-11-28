@@ -14,9 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,7 +33,9 @@
 #include <llmp/core/router.hpp>
 #include <llmp/http/client.hpp>
 #include <llmp/http/server.hpp>
+#include <llmp/json/json.hpp>
 #include <llmp/llamacpp/adapter.hpp>
+#include <llmp/perf/perf.hpp>
 #include <llmp/proxy/pipeline.hpp>
 #include <llmp/status/model.hpp>
 #include <llmp/status/view.hpp>
@@ -47,7 +51,9 @@ namespace {
 
 namespace core = llmp::core;
 namespace http = llmp::http;
+namespace json = llmp::json;
 namespace llamacpp = llmp::llamacpp;
+namespace perf = llmp::perf;
 namespace proxy = llmp::proxy;
 namespace status = llmp::status;
 namespace util = llmp::util;
@@ -95,6 +101,370 @@ class EvictQueue {
   status::StatusModel* model_;
   std::mutex mtx_;  // L6, leaf (except the legal L6 → L4 overflow alert)
   std::deque<core::EvictNotice> queue_;
+};
+
+// ------------------------------------------------------------- PerfTap ------
+// M6a observe-only tap (modules/perf.md §5, decision #33): forwards every
+// EvRequestDone to the PerfModel as a raw sample; all other events pass
+// through unexamined. Mounted on the Pipeline's event fan-out alongside the
+// StatusModel. Nothing routes on this data yet (M6c+).
+class PerfTap final : public status::StatusSink {
+ public:
+  PerfTap(perf::PerfModel& model, status::StatusSink* alerts)
+      : model_(&model), alerts_(alerts) {}
+
+  void emit(const status::StatusEvent& ev) override {
+    const auto* d = std::get_if<status::EvRequestDone>(&ev);
+    if (d == nullptr) return;
+    perf::Sample s;
+    s.ttft_ms = static_cast<double>(d->ttft.count());
+    s.tps = d->tps;
+    s.tokens = static_cast<int64_t>(d->tokens);
+    s.prompt_n = d->prompt_n;
+    s.prompt_ms = d->prompt_ms;
+    s.cache_n = d->cache_n;
+    s.k_admit = d->k_admit;
+    s.k_end = d->k_end;
+    model_->ingest(d->backend, s, util::now());
+    if (alerts_ == nullptr) return;
+    // Drift alert (M6c, perf.md §3): EDGE-triggered, debounced per backend —
+    // one Warn on the rising edge, one INFO line on recovery, nothing while
+    // the state holds. The model only reports; the tap owns alert state.
+    const bool suspect = model_->drift_suspect(d->backend);
+    bool rising = false, falling = false;
+    {
+      std::lock_guard<std::mutex> g(mtx_);
+      // Only SUSPECT names enter the set — inserting clean ones would shadow
+      // the next rising edge. erase-count decides the recovery edge.
+      if (suspect) rising = suspect_.insert(d->backend).second;
+      else falling = suspect_.erase(d->backend) > 0;
+    }
+    if (rising)
+      alerts_->emit(status::EvAlert{
+          "perf_drift_suspect", util::LogLevel::Warn,
+          d->backend + ": measured performance diverged > 2x from the "
+                        "established estimate (see /stats perf)"});
+    else if (falling)
+      alerts_->emit(status::EvAlert{"perf_drift_suspect", util::LogLevel::Info,
+                                    d->backend + ": measurements re-established"});
+  }
+
+ private:
+  perf::PerfModel* model_;
+  status::StatusSink* alerts_;  // usually the StatusModel; null = no alerts
+  std::mutex mtx_;              // the tap runs on every worker thread
+  std::set<std::string> suspect_;
+};
+
+// Bridges perf::PerfModel to the dependency-free core speed source (M6c):
+// the k=1 hot decode-tps estimate, hot-gated exactly as tps_at dictates.
+class PerfSpeedSource final : public core::MeasuredSpeedSource {
+ public:
+  explicit PerfSpeedSource(const perf::PerfModel& m) : m_(&m) {}
+  bool measured_tps(std::string_view name, double& out) const override {
+    return m_->tps_at(std::string(name), 1, out);  // speed tier = k=1 bin
+  }
+
+ private:
+  const perf::PerfModel* m_;
+};
+
+// Bridges perf::PerfModel to the load tier's placement oracle (M6d): the
+// three hot-gated reads, forwarded verbatim — the policy owns every fallback
+// (llmp-spec §7.1 load tier).
+class PerfPlacementOracle final : public core::PlacementOracle {
+ public:
+  explicit PerfPlacementOracle(const perf::PerfModel& m) : m_(&m) {}
+  bool tps_at(std::string_view name, int k, double& out) const override {
+    return m_->tps_at(std::string(name), k, out);
+  }
+  bool prefill_tps(std::string_view name, double& out) const override {
+    return m_->prefill_tps(std::string(name), out);
+  }
+  bool gen_tokens(double& out) const override { return m_->gen_tokens(out); }
+
+ private:
+  const perf::PerfModel* m_;
+};
+
+// ------------------------------------------------------------- StateStore ----
+// M6b persistence (self-tuning.md §6, llmp-spec §5.6): ALL file I/O is
+// app-owned; PerfModel stays pure. The file is PerfModel::snapshot_json's
+// backends section wrapped in {ver, saved_ts} — never contains prompt
+// content (privacy invariant extends to disk). Atomic write: tmp + rename;
+// write failure = EvAlert + continue (never fatal). Load happens once at
+// startup (single-threaded): missing/corrupt/unknown-version ⇒ cold start +
+// one INFO. Identity rule (decision #30): backend keyed by NAME; a URL
+// change discards that backend's stats (box may have been swapped). Ages in
+// the file are relative to save time (steady clock cannot cross restarts),
+// so the elapsed wall-clock gap is added to every entry's age_s before
+// handing the document to PerfModel::load_json, which owns the discount and
+// --stat-ttl semantics.
+// M6f (decision #38): with --persist-bindings the SAME atomic doc also
+// carries a root-level additive `bindings` array — session, backend NAME,
+// full/chain checkpoint hashes (hex, mirrors digest.cpp's local doctrine),
+// age_s. NO prompt content — hashes only, privacy invariant intact. Reload
+// synthesizes a PromptDigest{full, chain} and rides the normal index() path
+// (canonical is never consulted there — verified in affinity.cpp); entries
+// older than --session-ttl (save age + restart gap) drop at load, the rest
+// get a fresh last_seen (documented restart grace). No URL cross-check here
+// (plan §7): stale KV is HARMLESS — a stale binding mis-routes at most one
+// request, which re-binds. Flag off ⇒ the array is neither written nor read.
+class StateStore {
+ public:
+  StateStore(std::string path, const util::Options& opts, perf::PerfModel& perf,
+             status::StatusModel& model, core::AffinityIndex* affinity)
+      : path_(std::move(path)),
+        opts_(&opts),
+        perf_(&perf),
+        model_(&model),
+        affinity_(affinity) {}
+
+  void load() {
+    std::ifstream in(path_, std::ios::binary);
+    if (!in.good()) {  // absent = normal first run with the flag enabled
+      util::log(util::LogLevel::Info, kModule,
+                "state: no readable file at " + path_ + " (cold start)");
+      return;
+    }
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const auto parsed = json::parse(text);
+    auto* v = std::get_if<json::Value>(&parsed);
+    if (v == nullptr || !v->is_object() || v->at("ver").as_int(0) != 1 ||
+        !v->at("backends").is_object()) {
+      util::log(util::LogLevel::Info, kModule,
+                "state: unreadable or unsupported version in " + path_ +
+                    " (cold start)");
+      return;
+    }
+    double elapsed = 0.0;  // wall gap since save (age rebasing, see above)
+    const double saved = v->at("saved_ts").as_double(-1.0);
+    if (saved >= 0.0) {
+      elapsed = static_cast<double>(wall_epoch()) - saved;
+      if (elapsed < 0.0) elapsed = 0.0;  // clock moved back: trust the file
+    }
+    json::Value seed = json::Value::object();
+    seed["backends"] = json::Value::object();
+    // Global gen_tokens EWMA (M6d): age-rebase like the entries, then
+    // load_json owns the discount. Absent in pre-M6d files — tolerated.
+    if (v->at("gen_tokens").is_object()) {
+      json::Value gv = v->at("gen_tokens");
+      if (gv.at("age_s").is_number())
+        gv["age_s"] = json::Value(gv.at("age_s").as_double(0.0) + elapsed);
+      seed["gen_tokens"] = std::move(gv);
+    }
+    size_t kept = 0, dropped = 0;
+    for (const auto& [name, b] : v->at("backends").items()) {
+      const util::BackendOpt* cfg = nullptr;
+      for (const auto& bo : opts_->backends)
+        if (bo.name == name) cfg = &bo;
+      if (cfg == nullptr || !b.is_object() || !b.at("age_s").is_number() ||
+          b.at("url").as_string() != backend_url(*cfg)) {
+        ++dropped;  // unknown name (gone) or URL swap ⇒ discard (§6)
+        continue;
+      }
+      json::Value e = b;  // copy; age-rebase the copy only
+      e["age_s"] = json::Value(b.at("age_s").as_double(0.0) + elapsed);
+      seed["backends"][name] = std::move(e);
+      ++kept;
+    }
+    const bool loaded = perf_->load_json(seed, util::now(), opts_->stat_ttl);
+    util::log(util::LogLevel::Info, kModule,
+              "state: loaded " + std::to_string(kept) + " backend(s), " +
+                  std::to_string(dropped) + " discarded (" +
+                  std::to_string(static_cast<long long>(elapsed)) +
+                  " s old) → " + (loaded ? "seeded" : "cold start"));
+    reload_bindings(*v, elapsed);
+  }
+
+  // Called by the ticker on --state-save-interval and once by main AFTER all
+  // joins (final state). Never concurrent with itself; safe anytime.
+  void save() {
+    if (path_.empty()) return;
+    json::Value snap = perf_->snapshot_json(util::now());
+    json::Value& be = snap["backends"];
+    for (const auto& bo : opts_->backends)  // identity stamps for load-time
+      if (be.has(bo.name)) be[bo.name]["url"] = json::Value(backend_url(bo));
+    json::Value root = json::Value::object();
+    root["ver"] = json::Value(static_cast<int64_t>(1));
+    root["saved_ts"] = json::Value(static_cast<double>(wall_epoch()));
+    root["backends"] = std::move(be);
+    if (snap.has("gen_tokens"))  // global EWMA (M6d) rides alongside backends
+      root["gen_tokens"] = snap["gen_tokens"];
+    if (affinity_ != nullptr) root["bindings"] = save_bindings();
+
+    const std::string tmp = path_ + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.good()) { write_failed("open " + tmp); return; }
+    out << json::dump(root) << '\n';
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      ::remove(tmp.c_str());
+      write_failed("write " + tmp);
+      return;
+    }
+    out.close();
+    if (::rename(tmp.c_str(), path_.c_str()) != 0) {
+      ::remove(tmp.c_str());
+      write_failed("rename to " + path_);
+      return;
+    }
+  }
+
+ private:
+  // ---- M6f bindings (decision #38): hash-only rows, same doc, ver stays 1.
+  // Hex = a||b, 16 nibbles each — mirrors digest.cpp's local-hex doctrine
+  // (util stays kitchen-sink-free, no shared helper demanded).
+  static std::string hash_hex(const util::Hash2& h) {
+    char buf[33];
+    std::snprintf(buf, sizeof buf, "%016llx%016llx",
+                  static_cast<unsigned long long>(h.a),
+                  static_cast<unsigned long long>(h.b));
+    return std::string(buf, 32);
+  }
+  static bool hash_unhex(std::string_view s, util::Hash2& out) {
+    if (s.size() != 32) return false;
+    uint64_t v[2] = {0, 0};
+    for (size_t i = 0; i < 32; ++i) {
+      const char c = s[i];
+      const int n = (c >= '0' && c <= '9')   ? c - '0'
+                    : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                    : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                             : -1;
+      if (n < 0) return false;
+      v[i / 16] = (v[i / 16] << 4) | static_cast<uint64_t>(n);
+    }
+    out = util::Hash2{v[0], v[1]};
+    return true;
+  }
+  // BackendId is positional (main assigns i+1 in Options order — §1.2).
+  const util::BackendOpt* backend_for_id(core::BackendId id) const {
+    if (id == 0 || id > opts_->backends.size()) return nullptr;
+    return &opts_->backends[static_cast<size_t>(id - 1)];
+  }
+  core::BackendId id_for_backend(std::string_view name) const {
+    for (size_t i = 0; i < opts_->backends.size(); ++i)
+      if (opts_->backends[i].name == name)
+        return static_cast<core::BackendId>(i + 1);
+    return 0;  // name gone from the config ⇒ entry is dropped (#34 doctrine)
+  }
+  // Frozen json API has no array-append (json.md §1) — established doctrine
+  // (perf.cpp, status/view.cpp): compose via dump→concat→parse.
+  static json::Value json_array(const std::vector<json::Value>& elems) {
+    std::string text = "[";
+    for (size_t i = 0; i < elems.size(); ++i) {
+      if (i != 0) text += ',';
+      text += json::dump(elems[i]);
+    }
+    text += ']';
+    auto parsed = json::parse(text);
+    if (auto* v = std::get_if<json::Value>(&parsed)) return std::move(*v);
+    return json::Value::array();  // unreachable: dumps of Values always parse
+  }
+
+  json::Value save_bindings() const {
+    const util::TimePoint now = util::now();
+    std::vector<json::Value> rows;
+    affinity_->for_each([&](const core::Binding& b) {
+      const util::BackendOpt* cfg = backend_for_id(b.backend);
+      if (cfg == nullptr) return;  // unnameable id: cannot key the row by NAME
+      json::Value e = json::Value::object();
+      e["session"] = json::Value(b.session_id);
+      e["backend"] = json::Value(cfg->name);
+      e["full"] = json::Value(hash_hex(b.digest_full));
+      std::vector<json::Value> chain;
+      chain.reserve(b.chain.size());
+      for (const auto& h : b.chain) chain.push_back(json::Value(hash_hex(h)));
+      e["chain"] = json_array(chain);  // ≤ 64 by the #28 cost cap — no clamp
+      e["age_s"] = json::Value(
+          static_cast<double>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - b.last_seen)
+                  .count()) /
+          1000.0);
+      rows.push_back(std::move(e));
+    });
+    return json_array(rows);
+  }
+
+  // Rides the NORMAL index() path: it consults ONLY full + chain (verified
+  // in affinity.cpp), so a synthesized digest is a faithful reload — and
+  // EvSessionBound("load") records make the restoration visible. Survivors
+  // restart their last_seen at boot (documented grace, decision #38); the
+  // age filter matches the sweep boundary (>= ttl ⇒ the sweep would have
+  // taken it — the disk copy is simply already expired).
+  void reload_bindings(const json::Value& root, double elapsed) {
+    if (affinity_ == nullptr) return;  // flag off ⇒ the array is ignored
+    const json::Value& arr = root.at("bindings");
+    if (!arr.is_array()) return;       // written by a flagless or old binary
+    const double ttl_s =
+        static_cast<double>(opts_->session_ttl.count()) / 1000.0;  // ms unit
+    size_t ok = 0, dropped = 0;
+    for (const auto& e : arr.elems()) {
+      util::Hash2 full{};
+      std::vector<util::Hash2> chain;
+      // Chain cap: our writer emits ≤ 64 (#28 cost cap); 4096 is 64× headroom
+      // for a future cap raise. A bigger array means a tampered/corrupt file —
+      // drop the row, never copy megabytes into checkpoints_ (1:1 map fan-out).
+      constexpr size_t kMaxChain = 4096;
+      bool good = e.is_object() && !e.at("session").as_string().empty() &&
+                  id_for_backend(e.at("backend").as_string()) != 0 &&
+                  hash_unhex(e.at("full").as_string(), full) &&
+                  e.at("chain").elems().size() <= kMaxChain;
+      if (good) {
+        for (const auto& c : e.at("chain").elems()) {
+          util::Hash2 h{};
+          if (!hash_unhex(c.as_string(), h)) {
+            good = false;
+            break;
+          }
+          chain.push_back(h);
+        }
+        if (chain.empty()) good = false;  // resolve needs ≥ 1 checkpoint
+      }
+      if (good && ttl_s > 0.0 &&
+          e.at("age_s").as_double(0.0) + elapsed >= ttl_s)
+        good = false;  // expired across the restart gap
+      if (!good) {
+        ++dropped;
+        continue;
+      }
+      core::PromptDigest d;  // canonical NEVER consulted by index()
+      d.full = full;
+      d.chain = std::move(chain);
+      affinity_->index(e.at("session").as_string(), d,
+                       id_for_backend(e.at("backend").as_string()),
+                       util::now());
+      ++ok;
+    }
+    util::log(util::LogLevel::Info, kModule,
+              "state: bindings restored " + std::to_string(ok) + ", dropped " +
+                  std::to_string(dropped));
+  }
+
+  static int64_t wall_epoch() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  }
+  static std::string backend_url(const util::BackendOpt& b) {
+    return "http://" + b.host + ":" + std::to_string(b.port);
+  }
+  void write_failed(const std::string& what) {
+    // Alert + continue (§6): persistence loss degrades observability, never
+    // serving. Code is additive to the shared EvAlert enum (llmp-spec §5.4).
+    util::log(util::LogLevel::Error, kModule, "state: write failed: " + what);
+    model_->emit(status::EvAlert{
+        "state_write_failed", util::LogLevel::Error, "state file write failed: " + what});
+  }
+
+  std::string path_;
+  const util::Options* opts_;
+  perf::PerfModel* perf_;
+  status::StatusModel* model_;
+  core::AffinityIndex* affinity_;  // nullptr = --persist-bindings off (M6f)
 };
 
 // ------------------------------------------------------- Shutdown view ------
@@ -272,7 +642,44 @@ int main(int argc, char** argv) {
   core::AffinityIndex affinity(
       core::AffinityIndex::Config{opts.session_ttl, opts.max_bindings}, &model,
       [&evicts](core::EvictNotice n) { evicts.push(std::move(n)); });  // C10
-  core::StaticWeightPolicy policy(affinity, opts);
+  // M6 perf stack (self-tuning.md §5, decision #35) — constructed HERE (not
+  // at the Pipeline wiring below) because TunedPolicy needs it. At
+  // --tune=off the tier is unwired: no tap, no /stats section, no placement
+  // input — byte-identical v0.1.1. The speed tier reads it through the
+  // dependency-free core interface; the adapter below is the only bridge.
+  perf::PerfModel::Config pcfg;
+  pcfg.half_life_s = static_cast<double>(opts.tune_half_life.count()) / 1000.0;
+  pcfg.min_samples = opts.tune_min_samples;
+  perf::PerfModel perf_model{pcfg};
+  const bool tuned = opts.tune != util::TuneLevel::Off;
+  // Drift alerts only when the tap runs at all (observe + speed tiers).
+  PerfTap perf_tap{perf_model,
+                   tuned ? static_cast<status::StatusSink*>(&model) : nullptr};
+
+  PerfSpeedSource speed_src{perf_model};
+  PerfPlacementOracle placement_src{perf_model};
+
+  core::StaticWeightPolicy static_policy(affinity, opts);
+  core::TunedPolicy tuned_policy(affinity, opts,
+                                 opts.tune == util::TuneLevel::Speed
+                                     ? &speed_src
+                                     : nullptr);
+  core::LoadPolicy load_policy(affinity, opts,
+                               opts.tune == util::TuneLevel::Load
+                                   ? &placement_src
+                                   : nullptr);
+  core::CachePolicy cache_policy(affinity, opts,
+                                 opts.tune == util::TuneLevel::Cache
+                                     ? &placement_src
+                                     : nullptr);
+  core::SelectionPolicy& policy =
+      opts.tune == util::TuneLevel::Speed
+          ? static_cast<core::SelectionPolicy&>(tuned_policy)
+      : opts.tune == util::TuneLevel::Load
+          ? static_cast<core::SelectionPolicy&>(load_policy)
+      : opts.tune == util::TuneLevel::Cache
+          ? static_cast<core::SelectionPolicy&>(cache_policy)
+          : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
 
   // C18 gauges — pulled BEFORE L4 (StatusModel enforces the unlocked window):
@@ -344,9 +751,21 @@ int main(int argc, char** argv) {
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();
+  // M6b persistence (self-tuning.md §6): opt-in; absent flag ⇒ zero file
+  // I/O, and validate() guarantees a tier is active whenever a file is set
+  // (decision #35). Load precedes serving so the first request already sees
+  // seeded stats; saves run on the ticker and once after the shutdown joins.
+  StateStore state(opts.state_file, opts, perf_model, model,
+                   opts.persist_bindings ? &affinity : nullptr);  // M6f
+  if (!opts.state_file.empty()) state.load();
+  // M6c tier gate: at --tune=off the fan-out and the /stats "perf" section
+  // are BOTH unwired (Deps null defaults ⇒ /stats byte-identical v0.1.1).
   proxy::Pipeline::Deps deps{router,       affinity,  registry, models,
                              model,        opts,      std::move(raw_clients),
-                             util::stop_requested()};
+                             util::stop_requested(),
+                             tuned ? static_cast<status::StatusSink*>(&perf_tap)
+                                   : nullptr,
+                             tuned ? &perf_model : nullptr};
   proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.4 http server: limits + handler ----
@@ -375,6 +794,7 @@ int main(int argc, char** argv) {
     // EvictSink drain → Adapter::erase_idle_slots (--erase-on-evict, skipping
     // BackendDown notices; the Adapter debounces the calls itself, C11).
     util::TimePoint last_tick{};
+    util::TimePoint last_state_save = util::now();  // no eager save at boot
     for (;;) {
       if (!ticker_sleep(tick_ms)) {
         // §9 graceful-shutdown wake: the instant stop_requested is set (the
@@ -408,6 +828,15 @@ int main(int argc, char** argv) {
             adapters[id - 1]->erase_idle_slots(eerr, now);  // C11: debounced
           }
         }
+      }
+      // M6b periodic state write (self-tuning.md §6): file I/O happens ONLY
+      // here on T3 and in main's post-join shutdown save — never on a
+      // request path, never concurrent with itself.
+      if (!opts.state_file.empty() && opts.state_save_interval.count() > 0 &&
+          !util::is_indefinite(opts.state_save_interval) &&
+          now - last_state_save >= opts.state_save_interval) {
+        last_state_save = now;
+        state.save();
       }
     }
   });
@@ -446,6 +875,10 @@ int main(int argc, char** argv) {
   router.begin_shutdown();             // queued waiters → 503 (§9 latch)
   if (ticker.joinable()) ticker.join();
   if (health_poller_th.joinable()) health_poller_th.join();
+  // M6b final state write (§6): workers are drained (serve() returned), so
+  // the snapshot captures every request this process ever served. Before the
+  // T5 join so a state_write_failed alert still reaches the views.
+  if (!opts.state_file.empty()) state.save();
   view_thread.join();  // T5 last: ShutdownNoticeView logs the retirement line
   util::log(util::LogLevel::Info, kModule, "exited cleanly");
   return 0;

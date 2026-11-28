@@ -59,11 +59,27 @@ std::string validate(const Options& o) {
       {"--status-interval", o.status_interval},
       {"--client-idle-timeout", o.client_idle_timeout},
       {"--connect-timeout", o.connect_timeout},
+      {"--state-save-interval", o.state_save_interval},
+      {"--stat-ttl", o.stat_ttl},
+      {"--tune-half-life", o.tune_half_life},
   };
   for (const auto& e : durations)
     if (!duration_ok(e.d))
       return std::string(e.flag) + " must be >= 0 or 'inf' (got " +
              std::to_string(e.d.count()) + " ms)";
+  // M6c/decision #35: at --tune=off the perf pipeline is entirely unwired,
+  // so a state file would be a silently dead flag — fail fast instead.
+  if (o.tune == TuneLevel::Off && !o.state_file.empty())
+    return "--state-file requires --tune=observe or higher (at --tune=off "
+           "nothing is collected, so nothing would be persisted)";
+  // M6f/decision #38: bindings ride the SAME doc as perf state — no second
+  // file, and the atomic-write discipline is already proven there. Fail fast
+  // on a dead flag, same doctrine as #35 above.
+  if (o.persist_bindings && o.state_file.empty())
+    return "--persist-bindings requires --state-file (bindings have no file "
+           "to live in without one)";
+  if (o.tune_min_samples < 1)
+    return "--tune-min-samples must be >= 1";
   return "";
 }
 

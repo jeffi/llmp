@@ -14,6 +14,14 @@ namespace llmp::util {
 // as chrono literals — spelled out here to keep headers using-free.
 enum class BoundFullPolicy { Wait, Spill, Reject };
 
+// Self-tuning tiers (self-tuning.md §5, decisions #35/#36/#37). Off = perf
+// completely unwired (byte-identical v0.1.1). Observe = collect + expose,
+// route as off. Speed = placement uses measured tps@1 where hot
+// (core::TunedPolicy). Load = predicted-throughput scoring (core::
+// LoadPolicy, §7.1 load tier). Cache = load + arithmetic replaces the
+// binary warm penalty where it can price the trade (core::CachePolicy).
+enum class TuneLevel { Off, Observe, Speed, Load, Cache };
+
 struct BackendOpt {
   std::string name;              // "jaguar"
   std::string host;              // parsed from URL (v1: http only)
@@ -56,6 +64,26 @@ struct Options {                 // default-constructible; every field defaulted
   bool     send_backend_header = true;  // --no-backend-header opt-out (§8)
   Duration client_idle_timeout = std::chrono::seconds(3600); // server-side keep-alive idle (§8)
   Duration connect_timeout     = std::chrono::seconds(5);    // client-side (§8)
+
+  // Self-tuning persistence (M6b, self-tuning.md §6, llmp-spec §5.6):
+  // state_file EMPTY (default) disables load AND save entirely — behavior
+  // byte-identical to v0.1.1. Save cadence additionally always includes the
+  // final write during the §9 shutdown drain. stat_ttl bounds load-time age.
+  std::string state_file;
+  Duration state_save_interval = std::chrono::seconds(60);   // 0 = shutdown-only
+  Duration stat_ttl = std::chrono::seconds(604800);          // 7 d
+  // M6f (self-tuning.md §7, decision #38): additionally persist the affinity
+  // binding table inside the same state doc (root-level additive `bindings`
+  // array). Requires state_file (validate); reload is best-effort — stale KV
+  // after a llama restart only mis-routes ONE request, which re-binds.
+  bool persist_bindings = false;
+
+  // Self-tuning tiers (M6c, self-tuning.md §5, decision #35). tune=Off (the
+  // default) unwires the perf pipeline entirely; the two PerfModel knobs are
+  // only consulted when a tier is active.
+  TuneLevel tune = TuneLevel::Off;
+  uint64_t  tune_min_samples = 20;                           // hot gate
+  Duration  tune_half_life   = std::chrono::seconds(600);    // slow EWMA
 };
 
 // Returns "" if OK: e.g. backends non-empty, unique names, ports in range,

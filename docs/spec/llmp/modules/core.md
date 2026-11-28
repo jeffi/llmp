@@ -19,6 +19,9 @@ struct Backend {                    // fields guarded by Router::mtx_ (L3)
   std::string last_error;
   std::optional<std::string> warm_holder;   // session whose cache lives here
   util::TimePoint warm_since;               // refreshed at admit AND release (§7.1)
+  int queued_hint = 0;                      // M6d load tier: bound-FIFO depth
+                                            // stamped by Router in best_locked
+                                            // (scoring pass only, under L3)
   bool healthy() const { return health == HealthState::Healthy; }
 };
 class BackendRegistry {             // built once from Options.backends
@@ -43,6 +46,10 @@ struct PromptDigest {               // see llmp-spec §5.2 + §6
 // Builds digest from parsed request body + prefix_block size.
 PromptDigest make_digest(const json::Value& body, size_t prefix_block);
 std::string  session_id_for_digest(const PromptDigest&);  // "p<full.a hex>"
+// M6d: resolve-hit depth → shared-prefix BYTES (§7.1 load tier): chain
+// values sit at exact B_eff multiples (#28), so depth·B_eff — full depth ⇒
+// the whole canonical text.
+size_t hit_bytes_for(const PromptDigest& d, size_t depth, size_t prefix_block);
 ```
 
 ### `<llmp/core/session.hpp>`
@@ -72,7 +79,14 @@ class AffinityIndex {               // one lock inside (documented)
                                             // delivers every notice via EvictSink
   void index(std::string_view session_id, const PromptDigest&, BackendId,
              util::TimePoint now);            // bind or refresh deepest checkpoint
-  struct Hit { BackendId backend; std::string session_id; };
+      // M6f: STATE-FILE RESTORE enters here too — the app synthesizes a
+      // PromptDigest{full,chain} from the persisted hashes (canonical is
+      // NEVER read by index(), only full+chain), so a restored binding is
+      // indistinguishable from a live one. Reload does NOT bypass the TTL:
+      // an entry already aged past --session-ttl is dropped before this call.
+  struct Hit { BackendId backend; std::string session_id;
+               size_t depth = 0; };  // M6d: leading checkpoints of the
+                                     // QUERIED digest that matched
   std::optional<Hit> resolve(const PromptDigest&, util::TimePoint now);
       // deepest-hit rule + ambiguity resolution (llmp-spec §6.2)
   void touch(std::string_view session_id, util::TimePoint);
@@ -81,9 +95,11 @@ class AffinityIndex {               // one lock inside (documented)
   void evict_backend(BackendId, util::TimePoint);
       // reason BackendDown; called by Router on Healthy→Unhealthy (cache is gone);
       // notices go to the same EvictSink — nothing is lost regardless of caller
-  size_t size() const;
-  // for /stats:
+  size_t size() const;      // M6e fix: const READERS hold the same leaf
+  // for /stats:             // lock as writers (TSan caught the unlocked
   template <class Fn> void for_each(Fn&&) const;   // fn(const Binding&)
+      // gauge read racing index()/sweep()). fn runs UNDER the lock and
+      // must not call back into the index.
 };
 ```
 
@@ -95,6 +111,10 @@ class SelectionPolicy {
   virtual ~SelectionPolicy() = default;
   // Affinity target if resolvable (nullptr = none). Default impl uses index.
   virtual BackendId affinity_target(const RouteRequest&) const = 0;
+  // M6d: resolution WITH hit depth (load tier's prefill input). Default =
+  // affinity_target + depth 0. The Router calls THIS once per decision and
+  // stamps RouteRequest.affinity (incl. hit_bytes) before scoring (§7.1).
+  virtual AffinityInfo affinity_info(const RouteRequest&) const;
   virtual double score(const Backend&, const RouteRequest&) const = 0;
       // §7.1 formula; returns -1.0 for "not a candidate"
 };
@@ -102,6 +122,57 @@ class StaticWeightPolicy : public SelectionPolicy {
  public:
   StaticWeightPolicy(const AffinityIndex&, const util::Options&);
   ...
+ protected:
+  // M6c (llmp-spec §7.1): the §7.1 "speed(b)" prior, factored out so the
+  // speed tier swaps ONLY the prior's source — one formula implementation.
+  virtual double static_hint(const Backend& b) const { return b.cfg.speed; }
+  // M6d shared building blocks (LoadPolicy reuses filter + warm multiplier
+  // verbatim — one source of truth for §7.1). M6e: the multiplier is virtual
+  // so the cache tier drops the BINARY penalty exactly where its arithmetic
+  // prices the stay-warm vs move trade.
+  static bool candidate_ok(const Backend&, const RouteRequest&);
+  virtual double warm_factor(const Backend&, const RouteRequest&) const;
+};
+// M6c speed tier: hot measured tps@1 replaces the hint; cold/declining
+// source ⇒ exact static formula. The source interface lives here so core
+// stays dependency-free; the app adapts perf::PerfModel (perf.md §5).
+class MeasuredSpeedSource {
+ public:
+  virtual ~MeasuredSpeedSource() = default;
+  // true ONLY for a hot estimate (§7.1 fallback contract). Short leaf read;
+  // score() runs under L3 — never call back into core from here.
+  virtual bool measured_tps(std::string_view backend_name,
+                            double& out) const = 0;
+};
+class TunedPolicy : public StaticWeightPolicy {
+ public:
+  TunedPolicy(const AffinityIndex&, const util::Options&,
+              const MeasuredSpeedSource*);  // nullptr ⇒ identical to base
+};
+// M6d load tier inputs: hot-gated reads for the predicted-time formula
+// (llmp-spec §7.1 load tier). false ⇒ "no trustworthy estimate" — the
+// policy substitutes documented priors; all-cold is §7.1 bit-identical.
+class PlacementOracle {
+ public:
+  virtual ~PlacementOracle() = default;
+  virtual bool tps_at(std::string_view backend, int k, double& out) const = 0;
+  virtual bool prefill_tps(std::string_view backend, double& out) const = 0;
+  virtual bool gen_tokens(double& out) const = 0;  // deployment-wide
+};
+class LoadPolicy : public StaticWeightPolicy {
+ public:
+  LoadPolicy(const AffinityIndex&, const util::Options&,
+             const PlacementOracle*);  // nullptr ⇒ identical to base
+};
+// M6e cache tier (llmp-spec §7.1, self-tuning.md §17): load scoring, with
+// the binary warm penalty dropped ONLY where the stay-warm vs move trade is
+// priced for this request↔candidate pair (digest + hot prefill_tps + hot
+// tps@k_after on THAT candidate + chain-hit-on-this-candidate or a bound-
+// overflow spill). Anything unpriced ⇒ §7.1 penalty verbatim (cold doctrine:
+// empty model ⇒ scores identical to LoadPolicy, bit-identical).
+class CachePolicy : public LoadPolicy {
+ public:
+  using LoadPolicy::LoadPolicy;
 };
 ```
 
@@ -109,7 +180,17 @@ class StaticWeightPolicy : public SelectionPolicy {
 ```cpp
 struct RouteRequest { SessionKey session; const PromptDigest* digest;
                       std::string_view model; util::TimePoint now;
-                      std::vector<BackendId> exclude; };  // retry blacklist (§7.3)
+                      std::vector<BackendId> exclude;  // retry blacklist (§7.3)
+                      AffinityInfo affinity = {}; };   // M6d scoring-view
+// annotation stamped by the Router under L3 just before the selection loop
+// (from ONE affinity_info() resolve + hit_bytes_for); callers leave {0} and
+// static/speed policies never read it — v0.1.1 behavior unchanged.
+struct AffinityInfo { BackendId backend = 0;  // 0 = no hit
+                      size_t hit_depth = 0;   // leading checkpoints matched
+                      size_t hit_bytes = 0; };  // depth → bytes (Router-stamped)
+// M6e: true while scoring the spill candidates of a BOUND backend that is
+// full (cache-tier gating; stamped by the Router, Spill branch only).
+// RouteRequest gains: bool bound_overflow = false;
 enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
 
@@ -350,6 +431,25 @@ now literally implementable.
   scoring table-driven — every case of §7.1 (warm penalty on/off,
   cache_reserve=0, active degradation, unhealthy filter, slot-full filter,
   all tie-break rules).
+- `test_tuned_policy` (M6c, fake `MeasuredSpeedSource`): cold/declining/
+  nonpositive source ⇒ score identical to `StaticWeightPolicy` (exact
+  v0.1.1); hot value replaces only the prior — active degradation and warm
+  penalty multiply the MEASURED number; filters return −1.0 without ever
+  consulting the oracle (score runs under L3 — no cost on filtered rows).
+- `test_load_policy` (M6d, fake `PlacementOracle`): all-cold score is
+  BIT-IDENTICAL to `StaticWeightPolicy` (matrix: speeds, active, warm
+  penalty on/off, k=11 beyond the bins — cold prior unclamped — every
+  filter, null and empty oracle); hot tps@k replaces the prior for exactly
+  that k; prefill charges (canonical−hit_bytes)/4 ÷ prefill_tps ONLY to the
+  affinity backend (others honestly full); queue term
+  queued_hint·(tokens_est/tps)/slots; filters short-circuit before any
+  oracle read. `test_digest`: `hit_bytes_for` depth translation (0/partial/
+  full/clamped, §6.2 chain geometry).
+- `test_cache_policy` (M6e): cold model ⇒ bit-identical to LoadPolicy (the
+  penalty survives unpriced); partial pricing (tps-only, prefill-only, no
+  digest) keeps it; chain-hit-on-candidate and bound-overflow escape EXACTLY
+  the 0.25 (×4 exactness asserted); per-candidate gating in one pass (a
+  measured box escapes while its unmeasured neighbour keeps its penalty).
 
 **THREADED-ONLY WRAPPER SUITE** (blocking-wrapper and transport tests are
 threaded-only; not compiled in the poll build):

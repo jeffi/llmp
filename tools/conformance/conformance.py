@@ -4,7 +4,8 @@
 Run against scripts/topology-llama.sh (3 real llama-server + llmp). Checks
 control plane, SSE relay, affinity binding, REAL KV-cache reuse via
 timings.prompt_n (requires --metrics on all backends), spreading, non-stream,
-and §6.1 volatile-key stability. Findings so far: keep-alive races (fixed in
+and §6.1 volatile-key stability. With a --tune tier active it additionally pins the perf
+pipeline against REAL llama timings (M6 extension — SKIPs at --tune=off). Findings so far: keep-alive races (fixed in
 http §8 transparent reconnect) and TooManyConns health misclassification
 (fixed proxy §7.3 symmetry).
 """
@@ -188,6 +189,33 @@ bv = hv.get("x-llmp-backend")
 v1b = dict(v1, temperature=0.9, max_tokens=32)
 code, hv2, tv2 = post_stream(8108, v1b)
 check("§6.1 volatile change keeps binding", hv2.get("x-llmp-backend") == bv, f"{bv}")
+
+# ---- 7. perf pipeline on REAL llama timings (M6 extension) ----
+# SKIPs cleanly while the instance runs --tune=off (byte-identical build);
+# with a tier active it pins that llmp's model consumes REAL llama.cpp
+# timings correctly (the semantics the tune=load/cache tiers price on).
+code, body = get("/stats")
+st = json.loads(body)
+if "perf" not in st:
+    print("SKIP  perf tier — rerun llmp with --tune=observe|speed|load|cache "
+          "to exercise these")
+else:
+    perf = st["perf"]
+    be = perf.get("backends", {})
+    check("perf: per-backend stats from real traffic", len(be) > 0, ",".join(be))
+    bins = [b for v in be.values() for b in v.get("tps_by_k", [])]
+    check("perf: tps_by_k populated (real predicted_per_second)",
+          any(b.get("samples", 0) > 0 for b in bins))
+    check("perf: prefill bins from real prompt_n/prompt_ms",
+          any(v.get("prefill", {}).get("samples", 0) > 0 for v in be.values()))
+    check("perf: real KV reuse visible in cache_hit ratio",
+          any(v.get("cache_hit", {}).get("ratio", 0) > 0 for v in be.values()))
+    check("perf: gen_tokens root stat present (M6d key, load tier input)",
+          "gen_tokens" in perf)
+    if st.get("backends"):
+        names = {b["name"] for b in st["backends"]}
+        check("perf: stats keyed by backend name",
+              set(be) <= names, f"{sorted(set(be))} vs {sorted(names)}")
 
 fails = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(fails)}/{len(results)} conformance checks passed")

@@ -53,6 +53,12 @@ mockllama --port P [--slots N] [--model NAME[,NAME2]]
                                    # isolation, llamacpp §4)
           [--fail-after N]         # drop connection mid-stream after N events
           [--echo-session]         # include received X-LLMP-Session in response
+          [--speed-after N=VAL]    # generations N+1.. report VAL in timings
+                                   # (pacing unchanged) — M6c drift witness
+          [--load-curve flat|reciprocal]
+                                   # REPORTED per-stream tps = speed/k at k
+                                   # concurrent streams (reciprocal, M6d
+                                   # curve tests); flat = speed always
           [--state-file PATH]      # dump JSON state on exit (conns seen, max
                                    # concurrent requests, per-slot prompt hashes,
                                    # health_probe_count, erase_count)
@@ -64,7 +70,11 @@ Behavior model:
 - Tracks per-"slot" last prompt: computes LCP of incoming prompt vs slot contents
   (chars, coarse) to emulate cache-hit reporting: `timing_ms` field in response
   includes `prompt_eval_ms = f(uncached_chars / speed)` — **integration tests can
-  assert cache affinity via reported timings**, not just headers.
+  assert cache affinity via reported timings**, not just headers. The same
+  object is ALSO emitted under the real llama.cpp key `timings`, carrying the
+  production key names additively (`prompt_n`, `prompt_ms`, `cache_n`,
+  `predicted_n`, `predicted_per_second` = `--speed`; decision #33) so the
+  proxy's C7b/C7c extraction exercises production key paths.
 - Streams SSE at `--speed` tok/s with `: ping` keepalives every 30 s (mockable
   interval); non-stream returns a full OpenAI chat object (usage counts derived
   from `--tokens`).

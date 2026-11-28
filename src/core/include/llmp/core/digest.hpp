@@ -21,4 +21,13 @@ struct PromptDigest {               // see llmp-spec §5.2 + §6
 PromptDigest make_digest(const json::Value& body, size_t prefix_block);
 std::string  session_id_for_digest(const PromptDigest&);  // "p<full.a hex>"
 
+// M6d (load tier, self-tuning.md §15): translate an affinity resolve hit into
+// shared-prefix BYTES for prefill-cost estimation. `depth` = number of the
+// CURRENT chain's leading checkpoints shared by the hit (resolve reports the
+// matching chain index + 1). Chain values live at exact multiples of the
+// effective block (nested power-of-two growth, #28), so the shared length is
+// depth × B_eff(len); a FULL-depth hit (the `full` checkpoint matched) is
+// the entire canonical text. depth 0 ⇒ 0.
+size_t hit_bytes_for(const PromptDigest& d, size_t depth, size_t prefix_block);
+
 }  // namespace llmp::core

@@ -71,6 +71,18 @@ PromptDigest make_digest(const json::Value& body, size_t prefix_block) {
   return d;
 }
 
+// M6d (llmp-spec §7.1 load tier, plan §15): the shared-prefix length behind
+// a resolve hit, in bytes, for the CURRENT digest's chain. Chain values sit
+// at exact multiples of the effective block (nested power-of-two growth,
+// #28), so depth·B_eff is the shared length; the final chain entry IS `full`
+// (digest.hpp NOTE), so a full-depth hit covers the whole canonical text.
+size_t hit_bytes_for(const PromptDigest& d, size_t depth, size_t prefix_block) {
+  if (depth == 0 || d.canonical.empty()) return 0;
+  if (depth >= d.chain.size()) return d.canonical.size();
+  const size_t bytes = depth * effective_block(prefix_block, d.canonical.size());
+  return bytes < d.canonical.size() ? bytes : d.canonical.size();
+}
+
 // Session identity is digest-derived, never client-declared (§6.4):
 // "p" + lowercase-hex of full.a (16 nibbles).
 std::string session_id_for_digest(const PromptDigest& d) {

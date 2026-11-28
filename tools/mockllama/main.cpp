@@ -83,6 +83,16 @@ struct Cfg {
   int slots = 1;                  // --slots (mirrors llama-server -np)
   std::vector<std::string> models{ "mock-model" };
   double speed = 4.0;             // --speed tok/s (streaming pace + timings)
+  // --speed-after N=VAL: generations 1..N report --speed, N+1.. report VAL
+  // (TIMINGS REPORTING ONLY — streaming pacing keeps --speed). Models a box
+  // that got faster/slower mid-life so the M6c drift witness can be pinned.
+  int64_t speed_after = 0;        // 0 = disabled
+  double speed_after_val = 0.0;
+  // --load-curve reciprocal (M6d): the REPORTED per-stream tps follows
+  // speed/k at k concurrent streams (taddy-class, decision #31). "flat"
+  // (default) = speed regardless of k (jaguar-class). Timings-only like
+  // --speed-after: streaming pacing and prompt_ms keep the nominal --speed.
+  bool load_reciprocal = false;
   int64_t first_token_delay_ms = 0;
   int64_t tokens = 8;             // --tokens (completion length)
   bool hold = false;
@@ -410,10 +420,43 @@ json::Value usage_object(int64_t prompt_chars, int64_t tokens) {
 
 // §2: timing_ms carries prompt_eval_ms = f(uncached_chars / speed) so
 // integration tests can assert cache affinity through reported timings.
-json::Value timing_object(int64_t uncached_chars, int64_t tokens) {
+// Also carries the REAL llama.cpp `timings` key names additively
+// (modules/perf.md §5, decision #33): prompt_n/prompt_ms/cache_n/predicted_n/
+// predicted_per_second — mock doctrine: 1 char = 1 token, speed is nominal.
+json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
+                          int64_t tokens) {
+  // --speed-after: one call == one reported generation (both completion
+  // paths call exactly once), so the switch point counts itself.
+  static std::atomic<uint64_t> reported{0};
+  double es = g_cfg.speed;
+  if (g_cfg.speed_after > 0 &&
+      reported.fetch_add(1, std::memory_order_relaxed) >=
+          static_cast<uint64_t>(g_cfg.speed_after))
+    es = g_cfg.speed_after_val;
+  const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / es;
+  // --load-curve reciprocal (M6d, decision #31): the reported DECODE rate
+  // falls with the number of streams sharing the box (self included — the
+  // slot gate has not released yet at timing time). Prefill timings stay
+  // nominal: prefill bandwidth is not what the curve models.
+  double decode = es;
+  if (g_cfg.load_reciprocal) {
+    int k = 1;
+    {
+      std::lock_guard<std::mutex> lk(g_mock.gate_mtx);
+      k = g_mock.inflight > 0 ? g_mock.inflight : 1;
+    }
+    if (k > 1) decode = es / static_cast<double>(k);
+  }
   json::Value t = json::Value::object();
-  t["prompt_eval_ms"] = json::Value(static_cast<double>(uncached_chars) * 1000.0 / g_cfg.speed);
-  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / g_cfg.speed);
+  t["prompt_eval_ms"] = json::Value(prompt_ms);
+  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / decode);
+  t["prompt_n"] = json::Value(uncached_chars);
+  t["prompt_ms"] = json::Value(prompt_ms);
+  t["cache_n"] = json::Value(prompt_chars > uncached_chars
+                                 ? prompt_chars - uncached_chars
+                                 : int64_t{0});
+  t["predicted_n"] = json::Value(tokens);
+  t["predicted_per_second"] = json::Value(decode);
   return t;
 }
 
@@ -444,7 +487,13 @@ std::string sse_chunk(std::string_view model, int64_t created, bool chat,
   root["choices"] = json_array({std::move(choice)});
   if (last) {
     if (usage) root["usage"] = *usage;
-    if (timing) root["timing_ms"] = *timing;
+    // `timing_ms` is mockllama's legacy key (§2); `timings` mirrors the REAL
+    // llama.cpp key name (modules/perf.md §5) so the proxy's C7c extraction
+    // exercises production key paths. Same object under both names.
+    if (timing) {
+      root["timing_ms"] = *timing;
+      root["timings"] = *timing;
+    }
   }
   return "data: " + json::dump(root) + "\n\n";
 }
@@ -637,7 +686,7 @@ bool stream_completion(Sink& sink, std::string_view model, bool chat, int64_t un
     if (g_cfg.fail_after > 0 && events >= g_cfg.fail_after) return false;  // mid-stream drop
   }
   const json::Value usage = usage_object(prompt_chars, g_cfg.tokens);
-  const json::Value timing = timing_object(uncached, g_cfg.tokens);
+  const json::Value timing = timing_object(uncached, prompt_chars, g_cfg.tokens);
   sink.write_chunk(bs(sse_chunk(model, created, chat, std::nullopt, true, &usage, &timing,
                                 g_cfg.tokens == 0)));
   ++events;
@@ -669,7 +718,8 @@ void full_completion(Sink& sink, std::string_view model, bool chat, int64_t unca
   root["model"] = json::Value(std::string(model));
   root["choices"] = json_array({std::move(choice)});
   root["usage"] = usage_object(prompt_chars, g_cfg.tokens);
-  root["timing_ms"] = timing_object(uncached, g_cfg.tokens);
+  root["timing_ms"] = timing_object(uncached, prompt_chars, g_cfg.tokens);
+  root["timings"] = root["timing_ms"];  // real llama.cpp key name (perf.md §5)
   Headers extra;
   if (g_cfg.echo_session && !session.empty()) extra.add("X-LLMP-Session", session);
   send_json(sink, 200, root, &extra);
@@ -810,7 +860,7 @@ void handle_control_only(Request&& req, Sink& sink) {
 void usage() {
   std::printf(
       "usage: mockllama --port P [--slots N] [--model NAME[,NAME2]]\n"
-      "                 [--speed TOKS] [--first-token-delay MS] [--tokens N]\n"
+      "                 [--speed TOKS] [--speed-after N=VAL] [--first-token-delay MS] [--tokens N]\n"
       "                 [--hold] [--control-port P]\n"
       "                 [--fail-connect] [--fail-health] [--no-slots-endpoint]\n"
       "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
@@ -872,6 +922,36 @@ bool parse_args(int argc, char** argv) {
         return false;
       }
       g_cfg.speed = s;
+    } else if (key == "--speed-after") {
+      // N=VAL — report VAL in timings from generation N+1 on (drift tests).
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      const size_t eqp = val.find('=');
+      if (eqp == std::string::npos) {
+        std::fprintf(stderr, "mockllama: --speed-after wants N=VAL\n");
+        return false;
+      }
+      if (!parse_i64(val.substr(0, eqp), g_cfg.speed_after) ||
+          g_cfg.speed_after <= 0) {
+        std::fprintf(stderr, "mockllama: bad --speed-after N\n");
+        return false;
+      }
+      errno = 0;
+      const std::string vstr(val.substr(eqp + 1));  // must OUTLIVE end2
+      char* end2 = nullptr;
+      g_cfg.speed_after_val = std::strtod(vstr.c_str(), &end2);
+      if (errno != 0 || !end2 || *end2 != '\0' || !(g_cfg.speed_after_val > 0.0)) {
+        std::fprintf(stderr, "mockllama: bad --speed-after VAL\n");
+        return false;
+      }
+    } else if (key == "--load-curve") {
+      // M6d: reported per-stream tps vs concurrency (timings only, see Cfg).
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val == "flat") g_cfg.load_reciprocal = false;
+      else if (val == "reciprocal") g_cfg.load_reciprocal = true;
+      else {
+        std::fprintf(stderr, "mockllama: --load-curve wants flat|reciprocal\n");
+        return false;
+      }
     } else if (key == "--first-token-delay") {
       if (!take_value(argc, argv, i, arg, val)) return false;
       if (!parse_i64(val, g_cfg.first_token_delay_ms) || g_cfg.first_token_delay_ms < 0) {

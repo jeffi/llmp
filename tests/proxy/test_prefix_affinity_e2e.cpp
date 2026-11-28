@@ -156,8 +156,16 @@ TEST(affinity_warm_followup_queues_at_full_backend_then_lands) {
   wait_resolved(env, bb1.digest, "b2");
 
   // 4. Free b1's slot: the queue head (a's warm turn) is admitted THERE.
+  // Gate on HELD (parked, releasable), not ACTIVE (arrived): between the
+  // mock's inflight++ and park_until_release's held.push_back sits parse →
+  // slot-pick → head-write — a window that load stretches. Releasing against
+  // active==1 can race the still-empty held deque, the release matches 0,
+  // a2 parks forever, and the join below deadlocks (observed on Linux).
   release_held(ctl1, 1);
-  REQUIRE(wait_until([&] { return state_int(ctl1, "active_requests") == 1; }, latency(5000)));
+  REQUIRE_MSG(wait_until([&] { return state_int(ctl1, "held_requests") == 1; },
+                          latency(5000)),
+              "queued turn never parked at b1");
+  CHECK_EQ(state_int(ctl1, "active_requests"), 1);  // a2 landed on b1 (§7.2)
   const int64_t b2_after = state_int(ctl2, "requests_total");  // fresh baseline
   CHECK(no_new_backend_requests(ctl2, b2_after));  // a landed on b1, not b2
 

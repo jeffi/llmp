@@ -159,9 +159,10 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L5 | `util` logger internal | stderr/file serialization | **leaf** |
 | L6 | app EvictSink queue `mtx_` | bounded notice deque (cap 256) | push-side callable from under L3; overflow alert **L6 → L4**; otherwise leaf |
 | L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
+| L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers, hot-bin reads from `score()` under L3 (M6c §7.1 — short read, never re-enters core); never calls out while held |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
-(L1, L2, L4, L5, L7, L8) are never held while acquiring anything else; legal
+(L1, L2, L4, L5, L7, L8, L9) are never held while acquiring anything else; legal
 nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
 (including L3): the kernel's resolution path releases L3 *first*, then takes
 the ticket's L8 to store the outcome and notify. Consequences, pinned by
@@ -301,6 +302,19 @@ struct Options {                 // default-constructible; every field defaulted
   bool     send_backend_header = true;  // --no-backend-header opt-out (§8)
   Duration client_idle_timeout = 3600s; // server-side keep-alive idle (§8)
   Duration connect_timeout     = 5s;    // client-side (§8)
+  // Self-tuning state (M6b, §5.6): empty state_file disables all persistence.
+  std::string state_file;               // --state-file; unset = OFF
+  Duration state_save_interval = 60s;   // 0 = save on shutdown drain only
+  Duration stat_ttl = 7d;               // loaded samples older than this ignored
+  // M6f (decision #38): ALSO persist affinity bindings (same doc, additive
+  // root `bindings` key). validate(): requires state_file.
+  bool persist_bindings = false;
+  // Self-tuning tiers (M6c, §7.1, decision #35): Off unwires the perf
+  // pipeline completely. validate(): state_file requires a non-off tier;
+  // persist_bindings requires state_file; tune_min_samples >= 1.
+  TuneLevel tune = TuneLevel::Off;      // Off | Observe | Speed | Load | Cache
+  uint64_t  tune_min_samples = 20;      // PerfModel hot gate
+  Duration  tune_half_life = 600s;      // PerfModel slow-EWMA half-life
 };
 ```
 
@@ -478,17 +492,25 @@ using StatusEvent = std::variant<
   EvBackendState,    // {name, healthy, detail}
   EvRequestStart,    // {session, backend, kind, stream, req_bytes} — per attempt
   EvRequestProgress, // {session, backend, tokens}      (throttled ≥1 s/request)
-  EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags}
+  EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags,
+                     //  prompt_n, prompt_ms, cache_n, k_admit, k_end} — raw
+                     //  perf signals (decision #33): -1 = upstream silent;
+                     //  k_* = backend active slots incl. self at admit/done
   EvQueue,           // {backend|""=global, depth}      (join/leave, from Router)
   EvQueueTimeout,    // {session, backend|"", waited}   (429 path, from Router)
   EvAlert,           // {code, severity, detail}  one-shot runtime anomalies:
                      //  all_backends_down, erase_failed, slots_unsupported,
-                     //  evict_queue_overflow, probe_iteration_overrun
-                     //  (from Router/adapters/ticker/HealthPoller)
+                     //  evict_queue_overflow, probe_iteration_overrun,
+                     //  state_write_failed (M6b §5.6), perf_drift_suspect
+                     //  (M6c perf.md §3: Warn rising edge, Info recovery)
+                     //  (from Router/adapters/ticker/HealthPoller/app)
   EvSessionBound,    // {session, backend, reason: prefix|load|spill}
   EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
 class StatusSink { virtual void emit(const StatusEvent&) = 0; };  // non-blocking
 class StatusModel : public StatusSink { Snapshot snapshot(TimePoint) const; };
+class FanoutSink final : public StatusSink {  // composition (decision #33):
+  FanoutSink(std::vector<StatusSink*>);       // delivers to ALL targets in
+};                                            //  order; app wires the perf tap
 class View { virtual void render(TimePoint, StatusModel&) = 0; };  // own thread
 ```
 
@@ -523,7 +545,7 @@ Every cross-module call channel. New channels require amending this table
 | C5 | proxy → core | `AffinityIndex::index / touch / add_ref / drop_ref` | session, digest, backend | admit, finish | L3 |
 | C6 | proxy → http | `Client::post_stream(path, headers, raw body, on_head, chunk_cb, cancel)` | raw bytes out; **head at receipt via on_head (#22)**, chunks live | per forward/attempt | L2 (checkout only) |
 | C7 | http → proxy | `SseObserver::on_event(data_payload)`, `done_seen` | raw `data:` payloads (observation) | streamed chunks | none (worker-local) |
-| C7b | proxy → json | parse final SSE `data:` payload / buffered body for `usage` + `timings.predicted_per_second` | tps/usage resolution (proxy OWNS this parse) | stream end | none (worker-local) |
+| C7b | proxy → json | parse final SSE `data:` payload / buffered body for `usage` + `timings` (predicted_per_second AND the perf signals prompt_n/prompt_ms/cache_n — C7c, modules/perf.md §5) | tps/usage resolution + PerfModel raw inputs (proxy OWNS this parse) | stream end | none (worker-local) |
 | C8 | proxy → status | `emit(EvRequestStart/Progress/Done)` | lifecycle facts (Start per attempt, Done once) | steps 6/8/9 | L3-free → L4 |
 | C9 | core → status | `emit(EvBackendState/EvQueue/EvQueueTimeout/EvSessionBound/EvSessionEvicted)` | state facts | transitions, queue join/leave, timeout | L3 → L4 |
 | C10 | core → app → llamacpp | **`EvictSink`** (`std::function<void(EvictNotice)>`, non-blocking) injected into `AffinityIndex` by app; app-owned bounded queue (cap 256, drop-oldest + `EvAlert(evict_queue_overflow)`), drained by T3 ticker | {session, backend, reason} | `sweep()` TTL/LRU and `evict_backend()` (backend death) both deliver here | L3 → **L6** (sink queue); overflow alert L6 → L4 |
@@ -538,6 +560,7 @@ Every cross-module call channel. New channels require amending this table
 | C19 | status → views | `View::render(now, model)` | rendering pass | view tick / notify | L4 read |
 | C20 | ticker → http | `Client::reap_idle(now)` | close idle pool conns | every tick | L2 |
 | C21 | signal → all | `util::stop_requested` atomic + wakeup pipe; `Server::stop()` | shutdown | SIGINT/TERM | atomics (§4.4 whitelist) |
+| C22 | proxy → perf (app-wired fan-out, decision #33) | `status::FanoutSink{StatusModel, app::PerfTap}` → `PerfModel::ingest(backend, Sample)` | extended-Done raw signals: upstream timings + `k_admit`/`k_end` | per Done (only when the app wires a tap; Deps pointers null ⇒ channel absent) | **L9** (leaf); L3-free, same emit context as L4 |
 
 Ownership notes: `RequestRecord` is **owned by status** (the store); proxy only
 supplies `EvRequestDone` field values. `PromptDigest` is produced by core
@@ -546,6 +569,59 @@ creation). No module reaches into another's internals; the only injected
 callbacks are `Server::Handler`, `chunk_cb`, `EvictSink`, gauge providers,
 `StatusSink`, and the kernel's `AdmitFn` (ticket completion; §5.2/§7.2
 exactly-once + never-under-L3 rules) — all listed above.
+
+### 5.6 Performance model (perf module, self-tuning program M6a — decision #33)
+
+`perf::PerfModel` turns the raw signals riding on every `EvRequestDone`
+(upstream `timings` + llmp's `k_admit`/`k_end`) into per-backend,
+per-concurrency-bin EWMA statistics. Pure logic, injected clock, one leaf
+mutex (L9). The extended `done` record IS the sample record (no separate perf
+event); the app wires `PerfTap` through a `FanoutSink` (C22) and, while the
+Pipeline `Deps.perf` pointer is set, `GET /stats` carries an extra top-level
+`"perf"` section — `PerfModel::snapshot_json`, which doubles as the M6b
+persistence serialization. **Tier gate (M6c, decision #35):** those pointers
+are set only at `--tune != off` — at the default tier nothing is tapped, no
+`"perf"` section renders, no state I/O runs (`--state-file` there is a
+validate error). The speed tier reads hot bins through the core's pure
+`MeasuredSpeedSource` interface (§7.1); the load tier adds
+`core::PlacementOracle` — `tps_at(k)` at the candidate's k_after,
+`prefill_tps(name)` and the deployment-wide `gen_tokens` (root-level snapshot
+key since M6d, persisted with its own `age_s`; the state doc stays `ver:1` —
+additive keys are compatible both ways) — bridged by one app adapter
+(`PerfPlacementOracle`). `PerfTap` additionally edge-triggers
+`EvAlert(perf_drift_suspect)` (Warn rising / Info recovery, debounced per
+backend; the model only reports via `drift_suspect(name)`).
+**Persistence (M6b, plan §6):** `--state-file` (opt-in, no
+magic paths; unset ⇒ zero file I/O) makes the app write
+`{ver:1, saved_ts, backends:{name:{…,url}}}` atomically (tmp + rename) on
+`--state-save-interval` (default 60 s) and once after the shutdown joins;
+write failure = `EvAlert(state_write_failed)` + continue. Load runs once at
+startup before serving: missing/corrupt/unknown-version ⇒ cold start + one
+INFO; entries for unknown backend names or **changed URLs are discarded**
+(identity = name, decision #30); wall-clock elapsed since `saved_ts` is
+added to each entry's `age_s` (steady clock cannot cross restarts), then
+`PerfModel::load_json` applies the half-life weight discount and drops
+samples older than `--stat-ttl` (default 7 d). The file never contains
+prompt content. Unwired (the pointer default) ⇒ `/stats` byte-identical to
+v0.1.1 and no stats state beyond the StatusModel's own. Contract:
+[`modules/perf.md`](modules/perf.md). Routing use: `--tune=speed|load|cache` (§7.1).
+
+**Bindings persistence (M6f, plan §7, decision #38):** `--persist-bindings`
+(requires `--state-file`) adds a root-level `bindings` array to the SAME
+atomic doc — `[{session, backend(NAME), full:"<32 hex>", chain:["<32 hex>"
+…], age_s}]`. Hashes only (privacy invariant intact); `ver` stays 1, so old
+and new binaries interop both ways (unknown root keys ignored). Chain needs
+no extra cap: the §6.2 cost bound (#28) keeps it ≤ 64. Save reads the index
+through `for_each` (the leaf lock — §4.4); reload runs once at startup and
+rides the NORMAL `index()` path with a synthesized `PromptDigest{full,
+chain}` — `canonical` is never consulted there — so restored bindings emit
+ordinary `bind(load)` records and drive direct-admit like live ones. An
+entry's `age_s + (now − saved_ts) ≥ --session-ttl` drops it at load (the
+disk copy is simply already expired; the TTL sweep keeps runtime eviction
+ownership), survivors restart `last_seen` at boot (documented grace). No
+URL cross-check here, unlike perf stats: stale KV is HARMLESS — a stale
+binding mis-routes at most one request, which re-binds. Flag off ⇒ the
+array is neither written nor read; `--tune=off` still means zero file I/O.
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
@@ -693,8 +769,81 @@ in-flight status per narrative — the fake-clock choreography is pinned by
    flight; the integration test pins the choreography and asserts both
    variants.)
 
-`SelectionPolicy` is a virtual interface (`affinity_target()`, `score()`);
-`MeasuredPolicy` (future) would blend `RequestRecord`-derived tok/s EWMA.
+`SelectionPolicy` is a virtual interface (`affinity_target()`, `affinity_info()`
+M6d, `score()`);
+**Speed tier — `TunedPolicy` (M6c, self-tuning.md §5, decision #35).** Same
+formula, one substitution: `speed(b)` resolves through a protected virtual
+`static_hint(b)` — the base is the `speed=` hint; the speed tier returns the
+**hot** measured `tps@1` when available (else the hint). `MeasuredSpeedSource`
+(core, pure interface) keeps core dependency-free; the app adapts
+`perf::PerfModel` to it (k=1 bin only at this tier). Filters, warm penalty,
+active degradation, and tie-breaks are the code path above verbatim — one
+implementation, no fork — and a cold model yields the exact v0.1.1 table
+above (invariant: cold stat ⇒ static formula; `--tune=off` never constructs
+this policy at all). The hot read runs under L3 and must stay a short leaf
+read (perf.md §4). Rationale: a lying `speed=` hint stops mattering once a
+backend has real samples; placement becomes `measured_tps/(active+1)`, so a
+quiet box whose measured rate beats another's hint wins without any scheduler.
+`test_tuned_policy` pins the math; `test_tune_placement` pins the flip.
+
+**Load tier — `LoadPolicy` (M6d, self-tuning.md §15, decision #36).** Scores
+predicted effective THROUGHPUT so the kernel's MAX law and the tie-break
+chain above stay verbatim: `score(b) = tokens_est ÷ T(b)` where
+
+```
+k            = active(b) + 1                          // this request = stream #k
+tps(k|b)     = hot tps@k       else speed(b)/k         // cold prior = §7.1 law
+tokens_est   = hot gen_tokens  else 128                // deployment-wide mean
+uncached_tok = (canonical.len − hit_bytes) ÷ 4         // hit ONLY on the
+                                                       // affinity backend
+prefill_term = prefill hot ? uncached_tok ÷ prefill_tps(b) : 0
+queue_term   = b.queued_hint × (tokens_est ÷ tps) ÷ b.slots   // bound-FIFO wait
+T(b)         = tokens_est ÷ tps + prefill_term + queue_term
+score        = (tokens_est ÷ T) × warm_penalty-if-due — or VERBATIM §7.1
+               when both extra terms are 0 (pure rate swap, same ops)
+```
+
+ALL-COLD is the §7.1 table **bit-identically**: no prefill (cold), no queue,
+prior = `speed/(active+1)` — the same division and the same warm multiply,
+hence the same ties and the same tie-break outcomes (`test_load_policy`
+asserts exact doubles, incl. slots beyond the 8 perf bins where the cold
+prior must stay unclamped). **Visible behavior change** (the feature): a
+flat-curve box under load keeps its per-stream rate, so `tps@2` can beat an
+idle box's rate and a second agent lands on the busy box; a reciprocal box's
+`tps@2` halves and traffic moves off it — both pinned by
+`test_tune_load` against mock `--load-curve flat|reciprocal` (decision #31
+curves). `hit_bytes` reaches the policy as `RouteRequest.affinity`, stamped
+by the Router from ONE `affinity_info()` resolve (`AffinityIndex::Hit.depth`
+→ `hit_bytes_for`, §6.2 chain geometry) — `score()` remains pure (§7.1),
+and the `Backend::queued_hint` projection is stamped in `best_locked` under
+L3 for the scoring pass only. `PlacementOracle` (tps_at/prefill_tps/
+gen_tokens, all hot-gated) keeps core dependency-free; the app adapts
+`perf::PerfModel` (perf.md §5). Queued-ticket synth decisions (no digest)
+omit the prefill term honestly.
+
+**Cache tier — `CachePolicy` (M6e, self-tuning.md §17, decision #37).**
+Load scoring unchanged, except the BINARY warm penalty (the `×warm_penalty`
+above) is replaced by the arithmetic exactly where that arithmetic exists:
+the stay-warm cost is the congestion the request itself pays at `tps@k+1`
+(already in T) and the move cost is the full-prefill charge every non-holder
+candidate carries (already in T). The binary factor is dropped for a
+candidate ONLY when the pair is priced — digest present (prefill exists to
+charge), hot `prefill_tps` AND hot `tps@k_after` on THAT candidate, and a
+real cache relationship: the request's chain hit lands on this candidate
+(shared-prefix teams stop paying a stranger's reservation fee — defensive:
+with affinity resolving, the Router's direct-admit path normally bypasses
+scoring anyway), or the pass is a **bound-overflow spill**
+(`RouteRequest.bound_overflow`, stamped by the Router when the bound backend
+is full — the request was evicted by capacity, not contesting a
+reservation). Per-candidate gating: an unmeasured box keeps the penalty
+while its measured neighbour escapes in the same pass. Cold doctrine again:
+an empty model ⇒ `CachePolicy` scores are `LoadPolicy`'s bit-identically
+(and load's all-cold are §7.1's). The `ttft` stat deliberately stays OUT
+of the formula — TTFT differences are queue + prefill, both already terms
+of T; adding it double-counts. `test_cache_policy` pins the gating
+arithmetic; `test_tune_cache` pins the one Router-reachable divergence
+end-to-end (spill onto a foreign-held, fully measured fast box: penalized
+at `load`, admitted at `cache`).
 
 ### 7.2 Queuing (ticket kernel — shared by both llmp variants)
 
@@ -916,6 +1065,29 @@ Limits / logging / status:
                                   0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+  --tune off|observe|speed|load|cache
+                                  self-tuning tier (§7.1/§5.6, decisions
+                                  #35–#37); off (default) unwires the perf
+                                  pipeline: /stats and routing byte-identical
+                                  to v0.1.1; observe = collect only; speed =
+                                  hot measured tps@1 replaces the speed=
+                                  hint; load = predicted-throughput scoring
+                                  (tps@k_after, uncached prefill, queue);
+                                  cache = load + arithmetic replaces the
+                                  binary warm penalty where priced
+  --tune-min-samples N            default 20; hot gate for measurement use
+  --tune-half-life SEC            default 600; slow-EWMA half-life
+  --state-file PATH               persist perf state across restarts (§5.6);
+                                  unset = OFF (no file I/O at all); requires
+                                  --tune=observe or higher
+  --persist-bindings              also persist affinity bindings in that
+                                  same doc (§5.6, decision #38); requires
+                                  --state-file; stale-after-restart bindings
+                                  are harmless (one re-route, then re-bind)
+  --state-save-interval SEC       default 60; 0 = save on shutdown drain only
+                                  (the final drain write always happens)
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored on load (§5.6)
   -h, --help                      usage; -V, --version →
                                   "llmp <version> (<build type>, <compiler>)"
                                   from llmp/version.hpp (version.hpp is the

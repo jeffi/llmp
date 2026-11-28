@@ -118,6 +118,13 @@ TEST(defaults_when_only_backends) {
   CHECK_TRUE(o->send_backend_header);
   CHECK_EQ(o->client_idle_timeout, std::chrono::seconds(3600));
   CHECK_EQ(o->connect_timeout, std::chrono::seconds(5));
+  CHECK_EQ(o->state_file, "");  // M6b persistence OFF by default
+  CHECK_FALSE(o->persist_bindings);  // M6f: bindings ride --state-file, off too
+  CHECK_EQ(o->state_save_interval, std::chrono::seconds(60));
+  CHECK_EQ(o->stat_ttl, std::chrono::seconds(604800));  // 7 d
+  CHECK(o->tune == util::TuneLevel::Off);  // M6c: perf unwired by default
+  CHECK_EQ(o->tune_min_samples, 20u);
+  CHECK_EQ(o->tune_half_life, std::chrono::seconds(600));
 }
 
 // The spec's CLI section, exercised as one invocation touching EVERY flag.
@@ -154,6 +161,13 @@ TEST(full_example_invocation_every_flag) {
       "--status-interval", "5",
       "--no-request-log",
       "--no-backend-header",
+      "--state-file", "/tmp/llmp-cli-test-state.json",
+      "--persist-bindings",
+      "--state-save-interval", "30",
+      "--stat-ttl", "48h",
+      "--tune", "speed",
+      "--tune-min-samples", "5",
+      "--tune-half-life", "120",
   });
   const util::Options* o = opts_of(r);
   REQUIRE(o != nullptr);
@@ -200,6 +214,13 @@ TEST(full_example_invocation_every_flag) {
   CHECK_EQ(o->status_interval, std::chrono::seconds(5));
   CHECK_FALSE(o->request_log);
   CHECK_FALSE(o->send_backend_header);
+  CHECK_EQ(o->state_file, "/tmp/llmp-cli-test-state.json");
+  CHECK(o->persist_bindings);
+  CHECK_EQ(o->state_save_interval, std::chrono::seconds(30));
+  CHECK_EQ(o->stat_ttl, std::chrono::hours(48));
+  CHECK(o->tune == util::TuneLevel::Speed);
+  CHECK_EQ(o->tune_min_samples, 5u);
+  CHECK_EQ(o->tune_half_life, std::chrono::seconds(120));
   CHECK(util::validate(*o).empty());  // the whole invocation is a valid config
 }
 
@@ -213,6 +234,119 @@ TEST(key_value_equals_form) {
   REQUIRE(o->backends.size() == 1);
   CHECK_EQ(o->backends[0].name, "n");
   CHECK_EQ(static_cast<int>(o->backends[0].port), 9);
+}
+
+TEST(state_file_flags_edge_cases) {
+  {  // 0 is a LEGAL --state-save-interval (shutdown-only saves, M6b §6)
+    auto r = run({"--backend", "b=http://h:1", "--state-file", "/tmp/s.json",
+                  "--state-save-interval", "0"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK_EQ(o->state_save_interval, std::chrono::seconds(0));
+  }
+  {  // empty value rejected (a path-less state file is a config typo)
+    auto r = run({"--backend", "b=http://h:1", "--state-file", ""});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "--state-file must not be empty");
+  }
+  {  // missing value must not swallow the next flag
+    auto r = run({"--backend", "b=http://h:1", "--state-file", "--log-json"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "missing value for --state-file");
+  }
+}
+
+TEST(persist_bindings_flags) {  // M6f, decision #38
+  {  // parses bare; validates alongside --state-file (tune already implies)
+    auto r = run({"--backend", "b=http://h:1", "--tune", "observe",
+                  "--state-file", "/tmp/s.json", "--persist-bindings"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK(o->persist_bindings);
+    CHECK(util::validate(*o).empty());
+  }
+  {  // dead-flag rule: needs a state file to live in (same doctrine as #35)
+    auto r = run({"--backend", "b=http://h:1", "--tune", "observe",
+                  "--persist-bindings"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);  // PARSES — validate() is what rejects the combo
+    CHECK_CONTAINS(util::validate(*o), "--persist-bindings requires --state-file");
+  }
+  {  // boolean: a value is a usage error, not a silent truthy
+    auto r = run({"--backend", "b=http://h:1", "--persist-bindings=1"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "takes no value");
+  }
+}
+
+TEST(tune_flag_values_and_gates) {
+  {  // every tier parses (case-insensitive, = form too)
+    for (auto [arg, want] : std::vector<std::pair<const char*, util::TuneLevel>>{
+             {"off", util::TuneLevel::Off}, {"observe", util::TuneLevel::Observe},
+             {"OBSERVE", util::TuneLevel::Observe}, {"speed", util::TuneLevel::Speed},
+             {"load", util::TuneLevel::Load}, {"cache", util::TuneLevel::Cache}}) {
+      auto r = run({"--backend", "b=http://h:1", "--tune", arg});
+      const util::Options* o = opts_of(r);
+      REQUIRE(o != nullptr);
+      CHECK(o->tune == want);
+      CHECK(util::validate(*o).empty());
+    }
+  }
+  {  // garbage value
+    auto r = run({"--backend", "b=http://h:1", "--tune=ultraspeed"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "invalid value for --tune");
+    CHECK_CONTAINS(*e, "off|observe|speed|load|cache");
+  }
+  {  // missing value must not swallow the next flag
+    auto r = run({"--backend", "b=http://h:1", "--tune", "--log-json"});
+    const std::string* e = err_of(r);
+    REQUIRE(e != nullptr);
+    CHECK_CONTAINS(*e, "missing value for --tune");
+  }
+  {  // knobs parse
+    auto r = run({"--backend", "b=http://h:1", "--tune=observe",
+                  "--tune-min-samples", "3", "--tune-half-life", "0.5"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK_EQ(o->tune_min_samples, 3u);
+    CHECK_EQ(o->tune_half_life, std::chrono::milliseconds(500));
+    CHECK(util::validate(*o).empty());
+  }
+  {  // 0 samples would make every empty bin "hot" — rejected by validate
+    auto r = run({"--backend", "b=http://h:1", "--tune=observe",
+                  "--tune-min-samples", "0"});
+    REQUIRE(opts_of(r) != nullptr);  // parses; validate owns the >= 1 rule
+    CHECK_CONTAINS(util::validate(*opts_of(r)), "--tune-min-samples");
+  }
+}
+
+TEST(state_file_requires_a_tune_tier) {
+  {  // M6c/decision #35: at off NOTHING is collected ⇒ a state file is a typo
+    auto r = run({"--backend", "b=http://h:1", "--state-file", "/tmp/s.json"});
+    REQUIRE(opts_of(r) != nullptr);  // parses; the COMBINATION is invalid
+    const std::string verr = util::validate(*opts_of(r));
+    CHECK_CONTAINS(verr, "--state-file requires --tune=observe");
+  }
+  {  // every non-off tier makes persistence meaningful
+    for (const char* t : {"observe", "speed", "load", "cache"}) {
+      auto r = run({"--backend", "b=http://h:1", "--tune", t,
+                    "--state-file", "/tmp/s.json"});
+      const util::Options* o = opts_of(r);
+      REQUIRE(o != nullptr);
+      CHECK(util::validate(*o).empty());
+    }
+  }
+  {  // the M6b durations remain valid on their own (harmless when inert)
+    auto r = run({"--backend", "b=http://h:1", "--state-save-interval", "5",
+                  "--stat-ttl", "2h"});
+    REQUIRE(opts_of(r) != nullptr);
+    CHECK(util::validate(*opts_of(r)).empty());
+  }
 }
 
 TEST(base_options_are_applied_onto_config_file_hook_point) {

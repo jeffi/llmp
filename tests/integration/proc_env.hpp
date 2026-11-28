@@ -16,6 +16,7 @@
 //
 // Every test using this needs a CUSTOM main calling itest::resolve_bins(argv[0])
 // before any case runs (mockllama_proc.hpp contract).
+#include <llmp/test/send_nosignal.hpp>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
@@ -232,12 +233,16 @@ class RawConn {
   bool connect(uint16_t port) {
     fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd_ < 0) return false;
-    // macOS lacks MSG_NOSIGNAL: without SO_NOSIGPIPE, a write after the peer
-    // closed raises SIGPIPE and kills the test process before any assertion
-    // can report (observed in test_smoke_bench). With it, send() returns
-    // EPIPE and post() fails cleanly.
+    // Two-layer SIGPIPE masking (net.cpp §5 doctrine, ported for Linux):
+    // macOS/BSD have SO_NOSIGPIPE per socket; Linux lacks it but honors
+    // MSG_NOSIGNAL on send (LLMP_SEND_NOSIGNAL below). Without EITHER, a
+    // write after the peer closed raises SIGPIPE and kills the test process
+    // before any assertion can report (observed in test_smoke_bench). With
+    // the mask, send() returns EPIPE and post() fails cleanly.
+#if defined(SO_NOSIGPIPE)
     const int nosig = 1;
     ::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+#endif
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
@@ -267,7 +272,8 @@ class RawConn {
     req += body;
     size_t sent = 0;
     while (sent < req.size()) {
-      const ssize_t n = ::send(fd_, req.data() + sent, req.size() - sent, 0);
+      const ssize_t n = ::send(fd_, req.data() + sent, req.size() - sent,
+                               LLMP_SEND_NOSIGNAL);
       if (n <= 0) return false;
       sent += static_cast<size_t>(n);
     }

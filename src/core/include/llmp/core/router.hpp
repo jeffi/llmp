@@ -25,9 +25,25 @@ class SelectionPolicy;
 class AffinityIndex;
 class Router;
 
+// Affinity resolution outcome with hit depth (M6d load tier): backend 0 =
+// no hit. hit_depth = leading checkpoints of the queried digest that match
+// (affinity resolve); hit_bytes is the Router-annotated byte translation
+// (digest hit_bytes_for) — filled only in the scoring view of RouteRequest.
+struct AffinityInfo { BackendId backend = 0; size_t hit_depth = 0;
+                      size_t hit_bytes = 0; };
+
 struct RouteRequest { SessionKey session; const PromptDigest* digest;
                       std::string_view model; util::TimePoint now;
-                      std::vector<BackendId> exclude; };  // retry blacklist (§7.3)
+                      std::vector<BackendId> exclude;  // retry blacklist (§7.3)
+                      // M6d: scoring-view annotation stamped by the Router
+                      // under L3 just before the selection loop; callers
+                      // leave the default {0} ⇒ "no hit" (static policies
+                      // ignore it entirely — v0.1.1 behavior unchanged).
+                      AffinityInfo affinity = {};
+                      // M6e cache tier: true while the BOUND backend is full
+                      // and the spill candidates are being scored (the
+                      // request was evicted by capacity, not choosing sides).
+                      bool bound_overflow = false; };
 enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
 

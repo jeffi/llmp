@@ -61,16 +61,21 @@ add_library(llmp_proxy STATIC)
 target_include_directories(llmp_proxy PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/include")
 target_link_libraries(llmp_proxy PUBLIC
-  llmp_util llmp_json llmp_http llmp_core llmp_status llmp_llamacpp)
+  llmp_util llmp_json llmp_http llmp_core llmp_status llmp_llamacpp llmp_perf)
 
-foreach(mod util json status http core llamacpp proxy)
+add_library(llmp_perf STATIC)
+target_include_directories(llmp_perf PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/perf/include")
+target_link_libraries(llmp_perf PUBLIC llmp_util llmp_json)
+
+foreach(mod util json status http core llamacpp proxy perf)
   file(GLOB ${mod}_srcs CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/src/${mod}/src/*.cpp")
   target_sources(llmp_${mod} PRIVATE ${${mod}_srcs})
 endforeach()
 
 foreach(tgt llmp_util llmp_json llmp_status llmp_http llmp_core
-            llmp_llamacpp llmp_proxy)
+            llmp_llamacpp llmp_proxy llmp_perf)
   llmp_warnings(${tgt})
 endforeach()
 
@@ -91,7 +96,14 @@ add_library(testkit INTERFACE)
 target_include_directories(testkit INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/testkit")
 target_link_libraries(testkit INTERFACE Threads::Threads)
 
-foreach(mod util json status http core llamacpp proxy)
+# Hardened sanitizer gates (hardening pass): Apple clang's UBSan runtime
+# defaults to halt_on_error=0 — a runtime error PRINTS a banner and the test
+# still exits 0 (ctest hides passing-test output, so latent UB is invisible).
+# Make any UBSan report FAIL, with a stack trace, in every build (the var is
+# inert where no sanitizer runtime is linked; harmless under TSan).
+set(llmp_san_env "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
+foreach(mod util json status http core llamacpp proxy perf)
   file(GLOB mod_tests CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/${mod}/test_*.cpp")
   foreach(tsrc ${mod_tests})
@@ -105,7 +117,7 @@ foreach(mod util json status http core llamacpp proxy)
       set(labels "${labels};concurrency")
     endif()
     set_tests_properties(${tname} PROPERTIES
-      ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}"
+      ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK};${llmp_san_env}"
       LABELS "${labels}")
   endforeach()
 endforeach()
@@ -120,7 +132,8 @@ foreach(tsrc ${integ_tests})
   llmp_warnings(${tname})
   add_test(NAME ${tname} COMMAND ${tname})
   set_tests_properties(${tname} PROPERTIES
-    ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK}" LABELS "integration")
+    ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK};${llmp_san_env}"
+    LABELS "integration")
 endforeach()
 
 # test_acquire_wrapper uses real threads (L8 ticket waits + foreign releases)

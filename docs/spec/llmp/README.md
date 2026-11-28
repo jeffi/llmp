@@ -21,6 +21,7 @@ log #17 and the sanctioned poll/reactor migration).
 | [modules/core.md](modules/core.md) | `core` — backends, affinity index, router, leases, queues, policies (pure logic, no I/O) |
 | [modules/llamacpp.md](modules/llamacpp.md) | `llamacpp` — health polling, /slots monitoring, slot erase |
 | [modules/proxy.md](modules/proxy.md) | `proxy` — request pipeline, streaming relay, retry |
+| [modules/perf.md](modules/perf.md) | `perf` — self-tuning performance model (M6a, observe-only) |
 | [modules/app-integration.md](modules/app-integration.md) | `app`, `mockllama` test server, integration tests, real-hardware test scripts |
 
 ## Decision Log (agreed during planning discussion)

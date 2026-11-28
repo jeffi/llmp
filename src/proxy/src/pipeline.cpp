@@ -19,6 +19,7 @@
 
 #include <llmp/core/session.hpp>
 #include <llmp/http/sse.hpp>
+#include <llmp/perf/perf.hpp>
 #include <llmp/status/view.hpp>
 #include <llmp/util/log.hpp>
 
@@ -142,36 +143,77 @@ void respond_method_not_allowed(http::Server::Sink& sink, std::string_view allow
   sink.write_chunk(span_of(text));
 }
 
-// C7b (llmp-spec §5.5 — the proxy OWNS this parse): best-effort read of
-// timings.predicted_per_second from a completion JSON text. Parse failure is
-// silent — the caller falls back to the computed t/s.
-std::optional<double> extract_backend_tps(std::string_view json_text) {
-  if (json_text.empty()) return std::nullopt;
-  auto parsed = json::parse(json_text);
-  const auto* v = std::get_if<json::Value>(&parsed);
-  if (!v || !v->is_object()) return std::nullopt;
-  const json::Value& t = v->at("timings");
-  if (!t.is_object()) return std::nullopt;
+// C7b/C7c (llmp-spec §5.5 — the proxy OWNS this parse): best-effort read of
+// the llama.cpp `timings` object (predicted_per_second + the perf signals).
+// Missing keys and parse failure leave the respective optional empty — the
+// caller keeps its computed fallback, silently (C7b doctrine).
+struct BufferedTimings {
+  std::optional<uint64_t> tokens;  // usage.completion_tokens (buffered only)
+  std::optional<double> tps;       // timings.predicted_per_second
+  std::optional<int64_t> prompt_n;
+  std::optional<double> prompt_ms;
+  std::optional<int64_t> cache_n;
+};
+
+namespace {
+
+void fill_timings(const json::Value& root, BufferedTimings& out) {
+  const json::Value& t = root.at("timings");
+  if (!t.is_object()) return;
   const json::Value& pps = t.at("predicted_per_second");
-  if (!pps.is_number()) return std::nullopt;
-  const double d = pps.as_double(-1.0);
-  if (!(d > 0.0)) return std::nullopt;
-  return d;
+  if (pps.is_number()) {
+    const double d = pps.as_double(-1.0);
+    if (d > 0.0) out.tps = d;
+  }
+  const json::Value& pn = t.at("prompt_n");
+  if (pn.is_number()) {
+    const int64_t n = pn.as_int(-1);
+    if (n >= 0) out.prompt_n = n;
+  }
+  const json::Value& pm = t.at("prompt_ms");
+  if (pm.is_number()) {
+    const double d = pm.as_double(-1.0);
+    if (d >= 0.0) out.prompt_ms = d;
+  }
+  const json::Value& cn = t.at("cache_n");
+  if (cn.is_number()) {
+    const int64_t n = cn.as_int(-1);
+    if (n >= 0) out.cache_n = n;
+  }
 }
 
-// Best-effort usage.completion_tokens from a buffered (non-stream) body.
-std::optional<uint64_t> extract_usage_tokens(std::string_view json_text) {
-  if (json_text.empty()) return std::nullopt;
+}  // namespace
+
+// Every in-band signal of a buffered (non-stream) completion body.
+BufferedTimings extract_buffered_timings(std::string_view json_text) {
+  BufferedTimings out;
+  if (json_text.empty()) return out;
   auto parsed = json::parse(json_text);
   const auto* v = std::get_if<json::Value>(&parsed);
-  if (!v || !v->is_object()) return std::nullopt;
+  if (!v || !v->is_object()) return out;
   const json::Value& u = v->at("usage");
-  if (!u.is_object()) return std::nullopt;
-  const json::Value& ct = u.at("completion_tokens");
-  if (!ct.is_number()) return std::nullopt;
-  const int64_t n = ct.as_int(-1);
-  if (n < 0) return std::nullopt;
-  return static_cast<uint64_t>(n);
+  if (u.is_object()) {
+    const json::Value& ct = u.at("completion_tokens");
+    if (ct.is_number()) {
+      const int64_t n = ct.as_int(-1);
+      if (n >= 0) out.tokens = static_cast<uint64_t>(n);
+    }
+  }
+  fill_timings(*v, out);
+  return out;
+}
+
+// The last SSE payload of a stream may carry the full usage+timings object
+// (llama.cpp's final event). `tokens` stays empty here: streamed token count
+// remains the SSE-event approximation (§5.3) — only timings are harvested.
+BufferedTimings extract_stream_tail_timing(std::string_view json_text) {
+  BufferedTimings out;
+  if (json_text.empty()) return out;
+  auto parsed = json::parse(json_text);
+  const auto* v = std::get_if<json::Value>(&parsed);
+  if (!v || !v->is_object()) return out;
+  fill_timings(*v, out);
+  return out;
 }
 
 const char* error_name(http::Client::Error e) {
@@ -193,7 +235,13 @@ const char* error_name(http::Client::Error e) {
 }  // namespace
 
 // ------------------------------------------------------------ construction --
-Pipeline::Pipeline(Deps deps) : deps_(std::move(deps)) {}
+Pipeline::Pipeline(Deps deps)
+    : deps_(std::move(deps)),
+      bus_([this] {
+        std::vector<status::StatusSink*> t{&deps_.status_model};
+        if (deps_.event_tap != nullptr) t.push_back(deps_.event_tap);
+        return t;
+      }()) {}
 
 // ------------------------------------------------------------- classify ----
 Classified classify(const http::Request& req) {
@@ -330,10 +378,17 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
     case Classified::Kind::Models:
       write_json_response(sink, 200, deps_.models.oai_models_document());  // C16, L7 only
       return;
-    case Classified::Kind::Stats:
-      write_json_response(sink, 200,
-                          status::render_stats(deps_.status_model.snapshot(util::now())));  // C17
+    case Classified::Kind::Stats: {
+      json::Value stats =
+          status::render_stats(deps_.status_model.snapshot(util::now()));  // C17
+      // C7c (modules/perf.md §5): observe-only perf section. The Deps pointer
+      // is null unless the app wired a PerfModel ⇒ /stats stays byte-identical
+      // to v0.1.1 without it.
+      if (deps_.perf != nullptr)
+        stats["perf"] = deps_.perf->snapshot_json(util::now());
+      write_json_response(sink, 200, stats);
       return;
+    }
     default:
       break;  // proxyable kinds continue the lifecycle
   }
@@ -377,7 +432,7 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
   const bool stream = cls.wants_stream;
   const std::string kind = cls.kind == Classified::Kind::ChatCompletions ? "chat"
                                                                          : "completion";
-  status::StatusSink& bus = deps_.status_model;
+  status::StatusSink& bus = bus_;  // StatusModel + optional perf tap (§ perf.md §5)
 
   const util::TimePoint t_start = util::now();
   int out_status = 0;  // relayed backend status, or llmp-generated outcome
@@ -388,7 +443,23 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
   util::TimePoint t_head{};
   util::TimePoint t_first{};
   std::optional<double> backend_tps;  // timings.predicted_per_second (C7b)
+  // C7c perf sampling (modules/perf.md §5): in-band timings + llmp's own
+  // concurrency accounting. -1 = upstream did not report the key.
+  int64_t perf_prompt_n = -1;
+  double perf_prompt_ms = -1.0;
+  int64_t perf_cache_n = -1;
+  int perf_k_admit = 0;  // active slots on the backend right after admit
+  int perf_k_end = 0;    // active slots at completion (self still held)
   std::string done_backend;
+
+  // Active-slot count for one backend (k sampling source, perf.md §3):
+  // Router::stats() is the lock-protected snapshot; cheap at admit/done only.
+  auto active_on = [this](const std::string& name) {
+    int total = 0;
+    for (const auto& bs : deps_.router.snapshot(util::now()))
+      if (bs.cfg.name == name) total += bs.active;
+    return total;
+  };
 
   for (int attempt = 1;; ++attempt) {
     // Cancel composes stop ∨ client hangup (§7.2: a queued-client hangup
@@ -428,6 +499,7 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
     deps_.affinity.index(session_id, digest, bid, util::now());
     deps_.affinity.add_ref(session_id);
     admitted_any = true;
+    perf_k_admit = active_on(done_backend);  // C7c: self included, slot held
     bus.emit(status::EvRequestStart{session_id, done_backend, kind, stream, req_bytes});
 
     http::Client* client = nullptr;
@@ -545,7 +617,11 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
           },
           cancel_up);
       out_tokens = sse_events;  // SSE events approximate streamed tokens (§5.3)
-      backend_tps = extract_backend_tps(last_event_payload);
+      const BufferedTimings tg = extract_stream_tail_timing(last_event_payload);
+      backend_tps = tg.tps;  // C7b: upstream-reported decode speed wins
+      if (tg.prompt_n) perf_prompt_n = static_cast<int64_t>(*tg.prompt_n);
+      if (tg.prompt_ms) perf_prompt_ms = *tg.prompt_ms;
+      if (tg.cache_n) perf_cache_n = static_cast<int64_t>(*tg.cache_n);
       if (std::holds_alternative<http::Client::Stream>(r)) {
         action = client_aborted ? Action::Gone : Action::Complete;
       } else {
@@ -586,8 +662,12 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
           if (opts.send_backend_header) out_h.add(std::string(kBackendHeader), done_backend);
           sink.write_head(out_status, out_h);
           sink.write_chunk(span_of(resp->body));
-          backend_tps = extract_backend_tps(sv_of(resp->body));
-          out_tokens = extract_usage_tokens(sv_of(resp->body)).value_or(0);
+          const BufferedTimings bt = extract_buffered_timings(sv_of(resp->body));
+          backend_tps = bt.tps;
+          out_tokens = bt.tokens.value_or(0);
+          if (bt.prompt_n) perf_prompt_n = static_cast<int64_t>(*bt.prompt_n);
+          if (bt.prompt_ms) perf_prompt_ms = *bt.prompt_ms;
+          if (bt.cache_n) perf_cache_n = static_cast<int64_t>(*bt.cache_n);
         }
       } else {
         fwd_err = std::get<http::Client::Error>(r);
@@ -670,9 +750,12 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
     // 499 = client hung up before ANYTHING was relayed to it (the backend
     // status may have been received upstream, but the client never saw it).
     const int done_status = client_aborted ? 499 : out_status;
+    perf_k_end = active_on(done_backend);  // C7c: BEFORE lease release
     bus.emit(status::EvRequestDone{session_id, done_backend, done_status,
                                    ms_between(t_start, t_head), ms_between(t_start, t_end),
-                                   out_tokens, tps, client_aborted, upstream_failed, retried});
+                                   out_tokens, tps, client_aborted, upstream_failed, retried,
+                                   perf_prompt_n, perf_prompt_ms, perf_cache_n,
+                                   perf_k_admit, perf_k_end});
   }
   lease.reset();  // lease released (dtor) BEFORE touch, per §2 step 9 order
   deps_.affinity.touch(session_id, util::now());  // last_seen refreshed on finish

@@ -23,6 +23,10 @@ struct Backend {                    // fields guarded by Router::mtx_ (L3)
   std::string last_error;
   std::optional<std::string> warm_holder;   // session whose cache lives here
   util::TimePoint warm_since;               // refreshed at admit AND release (§7.1)
+  // M6d (load tier): projection of this backend's bound-FIFO depth, stamped
+  // by the Router under L3 immediately before every score() pass. Valid ONLY
+  // inside selection; no other reader, never persisted.
+  int queued_hint = 0;
   bool healthy() const { return health == HealthState::Healthy; }
 };
 

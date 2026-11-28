@@ -124,11 +124,22 @@ TEST(smoke_bench_overhead_and_sse) {
   const double ovh_max = percentile(add_ms, 1.00);
   // Build flavor of THIS test binary (the figures below are read for
   // v2-headroom tracking — the label must not lie). clang lacks
-  // __SANITIZE_THREAD__; GCC lacks __has_feature (decision #29).
-#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+  // __SANITIZE_THREAD__; GCC's preprocessor cannot even lex __has_feature
+  // inside #if when short-circuited behind && ("missing binary operator
+  // before token '(", gcc-13/Ubuntu 24.04), so the feature check must be
+  // nested, not guarded (decision #29).
+#if defined(__SANITIZE_THREAD__)
   const char* const flavor = "TSan build";
-#elif defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#elif defined(__SANITIZE_ADDRESS__)
   const char* const flavor = "ASan build";
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+  const char* const flavor = "TSan build";
+#  elif __has_feature(address_sanitizer)
+  const char* const flavor = "ASan build";
+#  else
+  const char* const flavor = "native build";
+#  endif
 #else
   const char* const flavor = "native build";
 #endif

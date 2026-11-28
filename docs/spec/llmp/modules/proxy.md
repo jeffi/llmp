@@ -20,6 +20,10 @@ class Pipeline {
     const util::Options& opts;
     std::map<std::string, http::Client*> clients_by_backend;  // keyed by name
     std::atomic<bool>& stop_requested;
+    // M6a (modules/perf.md §5, decision #33). Both null (default) ⇒ behavior
+    // byte-identical to v0.1.1 (no fan-out tap; /stats carries no "perf").
+    status::StatusSink* event_tap = nullptr;  // receives every event too
+    const perf::PerfModel* perf = nullptr;    // merged as /stats["perf"]
   };
   explicit Pipeline(Deps);
   void handle(http::Request&&, http::Server::Sink&);   // the http::Server handler
@@ -47,7 +51,8 @@ Routes + methods (llmp-spec §8): `POST /v1/chat/completions`,
 doc; `GET|HEAD /health` → llmp's own health `{"status":"ok"}` always 200 (even
 if all backends down — llmp is up; backend status lives in `/stats`);
 `GET|HEAD /stats` → `status::render_stats(status_model.snapshot(now))`
-(llmp-spec §5.3/§5.4); wrong method on a known path → 405 + `Allow`; anything
+(llmp-spec §5.3/§5.4), plus the `"perf"` section from `deps.perf` when that
+pointer is set (§5.6, decision #33); wrong method on a known path → 405 + `Allow`; anything
 else → 404 OpenAI-shaped error body. Unknown `/v1/*` paths are NOT forwarded
 to backends in v1 (explicit non-goal; avoids surprise surfaces).
 
@@ -85,14 +90,19 @@ Pipeline sequence (chat/completions; completions identical modulo digest):
    **`usage`/`timings` extraction is proxy-owned (C7b):** at stream end (or on
    buffered completion), parse the last `data:` payload / body with `llmp::json`
    best-effort and read `timings.predicted_per_second` if present — parse
-   failure is silent (fall back to computed t/s). Emit `EvRequestProgress`
+   failure is silent (fall back to computed t/s). The same parse captures the
+   C7c perf signals `timings.prompt_n/prompt_ms/cache_n` for the extended Done
+   record (modules/perf.md §5, decision #33) — absent keys stay "not reported"
+   (-1) end to end. Emit `EvRequestProgress`
    **throttled to ≥ 1 s intervals** per request with the cumulative event count
    (status line t/s source). `client_gone` → set cancel flag → `RecvEof`
    upstream treated as clean abort (`client_aborted`).
 9. Complete: `drop_ref`; emit `EvRequestDone` with `tps` = backend-reported
    `timings.predicted_per_second` if captured, else tokens/(dur after first
-   token) (StatusModel files it into the per-backend ring); lease released
-   (dtor); `affinity.touch(session, now)`.
+   token) (StatusModel files it into the per-backend ring); `k_admit`/`k_end`
+   sampled from `Router::snapshot` — active slots incl. self, right after
+   admit and right before lease release (C7c, modules/perf.md §3); lease
+   released (dtor); `affinity.touch(session, now)`.
 
 Retry (§7.3): on `Client::Error` in {ConnectRefused, ConnectTimeout, ConnectDns,
 SendFailed, BadResponse, RecvEof, RecvTimeout} **before head received**, release lease, append the attempted backend

@@ -38,8 +38,11 @@ class StderrCapture {
  public:
   StderrCapture() {
     static int counter = 0;
+    // getpid(): concurrent instances of the same binary reset the static
+    // counter — shared paths let O_TRUNC eat each other's captures.
     path_ = (std::filesystem::temp_directory_path() /
-             ("llmp-status-cap-" + std::to_string(counter++) + ".log"))
+             ("llmp-status-cap-" + std::to_string(::getpid()) + "-" +
+              std::to_string(counter++) + ".log"))
                 .string();
     const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -519,7 +522,7 @@ TEST(test_jsonl_schema) {
       "ts,ev,session,backend,kind,stream,req_bytes",
       "ts,ev,session,backend,tokens",
       ("ts,ev,session,backend,status,ttft_ms,dur_ms,tokens,tps,client_aborted,"
-       "upstream_failed,retried"),
+       "upstream_failed,retried,prompt_n,prompt_ms,cache_n,k_admit,k_end"),
       "ts,ev,backend,depth",
       "ts,ev,session,backend,waited_ms",
       "ts,ev,code,severity,detail",
@@ -544,6 +547,13 @@ TEST(test_jsonl_schema) {
     CHECK_EQ(d.at("status").as_int(), 200);
     CHECK_EQ(d.at("ttft_ms").as_int(), 840);
     CHECK_EQ(d.at("dur_ms").as_int(), 12300);
+    // C7c perf fields exist with not-reported defaults (done_ev never sets
+    // them): pins the five new keys' TYPES, not just their names.
+    CHECK_EQ(d.at("prompt_n").as_int(-7), int64_t{-1});
+    CHECK(d.at("prompt_ms").is_number() && d.at("prompt_ms").as_double(0.0) == -1.0);
+    CHECK_EQ(d.at("cache_n").as_int(-7), int64_t{-1});
+    CHECK_EQ(d.at("k_admit").as_int(-7), int64_t{0});
+    CHECK_EQ(d.at("k_end").as_int(-7), int64_t{0});
     CHECK_EQ(d.at("tokens").as_int(), 214);
   const json::Value a = parse_json_str(lines[6]);
     CHECK_EQ(a.at("severity").as_string(), std::string("error"));

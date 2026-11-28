@@ -118,7 +118,10 @@ std::optional<AffinityIndex::Hit> AffinityIndex::resolve(const PromptDigest& d,
     }
     if (!best) continue;
     if (tied) return std::nullopt;  // still-tied candidates → unbound
-    return Hit{best->backend, best->session_id};
+    // depth = leading checkpoints of the QUERIED digest that match: chain
+    // values are exact prefix hashes at nested boundaries, so a value found
+    // at index i implies every leading index < i matches too (M6d §15).
+    return Hit{best->backend, best->session_id, i + 1};
   }
   return std::nullopt;
 }

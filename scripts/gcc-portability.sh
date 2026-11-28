@@ -30,7 +30,7 @@ echo "gcc-portability: using ${GCC} ($(${GCC} --version | head -1))"
 GEN="build/mac-debug-asan/generated"
 INC=(-Isrc/util/include -Isrc/json/include -Isrc/status/include
      -Isrc/http/include -Isrc/core/include -Isrc/llamacpp/include
-     -Isrc/proxy/include -Itestkit)
+     -Isrc/perf/include -Isrc/proxy/include -Itestkit)
 [[ -d "${GEN}" ]] && INC+=("-I${GEN}")
 WARN=(-Wall -Wextra -Wshadow -Wconversion -Werror)
 

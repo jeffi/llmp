@@ -59,7 +59,9 @@ inline void report(const char* file, int line, const std::string& what) {
 }
 
 // Timing slack (00-infra §4): every real-time latency assertion must go
-// through latency(ms); CI sets LLMP_TEST_SLACK=4. Raw ms assertions banned.
+// through latency(ms); CI hosts set the slack they measured for their
+// hardware (scripts/ci.sh default 4, constrained runners higher).
+// Raw ms assertions banned.
 inline double slack() {
   static double s = [] {
     const char* e = std::getenv("LLMP_TEST_SLACK");
@@ -126,10 +128,33 @@ inline bool wait_until(Pred pred, std::chrono::milliseconds timeout,
   return pred();
 }
 
+// CI case exclusions (LLMP_TEST_CASE_EXCLUDE: comma-separated case-name
+// substrings) let a named host skip specific cases whose bounds assume
+// faster hardware than the host provides (e.g. wall-clock-paced estimator
+// windows on 2-core runners). Skips print [ SKIP ], never silent, and a
+// binary whose cases all end up unrunned errors out — no silent green.
+inline bool case_excluded(const char* excl, const char* name) {
+  for (const char* t = excl; t && *t;) {
+    const char* comma = std::strchr(t, ',');
+    const std::size_t n = comma ? static_cast<std::size_t>(comma - t)
+                                : std::strlen(t);
+    const std::string tok(t, n);
+    if (!tok.empty() && std::strstr(name, tok.c_str()) != nullptr) return true;
+    if (!comma) break;
+    t = comma + 1;
+  }
+  return false;
+}
+
 inline int run_all(const char* filter) {
+  const char* excl = std::getenv("LLMP_TEST_CASE_EXCLUDE");
   int ran = 0, failed = 0;
   for (const auto& c : cases()) {
     if (filter && !std::strstr(c.name, filter)) continue;
+    if (excl && *excl && case_excluded(excl, c.name)) {
+      std::cout << "[ SKIP ] " << c.name << "\n";
+      continue;
+    }
     ++ran;
     case_failures() = 0;
     std::cout << "[ RUN  ] " << c.name << "\n";
@@ -198,6 +223,17 @@ inline int run_all(const char* filter) {
                            std::string("CHECK_CONTAINS: <") +                 \
                                ::llmp::test::show(llmp_h) +                   \
                                "> lacks <" + ::llmp::test::show(llmp_n) + ">"); \
+  } while (0)
+
+#define CHECK_EQ_MSG(a, b, msg)                                               \
+  do {                                                                        \
+    const auto& llmp_a = (a);                                                 \
+    const auto& llmp_b = (b);                                                 \
+    if (!(llmp_a == llmp_b))                                                  \
+      ::llmp::test::report(__FILE__, __LINE__,                                \
+                           std::string("CHECK_EQ(" #a ", " #b "): ") + (msg) +\
+                               " -> " + ::llmp::test::show(llmp_a) + " vs " + \
+                               ::llmp::test::show(llmp_b));                   \
   } while (0)
 
 #define REQUIRE(expr)                                                     \

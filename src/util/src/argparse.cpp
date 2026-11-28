@@ -69,6 +69,33 @@ Limits / logging / status:
   --status-interval SEC           default 10; 0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Self-tuning (M6):
+  --tune off|observe|speed|load|cache
+                                  default off = perf pipeline fully unwired
+                                  (routing and /stats identical to v0.1.1);
+                                  observe = collect stats, route unchanged;
+                                  speed = placement uses measured tps@1 where
+                                  hot (falls back to the speed= hint cold);
+                                  load = placement predicts completion time
+                                  (tps@k_after, prefill of uncached bytes,
+                                  queue wait) and scores throughput (§7.1);
+                                  cache = load + measured arithmetic replaces
+                                  the binary warm penalty where it can price
+                                  the stay-warm vs move trade (§7.1)
+  --tune-min-samples N            default 20; hot gate: samples in a stat bin
+                                  before a measurement outranks its hint
+  --tune-half-life SEC            default 600; EWMA half-life of the estimates
+  --state-file PATH               persist perf stats across restarts (requires
+                                  --tune=observe+); unset = OFF (no file I/O)
+  --persist-bindings              also persist affinity bindings in the state
+                                  file (requires --state-file); reload is
+                                  best-effort — a llama restart voids KV, and
+                                  one stale binding only mis-routes one request
+  --state-save-interval SEC       default 60 (final write always happens
+                                  during shutdown drain); 0 = shutdown only
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored
   -h, --help                      show this help
   -V, --version                   show version
 )";
@@ -296,7 +323,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
                k == "--health-interval" || k == "--offline-probe-interval" ||
                k == "--probe-timeout" || k == "--idle-conn-reap" ||
                k == "--connect-timeout" || k == "--tick-interval" ||
-               k == "--status-interval") {
+               k == "--status-interval" || k == "--state-save-interval" ||
+               k == "--stat-ttl" || k == "--tune-half-life") {
       if (!take(val)) return ParseResult{"missing value for " + k};
       Duration d;
       if (!parse_duration(val, d))
@@ -312,6 +340,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--connect-timeout") o.connect_timeout = d;
       else if (k == "--tick-interval") o.tick_interval = d;
       else if (k == "--status-interval") o.status_interval = d;
+      else if (k == "--state-save-interval") o.state_save_interval = d;
+      else if (k == "--stat-ttl") o.stat_ttl = d;
+      else if (k == "--tune-half-life") o.tune_half_life = d;
       else o.client_idle_timeout = d;
     } else if (k == "--bound-full-policy") {
       if (!take(val)) return ParseResult{"missing value for --bound-full-policy"};
@@ -367,16 +398,37 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
     } else if (k == "--log-file") {
       if (!take(val)) return ParseResult{"missing value for --log-file"};
       o.log_file = std::string(val);
+    } else if (k == "--tune") {
+      if (!take(val)) return ParseResult{"missing value for --tune"};
+      if (iequals(val, "off")) o.tune = TuneLevel::Off;
+      else if (iequals(val, "observe")) o.tune = TuneLevel::Observe;
+      else if (iequals(val, "speed")) o.tune = TuneLevel::Speed;
+      else if (iequals(val, "load")) o.tune = TuneLevel::Load;
+      else if (iequals(val, "cache")) o.tune = TuneLevel::Cache;
+      else
+        return ParseResult{"invalid value for --tune: " + quoted(val) +
+                           " (expected off|observe|speed|load|cache)"};
+    } else if (k == "--tune-min-samples") {
+      if (!take(val)) return ParseResult{"missing value for --tune-min-samples"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n))
+        return ParseResult{"invalid value for --tune-min-samples: " + quoted(val)};
+      o.tune_min_samples = n;  // >= 1 enforced by validate()
+    } else if (k == "--state-file") {
+      if (!take(val)) return ParseResult{"missing value for --state-file"};
+      if (val.empty()) return ParseResult{"--state-file must not be empty"};
+      o.state_file = std::string(val);
     } else if (k == "--erase-on-evict" || k == "--log-json" ||
                k == "--no-request-log" || k == "--no-backend-header" ||
-               k == "--no-warm-penalty") {
+               k == "--no-warm-penalty" || k == "--persist-bindings") {
       if (have_val)
         return ParseResult{k + " takes no value (got " + quoted(val) + ")"};
       if (k == "--erase-on-evict") o.erase_on_evict = true;
       else if (k == "--log-json") o.log_json = true;
       else if (k == "--no-request-log") o.request_log = false;
       else if (k == "--no-backend-header") o.send_backend_header = false;
-      else o.warm_penalty_enabled = false;
+      else if (k == "--no-warm-penalty") o.warm_penalty_enabled = false;
+      else o.persist_bindings = true;
     } else {
       return ParseResult{"unknown option: " + quoted(a) + " (try --help)"};
     }
