@@ -103,6 +103,15 @@ target_link_libraries(testkit INTERFACE Threads::Threads)
 # inert where no sanitizer runtime is linked; harmless under TSan).
 set(llmp_san_env "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 
+# NOTE(issues #1/#2): LLMP_TEST_SLACK must NOT be listed in the ENVIRONMENT
+# property below. $ENV{...} evaluates at CONFIGURE time and the property then
+# pins the child's value for every ctest run — a host that sets slack only
+# where it invokes ctest (scripts/ci.sh does exactly that) silently gets the
+# configure-time value (empty → slack 1), invalidating every latency() budget.
+# ctest already passes its OWN environment down to test processes, so a plain
+# runtime export propagates; the property stays reserved for the sanitizer
+# options that are genuinely build-tree facts.
+
 foreach(mod util json status http core llamacpp proxy perf)
   file(GLOB mod_tests CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/${mod}/test_*.cpp")
@@ -117,7 +126,7 @@ foreach(mod util json status http core llamacpp proxy perf)
       set(labels "${labels};concurrency")
     endif()
     set_tests_properties(${tname} PROPERTIES
-      ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK};${llmp_san_env}"
+      ENVIRONMENT "${llmp_san_env}"
       LABELS "${labels}")
   endforeach()
 endforeach()
@@ -132,7 +141,7 @@ foreach(tsrc ${integ_tests})
   llmp_warnings(${tname})
   add_test(NAME ${tname} COMMAND ${tname})
   set_tests_properties(${tname} PROPERTIES
-    ENVIRONMENT "LLMP_TEST_SLACK=$ENV{LLMP_TEST_SLACK};${llmp_san_env}"
+    ENVIRONMENT "${llmp_san_env}"
     LABELS "integration")
 endforeach()
 
