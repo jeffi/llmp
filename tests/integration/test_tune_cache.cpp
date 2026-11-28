@@ -51,12 +51,38 @@ std::string body(const std::string& content, bool stream) {
          content + "\"}],\"stream\":" + (stream ? "true" : "false") + "}";
 }
 
+// Bounded await with a pending timeline — see test_tune_load.cpp::
+// await_witnessed; prompts here are KB-scale so lines report size, not text.
+bool await_witnessed(RawConn& c, size_t size) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto budget = latency(30000);
+  const auto slice = latency(4000);
+  for (;;) {
+    const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    if (el >= budget) return c.done();  // exhausted; REQUIRE reports
+    if (c.await_complete(std::min(slice, budget - el))) return true;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    std::cout << "[ PENDING ] chat (" << size << " B) awaiting "
+              << static_cast<double>(now.count()) / 1000.0 << " s\n";
+  }
+}
+
 std::string chat(uint16_t port, const std::string& content, bool stream = false) {
+  const auto t0 = std::chrono::steady_clock::now();
   RawConn c;
   REQUIRE_MSG(c.connect(port), "client connect failed");
   REQUIRE(c.post("/v1/chat/completions", body(content, stream)));
-  REQUIRE_MSG(c.await_complete(latency(30000)), "request did not complete");
+  REQUIRE_MSG(await_witnessed(c, content.size()), "request did not complete");
   REQUIRE_MSG(c.status() == 200, "chat not 200");
+  // Completion witness, same as test_tune_load::chat (healthy ~10 ms
+  // buffered spans; latency(2000) fires only on contended drags).
+  const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+  if (dt > latency(2000))
+    std::cout << "[ SLOW ] chat (" << content.size() << " B) completed in "
+              << static_cast<double>(dt.count()) / 1000.0 << " s\n";
   return c.header("X-LLMP-Backend");
 }
 
