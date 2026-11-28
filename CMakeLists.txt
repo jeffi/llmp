@@ -170,6 +170,23 @@ if(TEST test_relay_stream)
   set_tests_properties(test_relay_stream PROPERTIES RUN_SERIAL TRUE)
 endif()
 
+# The tune/perf choreography suites each spawn a multi-mock fleet plus one or
+# more llmp processes and then assert on state ACCRUED over seconds (hot bins,
+# tier decisions, spill placement). Their latency() budgets scale with the
+# host's static slack, which cannot express the momentary oversubscription of
+# a SIBLING suite's fleet booting on the same 2-core runner at the same
+# instant. Observed on run 46175369362: test_tune_cache's 60 s hot-bin gate
+# expired while test_tune_load's fleet booted 2 s into its own, and every
+# test_tune_load blind-crawl kill to date had test_tune_cache live alongside
+# it (adjacent IDs, overlapping boots). RUN_SERIAL keeps these suites from
+# measuring each other's boot storms — same doctrine as test_smoke_bench and
+# test_relay_stream above: isolate the measurement, do not widen the bound.
+foreach(tunesuite test_tune_cache test_tune_load test_tune_placement test_perf_observations)
+  if(TEST ${tunesuite})
+    set_tests_properties(${tunesuite} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()
+
 # Purity: every public header must compile standalone (00-infra §4).
 add_test(NAME header_purity
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/header-purity.sh
