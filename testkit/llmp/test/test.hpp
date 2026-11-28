@@ -9,10 +9,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <pthread.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -146,6 +148,69 @@ inline bool case_excluded(const char* excl, const char* name) {
   return false;
 }
 
+// Hang watchdog (LLMP_HANGWATCH_SECONDS): four consecutive blind ctest
+// kills of test_tune_load survived EVERY bounded-wait layer we added —
+// unitbuf traces, sliced await timelines, bounded kit connect, bounded
+// production net::connect_tcp — silent at 240 s while all evidence said
+// no wait could still be open. When bounded waits cannot explain a
+// hang, the only honest instrument is the wedged thread's own stack.
+//
+// Mechanics: SIGUSR1 is blocked on every thread EXCEPT the main test
+// thread, so the kernel must deliver the watchdog's signal to the
+// thread that is actually wedged; the handler captures and writes its
+// backtrace (async-signal-safe path), then returns. A second fire is
+// ignored; the watchdog then _exit(124)s — a FAILED run whose output
+// ctest prints (stack included) beats a Timeout whose output is
+// nothing. Opt-in: unset env = no handler, no thread, no behavior.
+#if __has_include(<execinfo.h>)
+extern "C" {
+// Declared explicitly: macOS execinfo.h and glibc execinfo.h both hide
+// these behind feature macros that -std=c++XX (STRICT_ANSI) clears. The
+// ABI is stable libSystem/glibc — this matches it exactly.
+int backtrace(void** array, int size);
+void backtrace_symbols_fd(void* const* array, int size, int fd);
+}
+
+inline void hangwatch_handler(int) {
+  void* frames[64];
+  const int n = backtrace(frames, 64);
+  const char hdr[] = "\nHANGWATCH: main-thread backtrace "
+                     "(silence exceeded the bounded-wait model)\n";
+  const ssize_t rc = ::write(2, hdr, sizeof hdr - 1);
+  static_cast<void>(rc);
+  // frames[0]=handler, frames[1]=sigtramp, frames[2]=interrupted site —
+  // print FROM the interrupted site so the wedged frame leads the dump.
+  backtrace_symbols_fd(frames + (n > 2 ? 2 : n), n > 2 ? n - 2 : 0, 2);
+}
+#endif
+
+inline void start_hangwatch() {
+#if __has_include(<execinfo.h>)
+  const char* env = std::getenv("LLMP_HANGWATCH_SECONDS");
+  if (env == nullptr || *env == '\0') return;
+  const long secs = std::atol(env);
+  if (secs <= 0) return;
+  std::signal(SIGUSR1, hangwatch_handler);
+  sigset_t usr1;
+  sigemptyset(&usr1);
+  sigaddset(&usr1, SIGUSR1);
+  // Main: receiver. Others (incl. the watchdog below): blocked.
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGUSR1);
+  std::thread([secs, blocked] {
+    pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+    std::this_thread::sleep_for(std::chrono::seconds(secs));
+    ::kill(::getpid(), SIGUSR1);  // dumps the main thread's stack
+    std::this_thread::sleep_for(std::chrono::seconds(15));
+    const char bye[] = "\nHANGWATCH: exit(124) — dump above is the evidence\n";
+    const ssize_t rc = ::write(2, bye, sizeof bye - 1);
+    static_cast<void>(rc);
+    _exit(124);  // loud FAIL before ctest's blind kill; output preserved
+  }).detach();
+#endif
+}
+
 inline int run_all(const char* filter) {
   // Unbuffered so case progress survives a kill. ctest captures stdout to a
   // pipe, libc full-buffers it, and a ctest --timeout kill happens BEFORE any
@@ -154,6 +219,7 @@ inline int run_all(const char* filter) {
   // unitbuf flushes every insertion, so the dump shows exactly the case that
   // was in flight — and its FAIL lines — the moment the harness dies.
   std::cout << std::unitbuf;
+  start_hangwatch();
   const char* excl = std::getenv("LLMP_TEST_CASE_EXCLUDE");
   int ran = 0, failed = 0;
   for (const auto& c : cases()) {

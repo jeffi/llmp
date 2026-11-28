@@ -138,6 +138,11 @@ foreach(tsrc ${integ_tests})
   add_executable(${tname} ${tsrc})
   add_dependencies(${tname} llmp mockllama)
   target_link_libraries(${tname} PRIVATE testkit llmp_proxy)   # verify transitivity; add libs if link fails
+  # -rdynamic so the hangwatch backtrace (testkit) resolves to symbol names
+  # instead of raw offsets — one symbolized frame ends a wedge hunt.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_link_options(${tname} PRIVATE -rdynamic)
+  endif()
   llmp_warnings(${tname})
   add_test(NAME ${tname} COMMAND ${tname})
   set_tests_properties(${tname} PROPERTIES
