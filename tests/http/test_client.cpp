@@ -35,6 +35,36 @@ namespace {
 
 std::string str_of(const Response& r) { return httptest::string_of(r.body); }
 
+// Context-on-failure: the keep-alive-race cases below fail with whichever
+// Error slipped the one-shot retry — each name points at a different gap
+// (ConnectTimeout = dial starved; TooManyConns = bookkeeping; RecvTimeout =
+// head budget; RecvEof/SendFailed = classified race). Without the name a
+// red run cannot be triaged at all (observed blind on main run 46191454810).
+const char* err_name(Error e) {
+  switch (e) {
+    case Error::ConnectRefused: return "ConnectRefused";
+    case Error::ConnectTimeout: return "ConnectTimeout";
+    case Error::ConnectDns: return "ConnectDns";
+    case Error::TlsUnsupported: return "TlsUnsupported";
+    case Error::SendFailed: return "SendFailed";
+    case Error::RecvEof: return "RecvEof";
+    case Error::RecvTimeout: return "RecvTimeout";
+    case Error::BadResponse: return "BadResponse";
+    case Error::TooManyConns: return "TooManyConns";
+  }
+  return "?";
+}
+
+std::string raced(const std::variant<Response, Error>& v) {
+  return std::holds_alternative<Error>(v) ? std::string(err_name(std::get<Error>(v)))
+                                          : std::string("<not-an-error>");
+}
+
+std::string raced(const std::variant<Client::Stream, Error>& v) {
+  return std::holds_alternative<Error>(v) ? std::string(err_name(std::get<Error>(v)))
+                                          : std::string("<not-an-error>");
+}
+
 bool is_error(const std::variant<Response, Error>& v, Error e) {
   return std::holds_alternative<Error>(v) && std::get<Error>(v) == e;
 }
@@ -108,6 +138,34 @@ class RawUpstream {
   }
 
  private:
+  // Reads the request head from an accepted peer in REAL time. The old shape
+  // was a single recv() with a raw 200 ms SO_RCVTIMEO: on a contended runner
+  // the accept thread can be descheduled longer than 200 ms between accept()
+  // and recv(), so the request bytes were dropped and an EMPTY line recorded
+  // — silently flaking the GET/POST assertions on lines(). Poll to a
+  // latency()-scaled deadline instead: generous for this host, still bounded,
+  // and it stops at the first CRLF because that is all the harness records.
+  static std::string read_head(int c) {
+    const auto deadline = std::chrono::steady_clock::now() + llmp::test::latency(2000);
+    std::string head;
+    char buf[4096];
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      pollfd p{c, POLLIN, 0};
+      const int pr = ::poll(&p, 1, static_cast<int>(left.count()));
+      if (pr < 0 && errno == EINTR) continue;
+      if (pr <= 0) break;  // deadline or peer gone: record what we have
+      const ssize_t n = ::recv(c, buf, sizeof buf, 0);
+      if (n <= 0) break;  // EOF/error: nothing more to learn
+      head.append(buf, static_cast<size_t>(n));
+      const std::size_t eol = head.find("\r\n");
+      if (eol != std::string::npos) return head.substr(0, eol);
+    }
+    const std::size_t eol = head.find("\r\n");
+    return eol != std::string::npos ? head.substr(0, eol) : head;
+  }
+
   void loop() {
     while (!stop_.load()) {
       pollfd pfd{};
@@ -117,18 +175,7 @@ class RawUpstream {
       const int c = ::accept(fd_, nullptr, nullptr);
       if (c < 0) continue;
       accepted_.fetch_add(1);
-      timeval tv{};
-      tv.tv_sec = 0;
-      tv.tv_usec = 200000;  // never block the accept loop on a quiet peer
-      ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-      char scratch[4096];
-      const ssize_t n = ::recv(c, scratch, sizeof scratch - 1, 0);
-      std::string request_line;
-      if (n > 0) {
-        request_line.assign(scratch, static_cast<std::size_t>(n));
-        const std::size_t eol = request_line.find("\r\n");
-        if (eol != std::string::npos) request_line = request_line.substr(0, eol);
-      }
+      const std::string request_line = read_head(c);
       {
         std::lock_guard<std::mutex> lock(mtx_);
         lines_.push_back(request_line);
@@ -261,11 +308,34 @@ TEST(client_pooled_conn_idle_closed_by_server_reconnects_transparently) {
   upstream.close_live();             // server-side idle timeout
   const auto r2 = client.post("/x", Headers{}, std::span<const std::byte>{});
   REQUIRE_MSG(std::holds_alternative<Response>(r2),
-              "dead pooled conn surfaced an error instead of a transparent reconnect");
+              std::string("dead pooled conn surfaced ") + raced(r2) +
+                  " instead of a transparent reconnect");
   CHECK_EQ(std::get<Response>(r2).status, 200);
   CHECK_EQ(str_of(std::get<Response>(r2)), std::string("hi"));
   CHECK_EQ(upstream.accepted(), 2);  // exactly one fresh dial
   CHECK_EQ(client.busy_conns(), std::size_t{0});
+}
+
+TEST(raw_upstream_serves_a_peer_whose_request_arrives_late) {
+  // The shared upstream double must not assume the PEER is scheduled. Its old
+  // shape was one recv() with a raw 200 ms SO_RCVTIMEO, then it answered and
+  // (for a non-held conn) closed: a peer descheduled between connect() and
+  // write() — what a contended runner does routinely — lost its request line
+  // and got its connection dropped. Pin the tolerance instead of trusting an
+  // unloaded host (00-infra §4: no raw-ms timing in tests).
+  RawUpstream upstream("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+  REQUIRE(upstream.ok());
+  httptest::RawConn conn(upstream.port());
+  REQUIRE_MSG(conn.ok(), "raw peer could not connect to the upstream double");
+  std::this_thread::sleep_for(llmp::test::latency(300));  // > the old 200 ms
+  REQUIRE_MSG(conn.send("GET /late HTTP/1.1\r\nHost: x\r\n\r\n"),
+              "raw peer's send failed (double dropped the connection)");
+  const std::string head = conn.recv(llmp::test::latency(2000));
+  CHECK_TRUE(head.find("200 OK") != std::string::npos);
+  bool recorded = false;
+  for (const std::string& line : upstream.lines())
+    if (starts_with(line, "GET /late")) recorded = true;
+  CHECK_TRUE(recorded);  // the request was seen, not swallowed by a timeout
 }
 
 TEST(client_stream_dead_pooled_conn_retries_before_head) {
@@ -293,7 +363,9 @@ TEST(client_stream_dead_pooled_conn_retries_before_head) {
         return true;
       },
       cancel);
-  REQUIRE(std::holds_alternative<Client::Stream>(s));
+  REQUIRE_MSG(std::holds_alternative<Client::Stream>(s),
+              std::string("stream path: dead pooled conn surfaced ") + raced(s) +
+                  " instead of a transparent reconnect");
   CHECK_TRUE(head_seen);
   CHECK_TRUE(head_before_chunks);
   CHECK_EQ(body, std::string("abc"));
@@ -630,10 +702,8 @@ TEST(client_probe_live_uses_a_dedicated_conn_and_leaves_pool_untouched) {
   // connection (§8: probe bypasses the pool / L2 entirely).
   RawUpstream upstream("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
   REQUIRE(upstream.ok());
-  Client client(httptest::client_config(upstream.port(), /*max_conns=*/4,
-                                        /*connect=*/Duration{2000},
-                                        /*read=*/Duration{5000},
-                                        /*probe=*/Duration{2000}));
+  // Scaled defaults: generous for THIS host (00-infra §4), not raw ms.
+  Client client(httptest::client_config(upstream.port()));
   const int fds_before = httptest::open_fd_count();
   for (int i = 0; i < 4; ++i) {
     const auto r = client.probe("/health", Headers{});
@@ -691,8 +761,7 @@ TEST(client_probe_post_is_dedicated_too) {
   // (client.hpp: probe_post(path, headers) — POST, no body, never pooled).
   RawUpstream upstream("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
   REQUIRE(upstream.ok());
-  Client client(httptest::client_config(upstream.port(), 4, Duration{2000},
-                                        Duration{5000}, Duration{2000}));
+  Client client(httptest::client_config(upstream.port()));  // scaled defaults
   const auto r = client.probe_post("/slots?action=erase", Headers{});
   REQUIRE(std::holds_alternative<Response>(r));
   CHECK_EQ(std::get<Response>(r).status, 200);
@@ -710,9 +779,11 @@ TEST(client_reap_idle_closes_stale_pooled_connections) {
   EchoLog log;
   TestServer server(httptest::echo_handler(&log));
   REQUIRE(server.listening());
-  Client client(httptest::client_config(server.port(), 4, Duration{2000},
-                                        Duration{5000}, Duration{1000},
-                                        /*idle_reap=*/Duration{50}));
+  // Duration{0} = latency()-scaled default; idle_reap stays raw because the
+  // test's point is a reap that fires SOON — short is the assertion, not a
+  // host-capacity assumption.
+  Client client(httptest::client_config(server.port(), 4, Duration{0}, Duration{0},
+                                        Duration{0}, /*idle_reap=*/Duration{50}));
   REQUIRE(std::holds_alternative<Response>(
       client.post("/x", Headers{}, httptest::span_of("a"))));
   CHECK_EQ(client.busy_conns(), std::size_t{0});  // returned to the pool
