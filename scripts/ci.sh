@@ -31,18 +31,26 @@ run_preset() {
   echo "==> ctest ${preset}"
   # SLACK stays overridable so constrained CI hosts (2-core runners) can
   # raise it via env; the per-test --timeout only turns HANGS into failures.
-  # The cap MUST exceed the largest legitimate slack-scaled internal budget
-  # sum, or a slow-but-live test dies as Timeout — the exact failure mode
-  # the fixed 10 s TSan cap had (issue #2), which a 60 s/slack-unit cap
-  # re-introduced: run 46167053512 killed test_tune_load at 240.09 s on the
-  # slack-4 Ubuntu job while its own gates (three boots at latency(15000),
-  # stream awaits at latency(30000)) were still inside budget — a
-  # legitimate ~700 s budget at slack 4. 240 s per slack unit, floor 240:
-  # slack 4 → 960 s, 8 → 1920 s; the job-level timeout remains the backstop
-  # for the pathological case. Override with LLMP_TEST_TIMEOUT.
-  cap_default=$(awk -v s="${LLMP_TEST_SLACK:-4}" 'BEGIN{c=int(s*240); if (c<240) c=240; print c}')
+  # Flat 240 s, derived from OBSERVED COMPLETIONS, not from wait-budget
+  # arithmetic (either direction). Slowest test ever observed COMPLETING:
+  # 24.4 s (header_purity, Ubuntu slack 4); tune_load completes in 5.2-7.7 s,
+  # concurrency_sweep 10-21 s at slack 8 — 240 s is ~10x the worst completed
+  # run. #4's slack-scaled net (240s x slack) was falsified by its own data:
+  # kills landed AT each raised cap (240/480/1920: runs 46167053512,
+  # 46169278688, 46171195545), proportional to nothing legitimate. The naive
+  # opposite ("no slow-but-live band exists") was ALSO falsified (run
+  # 46177940938): tune_load's 240.05 s kill carried a live [ RUN ] trace with
+  # ZERO FAIL lines — every completed wait finished INSIDE its budget, i.e.
+  # the suite's requests crawled ~80 s each (vs ~1 s of mock work) while the
+  # other 75 tests ran normal times. No net can upper-bound such a crawl by
+  # arithmetic; the answer to it is observability (testkit unitbuf, [ SLOW ]
+  # span lines) and isolation (RUN_SERIAL fleet suites), not a bigger cap.
+  # If a test ever COMPLETES above 240 s, that observation — not a formula —
+  # is the warrant for a new constant. Real bounds stay the in-test
+  # latency() gates and progress watchdogs; the job-level timeout is the
+  # backstop. Override with LLMP_TEST_TIMEOUT.
   LLMP_TEST_SLACK="${LLMP_TEST_SLACK:-4}" ctest --test-dir "build/${preset}" \
-    --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-${cap_default}}"
+    --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-240}"
 }
 
 if [[ $RUN_GCC == 1 ]]; then
@@ -57,20 +65,18 @@ if [[ $RUN_TSAN == 1 ]]; then
   echo "==> tsan build ${preset}"
   cmake --preset "${preset}"
   cmake --build --preset "${preset}" --parallel
-  # concurrency-labeled suites only. Per-test cap is slack-derived, NOT a
-  # fixed 10 s (issue #2): slack-aware budgets (the fuzz storm's progress
-  # watchdog, latency()-bounded gates) must stay UNDER the ctest cap on the
-  # host's own slack, or slow-but-live tests die as Timeout. The in-test
-  # stall watchdogs remain the real deadlock nets. Same doctrine as the
-  # main pass: cap = 240 s per slack unit (floor 240) — a live TSan'd storm
-  # outlives 10×slack by design; only wedges stop making progress.
+  # concurrency-labeled suites only. Flat 240 s per-test hang net, same
+  # observed-completion doctrine as the main pass (healthy TSan'd
+  # concurrency runs are single-digit-to-~10 s; nothing has ever completed
+  # above 240 s). The in-test stall watchdogs (progress-relative,
+  # latency()-scaled) remain the real deadlock nets.
   # NOTE(M2): capture the list first — `ctest -N | grep -q` under
   # `set -o pipefail` false-negatives when grep exits early and ctest gets
   # SIGPIPE (latent at M0: no concurrency tests existed to trigger it).
   tsan_list=$(ctest --test-dir "build/${preset}" -N -L concurrency 2>/dev/null || true)
   if printf '%s\n' "${tsan_list}" | grep -q 'Test *#'; then
     tsan_slack="${LLMP_TEST_SLACK:-4}"
-    tsan_timeout="${LLMP_TSAN_TIMEOUT:-$(awk -v s="${tsan_slack}" 'BEGIN{c=int(s*240); if (c<240) c=240; print c}')}"
+    tsan_timeout="${LLMP_TSAN_TIMEOUT:-240}"
     LLMP_TEST_SLACK="${tsan_slack}" ctest --test-dir "build/${preset}" -L concurrency \
       --timeout "${tsan_timeout}" --output-on-failure
   else
