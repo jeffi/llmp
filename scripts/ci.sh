@@ -31,12 +31,16 @@ run_preset() {
   echo "==> ctest ${preset}"
   # SLACK stays overridable so constrained CI hosts (2-core runners) can
   # raise it via env; the per-test --timeout only turns HANGS into failures.
-  # The default cap scales with the host's own slack (issue #1/#2): wall
-  # time of legitimately-slacked tests scales too, so a flat 240 s stopped
-  # being a pure hang net at slack 8 (the queue-drain cases). 60 s per
-  # slack unit, floor 120 s: slack 4 → 240 s (unchanged), 8 → 480 s.
-  # Override with LLMP_TEST_TIMEOUT.
-  cap_default=$(awk -v s="${LLMP_TEST_SLACK:-4}" 'BEGIN{c=int(s*60); if (c<120) c=120; print c}')
+  # The cap MUST exceed the largest legitimate slack-scaled internal budget
+  # sum, or a slow-but-live test dies as Timeout — the exact failure mode
+  # the fixed 10 s TSan cap had (issue #2), which a 60 s/slack-unit cap
+  # re-introduced: run 46167053512 killed test_tune_load at 240.09 s on the
+  # slack-4 Ubuntu job while its own gates (three boots at latency(15000),
+  # stream awaits at latency(30000)) were still inside budget — a
+  # legitimate ~700 s budget at slack 4. 240 s per slack unit, floor 240:
+  # slack 4 → 960 s, 8 → 1920 s; the job-level timeout remains the backstop
+  # for the pathological case. Override with LLMP_TEST_TIMEOUT.
+  cap_default=$(awk -v s="${LLMP_TEST_SLACK:-4}" 'BEGIN{c=int(s*240); if (c<240) c=240; print c}')
   LLMP_TEST_SLACK="${LLMP_TEST_SLACK:-4}" ctest --test-dir "build/${preset}" \
     --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-${cap_default}}"
 }
@@ -57,14 +61,16 @@ if [[ $RUN_TSAN == 1 ]]; then
   # fixed 10 s (issue #2): slack-aware budgets (the fuzz storm's progress
   # watchdog, latency()-bounded gates) must stay UNDER the ctest cap on the
   # host's own slack, or slow-but-live tests die as Timeout. The in-test
-  # stall watchdogs remain the real deadlock nets.
+  # stall watchdogs remain the real deadlock nets. Same doctrine as the
+  # main pass: cap = 240 s per slack unit (floor 240) — a live TSan'd storm
+  # outlives 10×slack by design; only wedges stop making progress.
   # NOTE(M2): capture the list first — `ctest -N | grep -q` under
   # `set -o pipefail` false-negatives when grep exits early and ctest gets
   # SIGPIPE (latent at M0: no concurrency tests existed to trigger it).
   tsan_list=$(ctest --test-dir "build/${preset}" -N -L concurrency 2>/dev/null || true)
   if printf '%s\n' "${tsan_list}" | grep -q 'Test *#'; then
     tsan_slack="${LLMP_TEST_SLACK:-4}"
-    tsan_timeout="${LLMP_TSAN_TIMEOUT:-$(awk -v s="${tsan_slack}" 'BEGIN{printf "%d", s*10}')}"
+    tsan_timeout="${LLMP_TSAN_TIMEOUT:-$(awk -v s="${tsan_slack}" 'BEGIN{c=int(s*240); if (c<240) c=240; print c}')}"
     LLMP_TEST_SLACK="${tsan_slack}" ctest --test-dir "build/${preset}" -L concurrency \
       --timeout "${tsan_timeout}" --output-on-failure
   else
