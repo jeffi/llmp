@@ -26,7 +26,17 @@ using namespace itest;
 
 constexpr int kClients = 12;
 constexpr int kSlackMs = 8000;
-constexpr int kQueueTimeout = 30;  // generous → zero 5xx expected (§3)
+// Queue budget in SECONDS, scaled by host slack (issue #1, signature B).
+// Everything that paces the drain is latency()-scaled (mockllama stream
+// completion, the quiesce window, the held==want gate), while a queued
+// ticket's timeout is absolute wall time (llmp-spec §7.2: the wrapper fires
+// expire_ticket). A fixed 30 s fuse therefore outran the drain on 2-core
+// shared runners: head waiters 429'd mid-drain and the FIFO gate reported
+// "next waiter never reached the backend" — starvation vs the budget, not a
+// lost promote. Scaling the budget by slack keeps the §3 invariant honest:
+// an admission stall still fails the held==want gate at latency(kSlackMs),
+// orders of magnitude before the fuse, on any correctly-slacked host.
+constexpr double kQueueTimeoutS = 30.0;
 
 std::string filler(int i) {
   // >1024 canonical bytes per conversation so turn 2 shares turn 1's first
@@ -64,7 +74,8 @@ TEST(concurrency_sweep_fifo_and_cap) {
       "--port", "0",
       "--backend",
       "jaguar=http://127.0.0.1:" + std::to_string(jaguar.port()) + ",slots=2,speed=8",
-      "--queue-timeout", std::to_string(kQueueTimeout),   // zero 5xx expected
+      "--queue-timeout",   // generous → zero 5xx / zero queue-timeouts (§3)
+      std::to_string(static_cast<long long>(kQueueTimeoutS * llmp::test::slack())),
       "--health-interval", "0.2",
       "--offline-probe-interval", "0.5",
       "--probe-timeout", "1",
@@ -131,10 +142,19 @@ TEST(concurrency_sweep_fifo_and_cap) {
           },
           latency(kSlackMs));
       REQUIRE_MSG(completed, "client " + std::to_string(k) + " never completed");
-      // Nobody else may have completed: strict FIFO, no barging.
+      // Nobody else may have completed: strict FIFO, no barging. ONE shared
+      // latency(100) quiesce window scanned across every conn — a per-conn
+      // window serialized 11× it per release (24 releases → minutes of pure
+      // waiting on constrained runners, and a legitimate drain then risks
+      // the ctest hang cap). The assert is unchanged: anything completing
+      // inside the window is caught by the scan in flight when its bytes
+      // arrive (pump returns immediately on readable, polls only to bound).
+      const auto quiet_until = std::chrono::steady_clock::now() + latency(100);
       for (size_t j = 0; j < static_cast<size_t>(kClients); ++j) {
         if (j == k) continue;
-        conns[j].pump(latency(100));
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            quiet_until - std::chrono::steady_clock::now());
+        conns[j].pump(left.count() > 0 ? left : std::chrono::milliseconds(0));
         if (saw_done(conns[j]))
           REQUIRE_MSG(false, "client " + std::to_string(j) +
                                  " completed out of order (before release #" +
@@ -147,6 +167,22 @@ TEST(concurrency_sweep_fifo_and_cap) {
       const int remaining = kClients - static_cast<int>(k) - 1;
       if (remaining > 0) {  // next head of queue must be admitted + parked
         const int64_t want = remaining >= 2 ? 2 : 1;
+        // Failure-report triage (issue #1): a queued client that already
+        // holds a 429 llmp_queue_timeout means the QUEUE BUDGET was outrun
+        // (ticket expired before its turn), NOT a lost promote — the scan
+        // is conclusive because saw_done's wait_until drained every conn on
+        // every poll and an expired ticket answers within one slice of its
+        // fuse, i.e. long before this gate's latency(kSlackMs) window ends.
+        const auto expiry_hint = [&conns] {
+          for (auto& c : conns) {
+            c.pump(std::chrono::milliseconds(0));
+            if (c.status() == 429)
+              return std::string(" (a queued client already received 429"
+                                 " llmp_queue_timeout: ticket expired —"
+                                 " queue budget outrun, not a lost wake-up)");
+          }
+          return std::string();
+        };
         REQUIRE_MSG(wait_until(
                         [&] {
                           return state_int(*ctrl, "held_requests") == want &&
@@ -154,7 +190,7 @@ TEST(concurrency_sweep_fifo_and_cap) {
                         },
                         latency(kSlackMs)),
                     "next waiter never reached the backend after release " +
-                        std::to_string(k));
+                        std::to_string(k) + expiry_hint());
       }
     }
   };

@@ -47,7 +47,16 @@ TEST(queue_bound_full_waits_then_times_out_429) {
   Cleanup cleanup{.mocks = {&b1, &b2}, .env = &env, .threads = &threads};
   env.add_backend("b1", b1.port(), 1, 1.0);
   env.add_backend("b2", b2.port(), 2, 1.0);
-  env.opts().queue_timeout = util::Duration{300};  // short fuse for the test
+  // Slack-scaled fuse (issue #1, signature A). The queue_timeout is part of
+  // this case's real-time contract: the waiter must OUTLIVE the whole
+  // observation window below (the latency(80) spill-check sleep plus two
+  // control-plane HTTP polls), and that window is latency()-scaled while the
+  // kernel expires the ticket on absolute wall time at 250 ms slice
+  // boundaries (router_wait.cpp §4.4). A fixed 300 ms fuse was shorter than
+  // the window from slack 4 up (latency(80) alone is 320/641 ms at slack 4/8)
+  // → the ticket legitimately 429'd before the queue_depth check started,
+  // and the gauge — honest at source (§5.3) — correctly read 0 forever.
+  env.opts().queue_timeout = util::Duration{llmp::test::latency(1000)};
   std::string err;
   REQUIRE_MSG(env.start(err), err);
   env.mark_all_healthy();
