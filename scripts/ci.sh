@@ -49,6 +49,13 @@ run_preset() {
   # is the warrant for a new constant. Real bounds stay the in-test
   # latency() gates and progress watchdogs; the job-level timeout is the
   # backstop. Override with LLMP_TEST_TIMEOUT.
+  # Hangwatch (testkit): at 190 s a silent run dumps the wedged
+  # main-thread BACKTRACE and exits 124 at 205 s — inside the 240 s net,
+  # so ctest prints the stack as test output instead of reporting a
+  # silent Timeout. Four blind kills proved bounded-wait bookkeeping
+  # cannot explain this hang; the stack either ends the hunt or becomes
+  # the new evidence.
+  LLMP_HANGWATCH_SECONDS="${LLMP_HANGWATCH_SECONDS:-190}" \
   LLMP_TEST_SLACK="${LLMP_TEST_SLACK:-4}" ctest --test-dir "build/${preset}" \
     --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-240}"
 }
