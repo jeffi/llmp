@@ -147,6 +147,13 @@ inline bool case_excluded(const char* excl, const char* name) {
 }
 
 inline int run_all(const char* filter) {
+  // Unbuffered so case progress survives a kill. ctest captures stdout to a
+  // pipe, libc full-buffers it, and a ctest --timeout kill happens BEFORE any
+  // flush: --output-on-failure then dumps NOTHING and a hang is undebuggable
+  // (observed: test_tune_load killed at the cap with zero output, twice).
+  // unitbuf flushes every insertion, so the dump shows exactly the case that
+  // was in flight — and its FAIL lines — the moment the harness dies.
+  std::cout << std::unitbuf;
   const char* excl = std::getenv("LLMP_TEST_CASE_EXCLUDE");
   int ran = 0, failed = 0;
   for (const auto& c : cases()) {
