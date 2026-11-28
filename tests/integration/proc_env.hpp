@@ -230,7 +230,17 @@ class RawConn {
   RawConn(const RawConn&) = delete;
   RawConn& operator=(const RawConn&) = delete;
 
-  bool connect(uint16_t port) {
+  // Non-blocking connect bounded by a latency()-scaled deadline. A BLOCKING
+  // ::connect on a saturated runner (proxy accept backlog full under the
+  // 76-test flood) goes silent for the platform's full SYN-retry ladder:
+  // macOS gives up at ~225 s — so a wedged test emits NO FAIL for four
+  // minutes, and the ctest net (240 s) kills it milliseconds before the
+  // kernel would have spoken. Every recorded tune_load kill time matches
+  // k x (boot + ~225 s) + epsilon (240.18, 480.24, ~1920 macOS) — the
+  // signature of a silent connect wedge, not a hung request. Bounding here
+  // (one chokepoint, 15 suites benefit) converts the wedge into a named
+  // REQUIRE failure at the test's own deadline.
+  bool connect(uint16_t port, std::chrono::milliseconds timeout = latency(5000)) {
     fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd_ < 0) return false;
     // Two-layer SIGPIPE masking (net.cpp §5 doctrine, ported for Linux):
@@ -243,11 +253,34 @@ class RawConn {
     const int nosig = 1;
     ::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
 #endif
+    const int fl0 = ::fcntl(fd_, F_GETFL, 0);
+    if (fl0 < 0) {
+      close();
+      return false;
+    }
+    if (::fcntl(fd_, F_SETFL, fl0 | O_NONBLOCK) < 0) {
+      close();
+      return false;
+    }
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::connect(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    bool ok = false;
+    if (::connect(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) {
+      ok = true;
+    } else if (errno == EINPROGRESS || errno == EINTR || errno == EALREADY ||
+               errno == EISCONN) {
+      pollfd p{fd_, POLLOUT, 0};
+      const int r = ::poll(&p, 1, static_cast<int>(timeout.count()));
+      if (r > 0) {
+        int err = EIO;
+        socklen_t len = sizeof err;
+        ok = ::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+      }
+    }
+    if (::fcntl(fd_, F_SETFL, fl0) < 0) ok = false;  // back to blocking
+    if (!ok) {
       close();
       return false;
     }

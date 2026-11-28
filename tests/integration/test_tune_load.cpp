@@ -57,12 +57,37 @@ int total_active(uint16_t port) {
 // choreography this file pins (see test_perf_observations). Waiting for the
 // PRE-chat count (not 0) keeps the busy-phase probes, which legitimately ride
 // a parked stream's slot, working too.
+// Bounded await with a pending timeline (run 46177940938 macOS shape): a
+// completed-chat witness is BLIND to a request that never completes — that
+// kill had zero FAIL lines AND zero SLOW lines: the first chat's await sat
+// its entire budget. Await in latency()-scaled slices and name the request
+// on each slice expiry, so a wedged run's dump reads as a timeline: which
+// chat, how long, where it stopped. Pure witness — the caller's REQUIRE
+// still owns the verdict. RawConn state lives in members, so re-issuing
+// await_complete resumes exactly where the last slice stopped.
+bool await_witnessed(RawConn& c, const std::string& what) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto budget = latency(30000);
+  const auto slice = latency(4000);
+  for (;;) {
+    const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    if (el >= budget) return c.done();  // exhausted; REQUIRE reports
+    if (c.await_complete(std::min(slice, budget - el))) return true;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    std::cout << "[ PENDING ] chat \"" << what << "\" awaiting "
+              << static_cast<double>(now.count()) / 1000.0 << " s\n";
+  }
+}
+
 std::string chat(uint16_t port, const std::string& prompt, bool stream = false) {
+  const auto t0 = std::chrono::steady_clock::now();
   RawConn c;
   REQUIRE_MSG(c.connect(port), "client connect failed");
   const int base = total_active(port);
   REQUIRE(c.post("/v1/chat/completions", body(prompt, stream)));
-  REQUIRE_MSG(c.await_complete(latency(30000)), "request did not complete");
+  REQUIRE_MSG(await_witnessed(c, prompt), "request did not complete");
   REQUIRE_MSG(c.status() == 200, "chat not 200");
   const std::string backend = c.header("X-LLMP-Backend");
   std::string seen;  // context-on-failure (test_console_output doctrine)
@@ -78,6 +103,18 @@ std::string chat(uint16_t port, const std::string& prompt, bool stream = false) 
                   latency(5000)),
               "router never returned to pre-chat load (" + std::to_string(base) +
                   "); last /stats: " + seen);
+  // Completion witness (run 46177940938): the Ubuntu tune_load kill had a
+  // live trace, no expired waits, and tens-of-seconds chats — a slow-live
+  // regime no cap or FAIL line reports. Healthy spans are ~10 ms (mockllama
+  // paces STREAMS; the buffered path answers immediately), so latency(2000)
+  // — 8-16 s on the CI slacks — sits far above healthy and far under the
+  // crawl: silent on keeping-up hosts (verified), fires on any chat a
+  // contended runner drags. [ PENDING ] above covers never-completes.
+  const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0);
+  if (dt > latency(2000))
+    std::cout << "[ SLOW ] chat \"" << prompt << "\" completed in "
+              << static_cast<double>(dt.count()) / 1000.0 << " s\n";
   return backend;
 }
 
