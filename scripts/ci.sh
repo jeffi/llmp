@@ -30,10 +30,15 @@ run_preset() {
   cmake --build --preset "${preset}" --parallel
   echo "==> ctest ${preset}"
   # SLACK stays overridable so constrained CI hosts (2-core runners) can
-  # raise it via env; the per-test --timeout only turns HANGS into failures
-  # (240 s >> the worst legitimate case, a full wait_until cascade).
+  # raise it via env; the per-test --timeout only turns HANGS into failures.
+  # The default cap scales with the host's own slack (issue #1/#2): wall
+  # time of legitimately-slacked tests scales too, so a flat 240 s stopped
+  # being a pure hang net at slack 8 (the queue-drain cases). 60 s per
+  # slack unit, floor 120 s: slack 4 → 240 s (unchanged), 8 → 480 s.
+  # Override with LLMP_TEST_TIMEOUT.
+  cap_default=$(awk -v s="${LLMP_TEST_SLACK:-4}" 'BEGIN{c=int(s*60); if (c<120) c=120; print c}')
   LLMP_TEST_SLACK="${LLMP_TEST_SLACK:-4}" ctest --test-dir "build/${preset}" \
-    --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-240}"
+    --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-${cap_default}}"
 }
 
 if [[ $RUN_GCC == 1 ]]; then
