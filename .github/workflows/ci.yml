@@ -8,11 +8,24 @@ on:
     branches: [main, v0.2.0]
   pull_request:
 
+# A newer push to the same branch supersedes an in-flight run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   macos:
     name: macOS gate (ASan/UBSan + TSan + GCC portability)
     runs-on: macos-15
     timeout-minutes: 45
+    # 2-core shared runner vs the 18-core gating box: latency()-bounded
+    # assertions need more headroom here (misses observed at slack 4 were
+    # 3-50%, never order-of-magnitude). test_tps_estimator paces with
+    # sleep_for and estimates from wall-clock arrival, so its hardcoded
+    # ±10% window is machine-capacity bound, not slack bound, on 2 cores.
+    env:
+      LLMP_TEST_SLACK: "8"
+      LLMP_TEST_CASE_EXCLUDE: test_tps_estimator
     steps:
       - uses: actions/checkout@v4
       - name: scripts/ci.sh --tsan
