@@ -12,6 +12,7 @@ jobs:
   macos:
     name: macOS gate (ASan/UBSan + TSan + GCC portability)
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: scripts/ci.sh --tsan
@@ -20,6 +21,7 @@ jobs:
   ubuntu:
     name: Ubuntu GCC host (ASan/UBSan build + ctest)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       # Runner is Ubuntu 24.04 with g++-13, cmake and ninja preinstalled —

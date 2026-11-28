@@ -29,7 +29,11 @@ run_preset() {
   echo "==> build ${preset}"
   cmake --build --preset "${preset}" --parallel
   echo "==> ctest ${preset}"
-  LLMP_TEST_SLACK=4 ctest --test-dir "build/${preset}" --output-on-failure --parallel
+  # SLACK stays overridable so constrained CI hosts (2-core runners) can
+  # raise it via env; the per-test --timeout only turns HANGS into failures
+  # (240 s >> the worst legitimate case, a full wait_until cascade).
+  LLMP_TEST_SLACK="${LLMP_TEST_SLACK:-4}" ctest --test-dir "build/${preset}" \
+    --output-on-failure --parallel --timeout "${LLMP_TEST_TIMEOUT:-240}"
 }
 
 if [[ $RUN_GCC == 1 ]]; then
