@@ -370,18 +370,30 @@ inline std::string chunked_body(std::string_view payload) {
   return hex_size(payload.size()) + "\r\n" + std::string(payload) + "\r\n0\r\n\r\n";
 }
 
+// Real-time client budgets, slack-scaled (00-infra §4: raw-ms bounds banned).
+// The fixed defaults measured host capacity, not correctness: on a loaded
+// 2-core runner a >latency(read_timeout) deschedule of even the test's own
+// accept thread kills the attempt with RecvTimeout — and the keep-alive-race
+// contract deliberately does NOT retry timeouts (the request may have been
+// processed), so the transparent-reconnect case surfaced RecvTimeout as an
+// error instead of answering (main run 46191454810, Ubuntu). The CLIENT's
+// semantics are right; the harness budgets must state "generous for THIS
+// host" instead of assuming one.
 inline llmp::http::Client::Config client_config(uint16_t port, size_t max_conns = 4,
-                                                Duration connect_timeout = Duration{2000},
-                                                Duration read_timeout = Duration{5000},
-                                                Duration probe_timeout = Duration{1000},
+                                                Duration connect_timeout = Duration{0},
+                                                Duration read_timeout = Duration{0},
+                                                Duration probe_timeout = Duration{0},
                                                 Duration idle_reap = Duration{30000}) {
+  auto scaled = [](Duration d, int base_ms) {
+    return d.count() > 0 ? d : llmp::test::latency(base_ms);
+  };
   llmp::http::Client::Config cfg;
   cfg.host = "127.0.0.1";
   cfg.port = port;
   cfg.max_conns = max_conns;
-  cfg.connect_timeout = connect_timeout;
-  cfg.nonstream_read_timeout = read_timeout;
-  cfg.probe_timeout = probe_timeout;
+  cfg.connect_timeout = scaled(connect_timeout, 2000);
+  cfg.nonstream_read_timeout = scaled(read_timeout, 5000);
+  cfg.probe_timeout = scaled(probe_timeout, 1000);
   cfg.idle_reap = idle_reap;
   return cfg;
 }
