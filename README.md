@@ -72,13 +72,19 @@ OpenCode end-to-end acceptance, [`scripts/smoke-opencode.sh`](scripts/smoke-open
 
 ## CLI reference
 
-Generated verbatim from `llmp --help` (output as of v0.1.0; regenerate with
+Generated verbatim from `llmp --help` (output as of v0.2.0; regenerate with
 `llmp --help`).
 
 ```
 usage: llmp [options]
 
 All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
+
+Secrets / environment: the API key can come from $LLMP_API_KEY instead of the
+command line — a key passed as a flag is visible to any local user via `ps`.
+Precedence: defaults < environment < flags (both $LLMP_API_KEY and --api-key
+add to the accepted-key set; neither set = open proxy). More options may adopt
+the LLMP_<FLAG> environment form later.
 
 Backends (at least one required):
   --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
@@ -90,7 +96,8 @@ Server:
   --host HOST                     default 127.0.0.1 (IPv6 literal / :: ok)
   --port N                        default 8108
   --max-clients N                 default 128
-  --api-key KEY                   repeatable; empty = open proxy
+  --api-key KEY                   DEPRECATED (visible in `ps`); repeatable.
+                                  Prefer $LLMP_API_KEY. Neither = open proxy
   --client-idle-timeout SEC       default 3600
 
 Routing / affinity:
@@ -134,9 +141,15 @@ Notes on the non-obvious parts:
   means 80; a path prefix is prepended to forwarded paths (handy behind
   path-routing tunnels); commas inside a URL must be %-encoded; `https://` is
   rejected. `slots` defaults to 1, `speed` to 1.0.
-- **`--api-key`** is checked as `Authorization: Bearer` on everything except
-  `/health`. It is a convenience gate, **not** a security boundary — remote
-  access is SSH-tunnel-only (see below).
+- **API key** — supply it via the **`$LLMP_API_KEY`** environment variable, not
+  `--api-key`. A key on the command line is visible to every local user in
+  `ps`; an env var is not (on Linux it is only readable via `/proc/<pid>/environ`
+  by the same user or root). `--api-key` still works but is **deprecated** (it
+  prints a one-time warning) and remains available for repeatable multi-key
+  setups; `$LLMP_API_KEY` and `--api-key` both add to the accepted set. The key
+  is checked as `Authorization: Bearer` on everything except `/health`, and is a
+  convenience gate, **not** a security boundary — remote access is SSH-tunnel-only
+  (see below).
 - **`--health-interval 0`** disables probing entirely: backends start Healthy
   ("trust mode"). `--cache-reserve 0` disables the warm-cache reservation
   window.
@@ -231,9 +244,10 @@ conversation), `last_seen` (epoch s, refreshed on admit and finish).
 
 v1 has no TLS anywhere (spec §2/§8). That is deliberate: llmp binds
 `127.0.0.1` by default and remote use is **SSH-tunnel-only** — `ssh -L`
-supplies transport security, llmp stays a plain HTTP binary, and `--api-key`
-remains a convenience gate rather than a security boundary. Run llmp next to
-your backends on the server, tunnel the one port you need:
+supplies transport security, llmp stays a plain HTTP binary, and the API key
+(prefer `$LLMP_API_KEY`, see the CLI reference above) remains a convenience
+gate rather than a security boundary. Run llmp next to your backends on the
+server, tunnel the one port you need:
 
 ```sh
 # on the workstation: forward local 8108 → llmp on the server
@@ -246,6 +260,47 @@ curl -s http://127.0.0.1:8108/stats | head -c 400
 Backends on still-other hosts get their own tunnels **on the llmp host**
 (`ssh -N -L 18002:localhost:18080 taddy-1`) and are handed to llmp as ordinary
 loopback URLs (`--backend taddy-1=http://127.0.0.1:18002`).
+
+## Running as a systemd service (Ubuntu)
+
+Put the API key in a root-owned `0600` env file, **not** in the unit file and
+**never** on `ExecStart` — a key in the command line shows up in `ps`. systemd
+loads the file into the process environment, where `ps` cannot see it.
+
+```sh
+# /etc/llmp/llmp.env  (chmod 0600, chown root:root)
+LLMP_API_KEY=put-your-key-here
+```
+
+```ini
+# /etc/systemd/system/llmp.service
+[Unit]
+Description=llmp llama.cpp proxy
+After=network-online.target
+
+[Service]
+Type=simple
+User=llmp
+EnvironmentFile=/etc/llmp/llmp.env   # 0600 root:root; not readable by User=llmp at rest,
+                                     # but readable by root; the key lands in the proc env only
+ExecStart=/usr/local/bin/llmp \
+    --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0 \
+    --state-file /var/lib/llmp/state.json --tune speed
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then `systemctl daemon-reload && systemctl enable --now llmp`. Notes:
+
+- Use `EnvironmentFile=`, **not** inline `Environment=LLMP_API_KEY=...`: the
+  unit file is world-readable, so an inline value leaks to any local user (and
+  to `systemctl show`).
+- Every non-secret setting (`--host`, `--port`, `--backend`, …) can stay on
+  `ExecStart` — only the key needs the env file.
+- Prefer a dedicated `User=llmp` and bind `127.0.0.1`; reach remote hosts via
+  SSH tunnels (section above), not by exposing the port.
 
 ## How affinity works
 

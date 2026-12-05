@@ -55,7 +55,7 @@ struct Options {                 // default-constructible; every field defaulted
   bool     erase_on_evict  = false;
   size_t   max_body_bytes  = 64ull << 20;
   int      max_clients     = 128;
-  std::vector<std::string> api_keys;    // empty = no auth
+  std::vector<std::string> api_keys;    // empty = no auth; from $LLMP_API_KEY and/or --api-key (deprecated)
   LogLevel log_level = LogLevel::Info;
   std::string log_file;                 // empty = stderr
   bool     log_json = false;

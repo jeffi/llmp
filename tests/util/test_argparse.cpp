@@ -8,6 +8,7 @@
 #include <llmp/util/options.hpp>
 #include <llmp/version.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -84,9 +85,40 @@ class StdoutCapture {
   std::string path_;
 };
 
+// Scoped environment-variable setter for the LLMP_API_KEY tests: applies the
+// given value (or clears the variable when value == nullptr) on construction
+// and restores the previous value — or clears it if it was previously unset —
+// on destruction. RAII keeps every env test hermetic and stops a set key from
+// leaking into a later test in the same binary (even when a REQUIRE throws).
+class EnvGuard {
+ public:
+  EnvGuard(const char* name, const char* value) : name_(name) {
+    if (const char* prev = ::getenv(name)) {
+      had_prev_ = true;
+      prev_ = prev;
+    }
+    if (value != nullptr)
+      ::setenv(name, value, 1);
+    else
+      ::unsetenv(name);
+  }
+  ~EnvGuard() {
+    if (had_prev_)
+      ::setenv(name_.c_str(), prev_.c_str(), 1);
+    else
+      ::unsetenv(name_.c_str());
+  }
+
+ private:
+  std::string name_;
+  std::string prev_;
+  bool had_prev_ = false;
+};
+
 }  // namespace
 
 TEST(defaults_when_only_backends) {
+  EnvGuard clear_key{"LLMP_API_KEY", nullptr};  // hermetic: no ambient key
   auto r = run({"--backend", "b=http://h:1"});
   const util::Options* o = opts_of(r);
   REQUIRE(o != nullptr);
@@ -129,6 +161,7 @@ TEST(defaults_when_only_backends) {
 
 // The spec's CLI section, exercised as one invocation touching EVERY flag.
 TEST(full_example_invocation_every_flag) {
+  EnvGuard clear_key{"LLMP_API_KEY", nullptr};  // 2 keys must come only from flags
   auto r = run({
       "--host", "0.0.0.0",
       "--port", "8123",
@@ -364,6 +397,46 @@ TEST(base_options_are_applied_onto_config_file_hook_point) {
   REQUIRE(o->backends.size() == 2);               // repeatable appends
   CHECK_EQ(o->backends[0].name, "fromfile");
   CHECK_EQ(o->backends[1].name, "fromcli");
+}
+
+// ---- $LLMP_API_KEY: the `ps`-invisible preferred source of the Bearer key ----
+TEST(api_key_env_single) {
+  EnvGuard env{"LLMP_API_KEY", "env-secret"};
+  auto r = run({"--backend", "b=http://h:1"});
+  const util::Options* o = opts_of(r);
+  REQUIRE(o != nullptr);
+  REQUIRE(o->api_keys.size() == 1);
+  CHECK_EQ(o->api_keys[0], "env-secret");
+}
+
+TEST(api_key_env_empty_is_open_proxy) {
+  EnvGuard env{"LLMP_API_KEY", ""};  // set-but-empty behaves exactly like unset
+  auto r = run({"--backend", "b=http://h:1"});
+  const util::Options* o = opts_of(r);
+  REQUIRE(o != nullptr);
+  CHECK(o->api_keys.empty());
+}
+
+TEST(api_key_env_absent_is_open_proxy) {
+  EnvGuard env{"LLMP_API_KEY", nullptr};  // explicitly unset for this run
+  auto r = run({"--backend", "b=http://h:1"});
+  const util::Options* o = opts_of(r);
+  REQUIRE(o != nullptr);
+  CHECK(o->api_keys.empty());
+}
+
+TEST(api_key_env_and_flag_union) {
+  // defaults < env < flags is additive for the accepted-key set: a repeatable
+  // flag AND the env var all contribute. Flags land first (parsed in-loop),
+  // env appended after the loop.
+  EnvGuard env{"LLMP_API_KEY", "env-secret"};
+  auto r = run({"--backend", "b=http://h:1", "--api-key", "flag-a", "--api-key", "flag-b"});
+  const util::Options* o = opts_of(r);
+  REQUIRE(o != nullptr);
+  REQUIRE(o->api_keys.size() == 3);
+  CHECK_EQ(o->api_keys[0], "flag-a");
+  CHECK_EQ(o->api_keys[1], "flag-b");
+  CHECK_EQ(o->api_keys[2], "env-secret");
 }
 
 TEST(backend_url_forms) {

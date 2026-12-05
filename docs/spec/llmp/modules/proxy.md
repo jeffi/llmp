@@ -59,7 +59,9 @@ to backends in v1 (explicit non-goal; avoids surprise surfaces).
 Pipeline sequence (chat/completions; completions identical modulo digest):
 
 1. Auth: if `opts.api_keys` non-empty and path ∉ {/health}, check
-   `Authorization: Bearer <key>` against the list → else 401.
+   `Authorization: Bearer <key>` against the list (constant-time compare, every
+   key, no short-circuit) → else 401. The list is populated from `$LLMP_API_KEY`
+   and/or the deprecated `--api-key` flag (spec §9.1).
 2. Parse body JSON (inspection only; raw bytes forwarded later — never re-encode).
    Malformed JSON → 400. `model` field recorded (string or missing).
 3. `canonical_prompt(body)` → nullopt (missing `messages`/`prompt`, non-object)

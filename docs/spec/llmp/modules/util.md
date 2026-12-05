@@ -86,10 +86,13 @@ ParseResult parse_args(int argc, char** argv);
 // Parses --backend NAME=URL[,slots=N][,speed=F][,model=M] with strict messages.
 std::optional<BackendOpt> parse_backend_spec(std::string_view);
 ```
-The CLI parser is the **only** writer of `Options` in v1. A future `--config` file
-loader will populate the same struct (precedence: CLI > file > default) — argparse
-must therefore apply flags into a mutable `Options` in two phases (file hook point
-reserved: `parse_args` takes an optional base `Options`).
+The CLI parser is the **only** writer of `Options` in v1 (the environment is read
+*inside* `parse_args`, so this holds). Config precedence is
+**default < environment < file (future) < CLI**: `parse_args` seeds from the base
+`Options`, layers `LLMP_*` environment variables, then applies flags. Today the
+only env var is `LLMP_API_KEY` (llmp-spec §9.1); a future `--config` file loader
+will populate the same struct at the file layer (file hook point reserved:
+`parse_args` takes an optional base `Options`).
 
 ### ring.hpp (templated header-only)
 ```cpp

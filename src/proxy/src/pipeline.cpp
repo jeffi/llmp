@@ -43,6 +43,19 @@ std::span<const std::byte> span_of(const http::Bytes& b) { return {b.data(), b.s
 std::span<const std::byte> span_of(std::string_view s) {
   return {reinterpret_cast<const std::byte*>(s.data()), s.size()};  // NOLINT
 }
+
+// Constant-time byte equality for the Bearer-key gate: no early exit on the
+// first differing byte, so a wrong key's shared-prefix length is not
+// recoverable by timing. The size check is an accepted leak (key length is not
+// secret) — llmp-spec §2 pins the key as a convenience gate, not a security
+// boundary; this closes the cheap per-byte timing oracle only.
+bool constant_time_equal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < a.size(); ++i)
+    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
 std::string_view sv_of(const http::Bytes& b) {
   return {reinterpret_cast<const char*>(b.data()), b.size()};  // NOLINT
 }
@@ -358,7 +371,10 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
       constexpr std::string_view kBearer = "Bearer ";
       if (hdr->size() > kBearer.size() && hdr->compare(0, kBearer.size(), kBearer) == 0) {
         const std::string key(hdr->substr(kBearer.size()));
-        ok = std::find(opts.api_keys.begin(), opts.api_keys.end(), key) != opts.api_keys.end();
+        // Compare against EVERY configured key without short-circuiting, so the
+        // matching index is not observable by timing either (see the helper).
+        for (const auto& configured : opts.api_keys)
+          ok |= constant_time_equal(key, configured);
       }
     }
     if (!ok) {

@@ -28,6 +28,12 @@ std::string help_text(std::string_view prog) {
 
 All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
 
+Secrets / environment: the API key can come from $LLMP_API_KEY instead of the
+command line — a key passed as a flag is visible to any local user via `ps`.
+Precedence: defaults < environment < flags (both $LLMP_API_KEY and --api-key
+add to the accepted-key set; neither set = open proxy). More options may adopt
+the LLMP_<FLAG> environment form later.
+
 Backends (at least one required):
   --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
       URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
@@ -38,7 +44,8 @@ Server:
   --host HOST                     default 127.0.0.1 (IPv6 literal / :: ok)
   --port N                        default 8108
   --max-clients N                 default 128
-  --api-key KEY                   repeatable; empty = open proxy
+  --api-key KEY                   DEPRECATED (visible in `ps`); repeatable.
+                                  Prefer $LLMP_API_KEY. Neither = open proxy
   --client-idle-timeout SEC       default 3600
 
 Routing / affinity:
@@ -244,6 +251,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
                                     ? std::string_view(argv[0])
                                     : std::string_view("llmp");
 
+  // One-time deprecation notice for --api-key (fires on first use this run).
+  bool warned_api_key_deprecation = false;
+
   for (int i = 1; i < argc; ++i) {
     if (argv[i] == nullptr) continue;
     const std::string_view a = argv[i];
@@ -311,6 +321,12 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       if (!err.empty()) return ParseResult{"invalid --backend spec: " + err};
     } else if (k == "--api-key") {
       if (!take(val)) return ParseResult{"missing value for --api-key"};
+      if (!warned_api_key_deprecation) {
+        warned_api_key_deprecation = true;
+        std::fprintf(stderr,
+                     "llmp: warning: --api-key is deprecated and exposes the key "
+                     "in the process list (ps); set $LLMP_API_KEY instead\n");
+      }
       o.api_keys.emplace_back(val);
     } else if (k == "--max-clients") {
       if (!take(val)) return ParseResult{"missing value for --max-clients"};
@@ -433,6 +449,15 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       return ParseResult{"unknown option: " + quoted(a) + " (try --help)"};
     }
   }
+
+  // $LLMP_API_KEY is the preferred, `ps`-invisible source of the Bearer key.
+  // defaults < env < flags: the env value adds to any keys already gathered
+  // from --api-key; unset/empty adds nothing (open proxy only when neither
+  // source supplies a key).
+  if (const char* env_key = std::getenv("LLMP_API_KEY");
+      env_key != nullptr && env_key[0] != '\0')
+    o.api_keys.emplace_back(env_key);
+
   return ParseResult{std::move(o)};
 }
 

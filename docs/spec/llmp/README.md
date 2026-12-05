@@ -175,7 +175,7 @@ log #17 and the sanctioned poll/reactor migration).
     periodically by re-running adapter fixtures.
     (f) **OpenCode fixture capture starts day one** (feeds M1 canonical
     goldens). (g) **Accepted risks named:** body-buffer worst case
-    (`--max-clients` × `--max-body-bytes`); `--api-key` not a security
+    (`--max-clients` × `--max-body-bytes`); the API key (`$LLMP_API_KEY`) is not a security
     boundary; remote use via **SSH tunnel only** (which is why no TLS).
     (h) Non-gating `test_smoke_bench` at M5.
 

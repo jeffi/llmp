@@ -37,11 +37,13 @@ v2 driver (the sanctioned poll/reactor migration), not a v1 requirement.
 - Automatic ssh tunnel management (future: subprocess management of `ssh -L`).
 - Robust reconnect with server-side response buffering (future — see §12).
 - OS status-bar integration, Prometheus metrics, web UI.
-- Authentication beyond a single static `--api-key` (or none).
+- Authentication beyond a single static API key (via `$LLMP_API_KEY`, or the
+  deprecated `--api-key`; or none).
 - CORS (llmp serves API clients, not browsers; no CORS headers emitted).
 - LAN/WAN exposure: default bind is 127.0.0.1 and remote use is **SSH-tunnel
   only** (`ssh -L 8108:localhost:8108`), which also supplies transport
-  security — hence no TLS. `--api-key` is a convenience gate, not a security
+  security — hence no TLS. The API key (`$LLMP_API_KEY`) is a convenience gate,
+  not a security
   boundary.
 - Log rotation with `--log-file` (append-only; external tooling assumed).
 - HTTP/2. HTTP/1.1 only.
@@ -59,7 +61,7 @@ v2 driver (the sanctioned poll/reactor migration), not a v1 requirement.
 | Console status | Event lines (backend up/down, request done, queue timeouts) + periodic status line (`--status-interval` 10 s): per-backend health, active/slots, per-connection t/s, queue depth, binding count |
 | Status architecture | All observability flows through the `status` module event bus (MVC): Model = `StatusModel`, Views = console, `--log-json` JSONL stream, `/stats` renderer; a future interactive dashboard is just another View |
 | Model field | Passed through unmodified; recorded per request/backend (multi-model future) |
-| Auth | Optional `--api-key` (repeatable), `Authorization: Bearer` check on all except `/health` |
+| Auth | Optional API key from `$LLMP_API_KEY` (or deprecated repeatable `--api-key`), `Authorization: Bearer` check on all except `/health` |
 
 ## 4. Architecture
 
@@ -293,7 +295,7 @@ struct Options {                 // default-constructible; every field defaulted
   bool     erase_on_evict  = false;
   size_t   max_body_bytes  = 64ull << 20;
   int      max_clients     = 128;
-  std::vector<std::string> api_keys;    // empty = no auth
+  std::vector<std::string> api_keys;    // empty = no auth; from $LLMP_API_KEY and/or --api-key (deprecated)
   LogLevel log_level = LogLevel::Info;
   std::string log_file;                 // empty = stderr
   bool     log_json = false;
@@ -1026,7 +1028,8 @@ Server:
   --host HOST                     default 127.0.0.1 (IPv6 literal / :: ok)
   --port N                        default 8108
   --max-clients N                 default 128
-  --api-key KEY                   repeatable; empty = open proxy
+  --api-key KEY                   DEPRECATED (visible in `ps`); repeatable.
+                                  Prefer $LLMP_API_KEY. Neither = open proxy
   --client-idle-timeout SEC       default 3600
 
 Routing / affinity:
@@ -1098,6 +1101,31 @@ Exit codes: 0 clean shutdown; 2 usage/config error; 3 listen failure.
 Runtime aborts/crashes terminate by signal (OS-default codes; no custom crash
 handling in v1 — ASan/UBSan builds are the debugging instrument). SIGINT/TERM →
 graceful drain (stop accept, 503 queued waiters, wait in-flight ≤ 30 s).
+
+### 9.1 Environment configuration
+
+Config sources are layered **defaults < environment < flags**: a value supplied
+on the command line is never overwritten by the environment, and the
+environment wins over compiled defaults. Environment variables use the
+`LLMP_<UPPER_SNAKE>` form mirroring the flag name.
+
+| Env var | Equivalent | Notes |
+|---|---|---|
+| `LLMP_API_KEY` | `--api-key` (deprecated) | Single Bearer key. Set-but-empty behaves as unset. Additive: `LLMP_API_KEY` **and** any `--api-key` flags together form the accepted set; only an empty set means an open proxy. |
+
+`LLMP_API_KEY` exists so the key need not appear in `argv`: anything in
+`argv` is world-readable via `/proc/<pid>/cmdline` (`ps`), whereas the process
+environment (`/proc/<pid>/environ`, `0400`) is readable only by the same UID or
+root — strictly stronger. It is **not** a security boundary (§2); remote use
+remains SSH-tunnel-only. The key is read once at startup in `parse_args`, the
+sole writer of `Options`.
+
+v1 defines **only** `LLMP_API_KEY` as an environment source: it is the system's
+only secret (no upstream/backend key is sent in v1 — proxy §2 step 7). All
+other settings stay on the command line (or the reserved `--config-file` hook
+point, §5.1). Deployments pass those via `ExecStart`; systemd should inject the
+secret through `EnvironmentFile=` (a `0600 root:root` file), never an inline
+`Environment=` (the unit file is world-readable).
 
 ## 10. Module Decomposition
 
