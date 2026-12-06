@@ -170,9 +170,10 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L6 | app EvictSink queue `mtx_` | bounded notice deque (cap 256) | push-side callable from under L3; overflow alert **L6 → L4**; otherwise leaf |
 | L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
 | L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers, hot-bin reads from `score()` under L3 (M6c §7.1 — short read, never re-enters core); never calls out while held |
+| L10 | `llamacpp::SlotsCache::mtx_` (v0.3, `--ui-slots`) | the KV panel map: per-backend `{state, rows, note, instant}` (modules/llamacpp.md §3) | **leaf** — ONE writer (the health poller, T4, after its socket read completes; no read is in flight while held), many readers (the `/stats` gauge pull on T2, C18). Copy-in/copy-out with nothing called under it, so a wedged backend can age the panel but never make a reader wait behind I/O |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
-(L1, L2, L4, L5, L7, L8, L9) are never held while acquiring anything else; legal
+(L1, L2, L4, L5, L7, L8, L9, L10) are never held while acquiring anything else; legal
 nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
 (including L3): the kernel's resolution path releases L3 *first*, then takes
 the ticket's L8 to store the outcome and notify. Consequences, pinned by
@@ -232,9 +233,25 @@ tests:
 - Per-request `cancel_flag` — `std::atomic<bool>`, owned by the request worker;
   in practice same-thread (client-gone is detected inside the worker's own
   chunk callback) but atomic because it crosses the `http::Client` API
-  boundary. No other cross-thread atomics, no double-checked locking, no
-  relaxed flags guarding structured data — anything else shared goes behind
-  L1–L8.
+  boundary.
+- `ui::StreamSlots::live_` — `std::atomic<int>` (v0.3, `--ui-max-streams`):
+  CAS-incremented on accept, released by the stream's own RAII guard. A counter
+  with no companion state, so a lost race means one reader gets 503 +
+  `Retry-After` and retries — the answer an over-cap admission must give anyway.
+- `app`'s `server_gauge` — `std::atomic<const http::Server*>` (v0.3,
+  `clients_active`): set once the Server exists, nulled when its accept loop is
+  gone. Needed because the gauge pull is registered before the Server is
+  constructed, and it reads "nothing is listening" instead of touching a dying
+  object (modules/app-integration.md §1.2).
+- `Adapter::slots_unsupported_` — `std::atomic<bool>`, relaxed (v0.3,
+  `--ui-slots`): the 501 latch, written by both the erase path (T3) and the KV
+  poll (T4). One bit, one legal transition, and nothing else is published with
+  it — which is the distinction the rule below draws.
+
+  These three are the permitted shape: a single-word fact whose stale value is
+  itself a legitimate answer. No other cross-thread atomics, no double-checked
+  locking, no relaxed flags guarding structured data — anything else shared goes
+  behind L1–L10.
 
 #### Data-race hygiene
 
@@ -251,9 +268,22 @@ tests:
 #### Verification
 
 - **TSan** has its own CMake preset (incompatible with ASan — separate build;
-  see 00-infra). `scripts/ci.sh --tsan` runs: `core::test_threading_smoke`,
-  `status::test_view_thread` + deadlock test, `http::test_soak_smoke`, plus
-  integration `test_concurrency_sweep`, each under a 10 s deadlock watchdog.
+  see 00-infra). `scripts/ci.sh --tsan` builds it and runs `ctest -L
+  concurrency`: the label is what decides coverage (filename pattern
+  `concurren|thread|race|stress|signal`, with one hand-labelled exception), so a
+  new threaded test joins the phase by being named honestly rather than by
+  editing a list here. As of v0.3 that is 7 tests, including
+  `llamacpp::test_llamacpp_kv_concurrent` (the KV cache under a concurrent reader,
+  and the 501 latch under its two writer threads).
+- **A sanitizer report fails the test.** Apple's UBSan and TSan runtimes both
+  default to `halt_on_error=0`: the banner prints, the test exits 0, and ctest
+  hides a passing test's output. So both `UBSAN_OPTIONS` and `TSAN_OPTIONS` are
+  set to `halt_on_error=1:print_stacktrace=1` in the test ENVIRONMENT
+  (CMakeLists.txt §"Hardened sanitizer gates"). TSan needed it for the reason
+  worth remembering: a race that changes no assertion's value on the machine
+  being tested — reading a `bool` that happens to already hold the right bit —
+  made the TSan phase green by construction. Verified by reintroducing one: the
+  same build that reported PASS under the old default fails `ctest` under this.
 - ASan/UBSan preset runs the same suites for memory/UB.
 - `test_threading_smoke` additionally asserts lock-order instrumentation in a
   debug build: a `DEBUG_LOCK_ORDER` variant of L3/L4 acquire records

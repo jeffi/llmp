@@ -22,7 +22,9 @@
 namespace {
 
 using namespace lltest;
+using llmp::llamacpp::Adapter;
 using llmp::llamacpp::HealthPoller;
+using llmp::llamacpp::SlotInfo;
 using llmp::llamacpp::SlotsCache;
 
 std::string slots_payload(int n) {
@@ -105,6 +107,74 @@ TEST(test_kv_reader_vs_writer) {
   CHECK_TRUE(ok_reads.load() > 0);
   CHECK_TRUE(pending_reads.load() >= 0);  // reads that landed before the first poll
   CHECK(cache.get("b1").state == SlotsCache::State::Ok);
+}
+
+// --------------------------------------------- test_latch_two_writer_threads --
+//
+// The 501 latch has two owners in the app, on different threads: the KV panel
+// reads and writes it on the health poller (T4), erase-on-evict reads and writes
+// it on the maintenance ticker (T3). v0.3 created the second writer — the flag
+// predates the panel and was a plain bool while only T3 touched it, which was
+// correct then and is a race now. TSan is the check for the memory side; the
+// request counter is the functional half: once either thread has seen the 501,
+// neither may spend another /slots. The erase path is deliberately called past
+// its own 1 s debounce on every iteration, so a latch that is NOT shared (a
+// per-thread copy, or a value cached in a register) costs one request per
+// iteration instead of one, ever.
+//
+// The assertions pass EITHER WAY, and that is the whole point: the unordered read
+// returns the bit that was already wanted. This case exists for the TSan report,
+// which gates nothing unless the test ENVIRONMENT sets
+// TSAN_OPTIONS=halt_on_error=1 (llmp-spec §4.4 "Verification") — verified by
+// reverting the flag to a plain bool: the report appears and, with that option,
+// `ctest` fails the test instead of printing it and passing.
+TEST(test_latch_two_writer_threads) {
+  CannedServer srv([](const std::string&, const std::string& path) -> CannedServer::Resp {
+    if (path == "/health") return {200, "{\"status\":\"ok\"}"};
+    if (path == "/v1/models") return {200, "{\"object\":\"list\",\"data\":[]}"};
+    if (path == "/slots") return {501, "{\"error\":\"slot reporting disabled\"}"};
+    return {404, "{}"};
+  });
+  REQUIRE(srv.started());
+
+  PollerEnv env({srv.port()});
+  REQUIRE_MSG(env.ptrs.size() == 1U, "one backend, one adapter");
+  Adapter* a = env.ptrs[0];
+
+  std::atomic<int> kv_unsupported{0};
+  std::atomic<int> erase_calls{0};
+  std::thread kv([&] {
+    for (int i = 0; i < 3000; ++i) {
+      std::vector<SlotInfo> rows;
+      std::string err;
+      if (a->read_slots(rows, err) == Adapter::SlotsRead::Unsupported) ++kv_unsupported;
+    }
+  });
+  std::thread erase([&] {
+    for (int i = 0; i < 3000; ++i) {
+      std::string err;
+      a->erase_idle_slots(err, t_at(2000LL * i));  // 2 s apart: never debounced
+      ++erase_calls;
+    }
+  });
+  kv.join();
+  erase.join();
+
+  // At most one request EACH: both may read the flag as false before the other's
+  // write exists. Two is the honest ceiling, not one.
+  const size_t during = srv.count("GET /slots");
+  CHECK_TRUE(during <= 2U);
+  CHECK_TRUE(kv_unsupported.load() > 0);
+  CHECK_EQ(erase_calls.load(), 3000);
+
+  // Latched is latched: another 2000 rounds on both paths spend nothing.
+  for (int i = 0; i < 2000; ++i) {
+    std::vector<SlotInfo> rows;
+    std::string err;
+    (void)a->read_slots(rows, err);
+    (void)a->erase_idle_slots(err, t_at(2000LL * i));
+  }
+  CHECK_EQ(srv.count("GET /slots"), during);
 }
 
 TEST_MAIN()

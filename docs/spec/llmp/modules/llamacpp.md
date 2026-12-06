@@ -244,6 +244,17 @@ http — instead test through mockllama on loopback).
   Driven by `CannedServer` + a FAKE clock: cadence is schedule logic, and the
   scripted responses (501, 500-after-success) are things live mockllama cannot
   be asked to do mid-case.
+- **KV panel concurrency (`test_llamacpp_kv_concurrent.cpp`, v0.3, `concurrency`
+  label ⇒ runs under TSan)** — `test_kv_reader_vs_writer` (the `/stats` gauge pull
+  reads the cache while the poller writes it: an `Ok` entry is never a state/rows
+  mismatch, the row count varies per response so a torn read cannot hide behind a
+  constant shape, and a second key is put/got from the writing thread so the map's
+  own structure races too) and `test_latch_two_writer_threads` (the shared 501
+  latch driven from two threads the way the app drives it — KV read on T4,
+  `erase_idle_slots` on T3, each past its debounce: at most ONE `/slots` request
+  per thread and then silence forever). The second case's assertions pass whether
+  the latch is atomic or not; it is there for the TSan report, so it depends on
+  the phase failing on reports (§4.4 Verification).
 
 ## 5. Agent Brief
 

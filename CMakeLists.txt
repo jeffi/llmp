@@ -124,7 +124,16 @@ target_link_libraries(testkit INTERFACE Threads::Threads)
 # still exits 0 (ctest hides passing-test output, so latent UB is invisible).
 # Make any UBSan report FAIL, with a stack trace, in every build (the var is
 # inert where no sanitizer runtime is linked; harmless under TSan).
-set(llmp_san_env "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+#
+# TSan needed the same treatment for the same reason, and the proof was a race
+# that printed its banner and then reported PASS: Apple's TSan also defaults to
+# halt_on_error=0, so the `concurrency`-labelled TSan phase could only ever catch
+# a race by a human reading `ctest -V`. A race is exactly the class of bug that
+# does not change any assertion's value on the host where it is tested — an
+# unordered read of a bool that happens to hold the right bit — so the phase was
+# green by construction. Both runtimes now fail the test that reports them.
+set(llmp_san_env
+    "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;TSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 
 # NOTE(issues #1/#2): LLMP_TEST_SLACK must NOT be listed in the ENVIRONMENT
 # property below. $ENV{...} evaluates at CONFIGURE time and the property then
