@@ -157,6 +157,8 @@ struct StatsMeta {
   bool ui = false;                  // dashboard routes served (--no-ui ⇒ false)
   bool ui_slots = false;            // llama-server /slots polling enabled
   double ui_interval_s = 0.0;       // stream tick cadence
+  double ui_slots_interval_s = 0.0; // KV poll cadence — a different knob, so a
+                                    // different number (never reuse the tick)
 };
 
 // What the caller asked for. Time arrives injected (00-infra §1.1): the renderer

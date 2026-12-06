@@ -52,6 +52,10 @@ struct StatsMeta {
   bool ui = false;                  // dashboard routes served
   bool ui_slots = false;            // llama-server /slots polling enabled
   double ui_interval_s = 0.0;       // stream tick cadence
+  // The KV poll's cadence, separate from the tick above: a panel that says "read
+  // 9s ago" is only interpretable against the interval it should have been read
+  // on, and --ui-slots-interval is an operator knob, so the page cannot assume 2.
+  double ui_slots_interval_s = 0.0;
 };
 
 // What the caller asked for. Time arrives injected (00-infra §1.1): the

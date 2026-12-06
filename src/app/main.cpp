@@ -879,6 +879,13 @@ int main(int argc, char** argv) {
   deps.meta.ui_interval_s = util::is_indefinite(opts.ui_interval)
                                 ? -1.0
                                 : static_cast<double>(opts.ui_interval.count()) / 1000.0;
+  // The KV cadence beside the tick cadence (both are operator-set): the page
+  // needs it to say whether "read 9s ago" is normal or a stalled poller.
+  // validate() already bounds both to a finite > 0, so no inf clamp is needed.
+  deps.meta.ui_slots_interval_s =
+      util::is_indefinite(opts.ui_slots_interval)
+          ? 0.0
+          : static_cast<double>(opts.ui_slots_interval.count()) / 1000.0;
   proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.3 threads: ticker (T3), health poller (T4), views (T5) ----

@@ -357,7 +357,7 @@
       row(['uptime', age(m.uptime_s)]),
       row(['tune', m.tune || '—']),
       row(['dashboard', m.ui ? 'on' : 'off']),
-      row(['kv polling', m.ui_slots ? 'on · ' + age(m.ui_interval_s) : 'off']),
+      row(['kv polling', m.ui_slots ? 'on · every ' + age(m.ui_slots_interval_s) : 'off']),
       row(['events', 'seq ' + state.seq]),
       row(['capabilities', (doc.capabilities || []).join(' ') || 'read-only']),
       row(['perf', doc.perf ? perf_summary(doc.perf) : 'not wired']),

@@ -649,13 +649,14 @@ TEST(test_render_stats) {
   req.meta.ui = true;
   req.meta.ui_slots = false;
   req.meta.ui_interval_s = 1.0;
+  req.meta.ui_slots_interval_s = 2.0;
   req.events = m.events_since(0);  // the whole delivery ring, as ?since=0 asks
   const std::string body = norm_times(json::dump(render_stats(snap, req)));
   const std::string want =
       "{\"schema\":1,\"t\":TIME,\"wall_t\":1700000000.25,\"meta\":{"
       "\"version\":\"9.9.9\",\"build\":\"Debug\",\"listen\":\"127.0.0.1:8108\","
       "\"tune\":\"observe\",\"uptime_s\":1000,\"ui\":true,\"ui_slots\":false,"
-      "\"ui_interval_s\":1},\"backends\":[{\"name\":\"jaguar\","
+      "\"ui_interval_s\":1,\"ui_slots_interval_s\":2},\"backends\":[{\"name\":\"jaguar\","
       "\"url\":\"http://127.0.0.1:18001\",\"slots\":2,\"active\":0,\"queued\":1,"
       "\"healthy\":true,\"warm_holder\":\"pA1b2C3dX\",\"last_error\":\"\","
       "\"down_since\":0,\"tps_now\":0,\"tok_per_s_ewma\":25,\"erase_count\":7,"
@@ -710,7 +711,7 @@ TEST(test_render_stats) {
     CHECK_EQ(empty,
              std::string("{\"schema\":1,\"t\":0,\"wall_t\":0,\"meta\":{\"version\":\"\","
                          "\"build\":\"\",\"listen\":\"\",\"tune\":\"\",\"uptime_s\":0,"
-                         "\"ui\":false,\"ui_slots\":false,\"ui_interval_s\":0},"
+                         "\"ui\":false,\"ui_slots\":false,\"ui_interval_s\":0,\"ui_slots_interval_s\":0},"
                          "\"backends\":[],\"bindings\":0,\"queue_depth\":0,"
                          "\"requests_in_flight\":0,\"clients_active\":0,"
                          "\"queued_oldest_age_s\":0,\"live\":[],\"bindings_view\":[],"

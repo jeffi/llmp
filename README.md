@@ -354,7 +354,7 @@ seconds, which is what lets a reader that is not this process (a browser) render
 |---|---|
 | `schema` | document version, `1`. Additive fields never bump it; a bump means a reader must change. |
 | `t` / `wall_t` | the instant this document was built, in the two units above. |
-| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s}` — what is running, and how often the volatile parts refresh. |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s}` — what is running, and how often the volatile parts refresh (the stream's tick and the KV poll's cadence are separate numbers because they are separate flags) |
 | `live` | requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` is the most recent progress event, so a stalled stream is visible as age-without-tokens). |
 | `events` | the catch-up ring (`{seq, t, ev, …}`, oldest first) — present only when asked: `?since=<seq>`, or the stream's snapshot frame. `seq` restarts at 1 when the process does, so a cursor from a previous run is treated as no cursor at all rather than freezing a reader that waits for events it already has. |
 | `capabilities` | mutations this build accepts. **Empty**: the dashboard reads and nothing else. Published so a future UI can discover what it may offer instead of inferring it from a version number. |

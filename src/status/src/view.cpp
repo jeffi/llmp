@@ -380,6 +380,7 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     meta["ui"] = json::Value(req.meta.ui);
     meta["ui_slots"] = json::Value(req.meta.ui_slots);
     meta["ui_interval_s"] = json::Value(req.meta.ui_interval_s);
+    meta["ui_slots_interval_s"] = json::Value(req.meta.ui_slots_interval_s);
     root["meta"] = std::move(meta);
   }
 
