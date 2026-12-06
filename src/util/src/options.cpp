@@ -26,6 +26,17 @@ std::string backend_error(const BackendOpt& b) {
 
 }  // namespace
 
+const char* to_string(TuneLevel t) {
+  switch (t) {
+    case TuneLevel::Off: return "off";
+    case TuneLevel::Observe: return "observe";
+    case TuneLevel::Speed: return "speed";
+    case TuneLevel::Load: return "load";
+    case TuneLevel::Cache: return "cache";
+  }
+  return "off";  // unreachable: the switch covers every enumerator
+}
+
 std::string validate(const Options& o) {
   // Constraints per llmp-spec §5.1 (+ §7.3 retries rule). "" = OK; the
   // message must name the offending item (§2 behavior notes: actionable).

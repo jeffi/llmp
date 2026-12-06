@@ -17,7 +17,13 @@ namespace llmp::status {
 class StatusModel : public StatusSink {          // thread-safe
  public:
   struct LiveReq { std::string session, backend; uint64_t tokens;
-                   double est_tps; util::TimePoint start, last_progress; };
+                   double est_tps; util::TimePoint start, last_progress;
+                   // v0.3 dashboard: the in-flight row needs what the console
+                   // line never printed — the request size, and whether this is
+                   // a stream (a non-stream row has no decode progress).
+                   uint64_t req_bytes = 0; bool stream = false;
+                   std::string kind;   // "chat" | "completion"
+  };
   struct Record {  // request history entry — status OWNS this shape
                    // (llmp-spec §5.3); proxy supplies values via EvRequestDone
     util::TimePoint t_start, t_head, t_first_token, t_end;
@@ -59,7 +65,10 @@ class StatusModel : public StatusSink {          // thread-safe
   // stays the only STATE read path, status.md §4). Each View keeps its own
   // cursor (last seq seen; 0 = "from the beginning"); ring drops oldest
   // under pressure (bounded memory). Returned oldest→newest.
-  struct IndexedEvent { uint64_t seq; StatusEvent ev; };
+  // `t` is the arrival stamp emit() gives every event (see the NOTE there): the
+  // /stats events[] and SSE frames must render an age, and a ring entry that
+  // only carries a payload would render "0s ago" for all of them.
+  struct IndexedEvent { uint64_t seq; util::TimePoint t; StatusEvent ev; };
   std::vector<IndexedEvent> events_since(uint64_t seq) const;
 
  private:
@@ -91,6 +100,8 @@ class StatusModel : public StatusSink {          // thread-safe
     uint64_t tokens = 0;
     uint64_t req_bytes = 0;           // from EvRequestStart (Done has no
                                       // req_bytes field — carried to Record)
+    bool stream = false;              // v0.3: from EvRequestStart, for /stats
+    std::string kind;                 // "chat" | "completion"
     util::TimePoint start{}, last_progress{};
     TpsEstimator tps;
   };

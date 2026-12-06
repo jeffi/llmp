@@ -6,6 +6,8 @@
 #include <llmp/util/log.hpp>
 #include <llmp/util/time.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -98,9 +100,10 @@ std::string fmt_1dp(double v) {
 }
 
 // --------------------------------------------------------------- JSONL -----
-std::string jsonl_line(std::string_view ts, const StatusEvent& ev) {
-  json::Value o = json::Value::object();
-  o["ts"] = json::Value(std::string(ts));  // ts/ev first — pinned example
+// The per-event field mapping, shared by the stderr JSONL record (§3 pinned
+// form) and the /stats events[] + SSE frame entries (§5.3). One mapping, two
+// envelopes: a new event type must be renderable everywhere at once.
+void event_fields(json::Value& o, const StatusEvent& ev) {
   std::visit(
       [&o](const auto& e) {
         using E = std::decay_t<decltype(e)>;
@@ -168,6 +171,12 @@ std::string jsonl_line(std::string_view ts, const StatusEvent& ev) {
         }
       },
       ev);
+}
+
+std::string jsonl_line(std::string_view ts, const StatusEvent& ev) {
+  json::Value o = json::Value::object();
+  o["ts"] = json::Value(std::string(ts));  // ts/ev first — pinned example
+  event_fields(o, ev);
   std::string line = json::dump(o);
   line += '\n';
   return line;
@@ -319,10 +328,60 @@ json::Value array_of(const std::vector<json::Value>& elems) {
   return json::Value::array();  // unreachable: dumps of Values always parse
 }
 
+// One final dump→parse canonicalization pass: the json parser collapses
+// integral-valued number literals to Int (json.md §2 — the canonical numeric
+// spelling). Round-tripping the ROOT (not just arrays) makes every number in
+// /stats render canonically and uniformly (25, not 25.0; 2.5 stays 2.5) — a
+// pinned-list contract should not leak Double-vs-Int construction accidents.
+// Values are numerically identical either way. Factored out because an SSE
+// frame is the SAME contract rendered standalone: an event must not serialize
+// as "t":5.0 on the wire and "t":5 inside events[].
+json::Value canonicalize(json::Value v) {
+  auto parsed = json::parse(json::dump(v));
+  if (auto* out = std::get_if<json::Value>(&parsed)) return std::move(*out);
+  return v;  // unreachable: our own dumps always parse
+}
+
 }  // namespace
 
-json::Value render_stats(const StatusModel::Snapshot& s) {
+json::Value render_event(uint64_t seq, util::TimePoint t, const StatusEvent& ev) {
+  json::Value o = json::Value::object();
+  o["seq"] = json::Value(static_cast<int64_t>(seq));  // the delivery cursor a
+                                                      // reader resumes from
+  o["t"] = seconds_value(t);                          // arrival, same clock as
+                                                      // the envelope "t"
+  event_fields(o, ev);
+  return canonicalize(std::move(o));  // byte-identical to the same event in
+                                      // events[] (see canonicalize)
+}
+
+json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req) {
   json::Value root = json::Value::object();
+
+  // ---- envelope (v0.3) ----
+  // Every stamp in this document is steady_clock-relative (util::now() is
+  // uptime, not Unix time), which is meaningless to a browser until the
+  // document says what "now" is: ages are (t - stamp), and wall_t lets the page
+  // line that up with its own clock. `schema` is the version a dashboard keys
+  // its parsing on, so a later re-shape is an announcement, not a surprise.
+  root["schema"] = json::Value(static_cast<int64_t>(1));
+  root["t"] = seconds_value(req.now);
+  root["wall_t"] = json::Value(req.wall_now);
+
+  if (req.full) {
+    json::Value meta = json::Value::object();
+    meta["version"] = json::Value(req.meta.version);
+    meta["build"] = json::Value(req.meta.build);
+    meta["listen"] = json::Value(req.meta.listen);
+    meta["tune"] = json::Value(req.meta.tune);
+    const auto up = req.now - req.meta.started;
+    meta["uptime_s"] = json::Value(
+        std::max(0.0, std::chrono::duration<double>(up).count()));
+    meta["ui"] = json::Value(req.meta.ui);
+    meta["ui_slots"] = json::Value(req.meta.ui_slots);
+    meta["ui_interval_s"] = json::Value(req.meta.ui_interval_s);
+    root["meta"] = std::move(meta);
+  }
 
   std::vector<json::Value> backends;
   for (const auto& b : s.backends) {
@@ -355,51 +414,82 @@ json::Value render_stats(const StatusModel::Snapshot& s) {
   root["clients_active"] = json::Value(static_cast<int64_t>(s.clients_active));
   root["queued_oldest_age_s"] = json::Value(s.queued_oldest_age_s);
 
-  std::vector<json::Value> bview;
-  for (const auto& bd : s.bindings) {
+  // ---- the live rows: the in-flight list the console always had and /stats
+  // never did. Full session ids (§3: only the console truncates), ordered by
+  // arrival, ages relative to the envelope "t".
+  std::vector<json::Value> live;
+  for (const auto& lr : s.live) {
     json::Value e = json::Value::object();
-    e["session"] = json::Value(bd.session);
-    e["backend"] = json::Value(bd.backend);
-    e["depth"] = json::Value(static_cast<int64_t>(bd.depth));
-    e["last_seen"] = seconds_value(bd.last_seen);
-    bview.push_back(std::move(e));
+    e["session"] = json::Value(lr.session);
+    e["backend"] = json::Value(lr.backend);
+    e["kind"] = json::Value(lr.kind);
+    e["stream"] = json::Value(lr.stream);
+    e["t_start"] = seconds_value(lr.start);
+    e["t_last"] = seconds_value(lr.last_progress);
+    e["tokens"] = json::Value(static_cast<int64_t>(lr.tokens));
+    e["req_bytes"] = json::Value(static_cast<int64_t>(lr.req_bytes));
+    e["est_tps"] = json::Value(lr.est_tps);
+    live.push_back(std::move(e));
   }
-  root["bindings_view"] = array_of(bview);
+  root["live"] = array_of(live);
 
-  std::vector<json::Value> recent;
-  for (const auto& r : s.recent) {
-    json::Value e = json::Value::object();
-    e["t_start"] = seconds_value(r.t_start);
-    e["t_head"] = seconds_value(r.t_head);
-    e["t_first_token"] = seconds_value(r.t_first_token);
-    e["t_end"] = seconds_value(r.t_end);
-    e["session"] = json::Value(r.session);
-    e["backend"] = json::Value(r.backend);
-    e["req_bytes"] = json::Value(static_cast<int64_t>(r.req_bytes));
-    e["resp_bytes"] = json::Value(static_cast<int64_t>(r.resp_bytes));
-    e["sse_events"] = json::Value(static_cast<int64_t>(r.sse_events));
-    e["status"] = json::Value(static_cast<int64_t>(r.status));
-    e["client_aborted"] = json::Value(r.client_aborted);
-    e["upstream_failed"] = json::Value(r.upstream_failed);
-    e["retried"] = json::Value(r.retried);
-    // tps: model.hpp Record pins the field; §5.3's "Derived … est_tok_per_s"
-    // arrives VERBATIM from the record — proxy resolves it preferring
-    // llama.cpp timings.predicted_per_second (status.md §4); status does NOT
-    // re-derive from its lossy sse/(t_end−t_first_token) pair.
-    e["tps"] = json::Value(r.tps);
-    recent.push_back(std::move(e));
+  // ?view=core stops here: backends + totals + live are everything that moves
+  // between two ticks, which is what an SSE tick frame re-sends. The rest is
+  // history and identity, sent on the full snapshot only.
+  if (req.full) {
+    std::vector<json::Value> bview;
+    for (const auto& bd : s.bindings) {
+      json::Value e = json::Value::object();
+      e["session"] = json::Value(bd.session);
+      e["backend"] = json::Value(bd.backend);
+      e["depth"] = json::Value(static_cast<int64_t>(bd.depth));
+      e["last_seen"] = seconds_value(bd.last_seen);
+      bview.push_back(std::move(e));
+    }
+    root["bindings_view"] = array_of(bview);
+
+    std::vector<json::Value> recent;
+    for (const auto& r : s.recent) {
+      json::Value e = json::Value::object();
+      e["t_start"] = seconds_value(r.t_start);
+      e["t_head"] = seconds_value(r.t_head);
+      e["t_first_token"] = seconds_value(r.t_first_token);
+      e["t_end"] = seconds_value(r.t_end);
+      e["session"] = json::Value(r.session);
+      e["backend"] = json::Value(r.backend);
+      e["req_bytes"] = json::Value(static_cast<int64_t>(r.req_bytes));
+      e["resp_bytes"] = json::Value(static_cast<int64_t>(r.resp_bytes));
+      e["sse_events"] = json::Value(static_cast<int64_t>(r.sse_events));
+      e["status"] = json::Value(static_cast<int64_t>(r.status));
+      e["client_aborted"] = json::Value(r.client_aborted);
+      e["upstream_failed"] = json::Value(r.upstream_failed);
+      e["retried"] = json::Value(r.retried);
+      // tps: model.hpp Record pins the field; §5.3's "Derived … est_tok_per_s"
+      // arrives VERBATIM from the record — proxy resolves it preferring
+      // llama.cpp timings.predicted_per_second (status.md §4); status does NOT
+      // re-derive from its lossy sse/(t_end−t_first_token) pair.
+      e["tps"] = json::Value(r.tps);
+      recent.push_back(std::move(e));
+    }
+    root["recent"] = array_of(recent);
+
+    // The delivery ring the reader is catching up on, oldest first, in the
+    // JSONL field shape plus seq/t (§12: "the event schema is the contract").
+    // The reader's own cursor plus seq tells it whether the ring wrapped under
+    // it (a gap means "re-baseline from this document", not "trust the diff").
+    std::vector<json::Value> events;
+    events.reserve(req.events.size());
+    for (const auto& ie : req.events)
+      events.push_back(render_event(ie.seq, ie.t, ie.ev));
+    root["events"] = array_of(events);
   }
-  root["recent"] = array_of(recent);
 
-  // One final dump→parse canonicalization pass: the json parser collapses
-  // integral-valued number literals to Int (json.md §2 — the canonical
-  // numeric spelling). Round-tripping the ROOT (not just arrays) makes every
-  // number in /stats render canonically and uniformly (25, not 25.0; 2.5
-  // stays 2.5) — a pinned-list contract should not leak Double-vs-Int
-  // construction accidents. Values are numerically identical either way.
-  auto canonical = json::parse(json::dump(root));
-  if (auto* v = std::get_if<json::Value>(&canonical)) return std::move(*v);
-  return root;  // unreachable: our own dumps always parse
+  // What this server will honor beyond reading. Empty in v0.3: the dashboard is
+  // monitor-only, and publishing the list (rather than letting the page guess)
+  // is what lets an admin control appear without a page that 405s.
+  root["capabilities"] = json::Value::array();
+
+  return canonicalize(std::move(root));
 }
 
 }  // namespace llmp::status

@@ -22,6 +22,10 @@ enum class BoundFullPolicy { Wait, Spill, Reject };
 // binary warm penalty where it can price the trade (core::CachePolicy).
 enum class TuneLevel { Off, Observe, Speed, Load, Cache };
 
+// The CLI spelling of a tier (argparse accepts it, the banner and /stats print
+// it) — one place so a printed tier is always re-enterable on the command line.
+const char* to_string(TuneLevel);
+
 struct BackendOpt {
   std::string name;              // "jaguar"
   std::string host;              // parsed from URL (v1: http only)

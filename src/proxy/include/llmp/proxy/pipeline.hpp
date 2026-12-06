@@ -12,6 +12,7 @@
 #include <llmp/json/json.hpp>
 #include <llmp/llamacpp/adapter.hpp>
 #include <llmp/status/model.hpp>
+#include <llmp/status/view.hpp>
 #include <llmp/util/options.hpp>
 
 namespace llmp::perf { class PerfModel; }  // fwd: Deps carries it by pointer
@@ -32,6 +33,11 @@ class Pipeline {
     // StatusModel only and /stats carries no "perf" section.
     status::StatusSink* event_tap = nullptr;  // receives every event too
     const perf::PerfModel* perf = nullptr;    // merged as /stats["perf"]
+    // Display-only /stats envelope values (version, bound address, uptime,
+    // dashboard config). Filled by the app AFTER listen() — which is why the
+    // Pipeline is constructed after the socket is bound (§1.4 order): the
+    // envelope must not need a mutable meta the handler could read mid-update.
+    status::StatsMeta meta;
   };
   explicit Pipeline(Deps);
   void handle(http::Request&&, http::Server::Sink&);   // the http::Server handler
@@ -51,6 +57,12 @@ struct Classified {                 // step 2–3 of the lifecycle
                                     // false for non-proxyable kinds
 };
 Classified classify(const http::Request&);
+struct StatsQuery {                  // GET /stats?... (llmp-spec §5.3, v0.3)
+  uint64_t since = 0;                // events[] starts after this delivery seq
+  bool full = true;                  // false for ?view=core
+  bool want_events = false;          // ?since= was present at all
+};
+StatsQuery parse_stats_query(std::string_view query);
 std::variant<json::Value, std::string /*400 msg*/> parse_body(
     const http::Request&, size_t max_json_bytes);
 void translate_reject(core::Reject, std::string_view detail,

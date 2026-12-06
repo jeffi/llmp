@@ -64,7 +64,7 @@ void StatusModel::emit(const StatusEvent& ev) {
   // Deliver to Views first (bounded ring, drop-oldest): a same-thread
   // emit→snapshot must not leave the event already aged out of the delivery
   // ring while its Record sits in `recent` (done-line double-suppression).
-  s.events.push_back(IndexedEvent{s.seq_next, ev});
+  s.events.push_back(IndexedEvent{s.seq_next, t, ev});
   s.seq_next += 1;
   if (s.events.size() > kEventRingCap) {
     s.events.pop_front();
@@ -101,6 +101,8 @@ void StatusModel::emit(const StatusEvent& ev) {
           lr.backend = e.backend;
           lr.tokens = 0;
           lr.req_bytes = e.req_bytes;
+          lr.stream = e.stream;  // v0.3 /stats live row: stream vs one-shot
+          lr.kind = e.kind;
           lr.start = t;
           lr.last_progress = t;
           lr.tps = TpsEstimator{};
@@ -247,8 +249,8 @@ StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
   s.live.clear();
   s.live.reserve(st.live.size());
   for (const auto& [session, lr] : st.live)
-    s.live.push_back(
-        LiveReq{lr.session, lr.backend, lr.tokens, lr.tps.est, lr.start, lr.last_progress});
+    s.live.push_back(LiveReq{lr.session, lr.backend, lr.tokens, lr.tps.est, lr.start,
+                             lr.last_progress, lr.req_bytes, lr.stream, lr.kind});
   std::sort(s.live.begin(), s.live.end(),
             [](const LiveReq& a, const LiveReq& b) { return a.start < b.start; });
   for (auto& b : s.backends) {  // tps_now = sum of its live requests (§5.3)

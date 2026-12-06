@@ -133,7 +133,8 @@ class ProxyEnv {
     for (auto& [name, c] : clients_) raw[name] = c.get();
     proxy::Pipeline::Deps deps{*router_,   *affinity_, *registry_, models_,
                                status_,   opts_,      std::move(raw),
-                               stop_requested_};
+                               stop_requested_, nullptr, nullptr,
+                               status::StatsMeta{}};
     pipeline_ = std::make_unique<proxy::Pipeline>(std::move(deps));
     server_.set_limits(32U << 10, opts_.max_body_bytes, opts_.max_clients,
                        opts_.client_idle_timeout);

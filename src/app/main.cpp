@@ -765,8 +765,9 @@ int main(int argc, char** argv) {
                              util::stop_requested(),
                              tuned ? static_cast<status::StatusSink*>(&perf_tap)
                                    : nullptr,
-                             tuned ? &perf_model : nullptr};
-  proxy::Pipeline pipeline(std::move(deps));
+                             tuned ? &perf_model : nullptr,
+                             status::StatsMeta{}};
+  const util::TimePoint ready_at = util::now();  // /stats meta.uptime_s base
 
   // ---- §1.4 http server: limits + handler ----
   http::Server server;
@@ -782,6 +783,22 @@ int main(int argc, char** argv) {
 
   // ---- §1.5 banner (effective bound port — bind-0 discovery handshake) ----
   print_banner(opts, server.port(), fd);
+
+  // The Pipeline is built AFTER the socket is bound, because the /stats
+  // envelope carries the resolved bound address (--port 0 hands out an ephemeral
+  // one) and a by-value meta filled here can never be observed half-written by a
+  // handler: the accept loop has not started yet.
+  deps.meta.version = llmp::version();
+  deps.meta.build = llmp::build_type();
+  deps.meta.listen = opts.listen_host + ":" + std::to_string(server.port());
+  deps.meta.tune = util::to_string(opts.tune);
+  deps.meta.started = ready_at;
+  deps.meta.ui = opts.ui;
+  deps.meta.ui_slots = opts.ui_slots;
+  deps.meta.ui_interval_s = util::is_indefinite(opts.ui_interval)
+                                ? -1.0
+                                : static_cast<double>(opts.ui_interval.count()) / 1000.0;
+  proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.3 threads: ticker (T3), health poller (T4), views (T5) ----
   const int tick_ms =

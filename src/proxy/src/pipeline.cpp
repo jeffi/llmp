@@ -289,6 +289,46 @@ std::variant<json::Value, std::string /*400 msg*/> parse_body(const http::Reques
   return std::string("request body is not valid JSON: ") + pe.message;
 }
 
+// ---------------------------------------------------- parse_stats_query ----
+// GET /stats?...  (llmp-spec §5.3, v0.3):
+//   since=<seq>   include events[] with delivery seq > since. Absent = NO
+//                 events section: a plain `curl /stats` stays the lean
+//                 debugging surface it always was, and the dashboard asks for
+//                 its own catch-up explicitly (?since=0).
+//   view=core     the volatile subset only (envelope + backends + totals +
+//                 live): what an SSE tick frame re-sends. Default view=full.
+// Anything else — unknown keys, a cache-busting &_=, a malformed value — is
+// ignored rather than 400'd: a monitoring endpoint that breaks on a stray
+// query parameter is worse than one that answers.
+StatsQuery parse_stats_query(std::string_view query) {
+  StatsQuery q;
+  for (const std::string_view kv : util::split(query, '&')) {
+    const size_t eq = kv.find('=');
+    if (eq == std::string_view::npos) continue;
+    const std::string_view key = kv.substr(0, eq);
+    const std::string_view val = kv.substr(eq + 1);
+    if (key == "since") {
+      uint64_t n = 0;
+      bool digits = !val.empty();
+      for (const char c : val) {
+        if (c < '0' || c > '9' || n > (0xFFFFFFFFFFFFFFFFull - 9) / 10) {
+          digits = false;
+          break;
+        }
+        n = n * 10 + static_cast<uint64_t>(c - '0');
+      }
+      if (digits) {
+        q.since = n;
+        q.want_events = true;
+      }
+    } else if (key == "view") {
+      if (util::iequals(val, "core")) q.full = false;
+      else if (util::iequals(val, "full")) q.full = true;
+    }
+  }
+  return q;
+}
+
 // ------------------------------------------------------- translate_reject ---
 void translate_reject(core::Reject reject, std::string_view detail, int& status_code,
                       json::Value& body) {
@@ -387,8 +427,17 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
       write_json_response(sink, 200, deps_.models.oai_models_document());  // C16, L7 only
       return;
     case Classified::Kind::Stats: {
-      json::Value stats =
-          status::render_stats(deps_.status_model.snapshot(util::now()));  // C17
+      const util::TimePoint now = util::now();
+      const StatsQuery q = parse_stats_query(req.query);
+      status::StatsRequest sq;
+      sq.now = now;
+      sq.wall_now = util::wall_clock_epoch_seconds();  // output-side only (§5)
+      sq.meta = deps_.meta;
+      sq.full = q.full;
+      // C17 read path unchanged: state from snapshot(), the event ring from its
+      // own cursor read (§5.4 keeps the two paths separate).
+      if (q.want_events) sq.events = deps_.status_model.events_since(q.since);
+      json::Value stats = status::render_stats(deps_.status_model.snapshot(now), sq);
       // C7c (modules/perf.md §5): observe-only perf section. The Deps pointer
       // is null unless the app wired a PerfModel ⇒ /stats stays byte-identical
       // to v0.1.1 without it.
