@@ -201,6 +201,13 @@ TEST(full_example_invocation_every_flag) {
       "--tune", "speed",
       "--tune-min-samples", "5",
       "--tune-half-life", "120",
+      "--no-ui",
+      "--ui-token", "dash_Tok-1",
+      "--ui-interval", "0.5",
+      "--ui-max-streams", "2",
+      "--ui-stream-max-age", "10m",
+      "--ui-slots",
+      "--ui-slots-interval", "3",
   });
   const util::Options* o = opts_of(r);
   REQUIRE(o != nullptr);
@@ -254,7 +261,102 @@ TEST(full_example_invocation_every_flag) {
   CHECK(o->tune == util::TuneLevel::Speed);
   CHECK_EQ(o->tune_min_samples, 5u);
   CHECK_EQ(o->tune_half_life, std::chrono::seconds(120));
+  CHECK_FALSE(o->ui);  // --no-ui
+  CHECK_EQ(o->ui_token, "dash_Tok-1");
+  CHECK_EQ(o->ui_interval, std::chrono::milliseconds(500));
+  CHECK_EQ(o->ui_max_streams, 2);
+  CHECK_EQ(o->ui_stream_max_age, std::chrono::minutes(10));
+  CHECK_TRUE(o->ui_slots);
+  CHECK_EQ(o->ui_slots_interval, std::chrono::seconds(3));
   CHECK(util::validate(*o).empty());  // the whole invocation is a valid config
+}
+
+// ---------------------------------------------------------------- dashboard --
+TEST(dashboard_defaults_are_on_with_a_to_be_minted_token) {
+  auto r = run({"--backend", "b=http://h:1"});
+  const util::Options* o = opts_of(r);
+  REQUIRE(o != nullptr);
+  CHECK_TRUE(o->ui);                            // the page is on by default
+  CHECK_EQ(o->ui_token, "");                    // empty = the app mints one
+  CHECK_EQ(o->ui_interval, std::chrono::seconds(1));
+  CHECK_EQ(o->ui_max_streams, 4);
+  CHECK_EQ(o->ui_stream_max_age, std::chrono::seconds(3600));
+  CHECK_TRUE(o->ui_slots);
+  CHECK_EQ(o->ui_slots_interval, std::chrono::seconds(2));
+  CHECK(util::validate(*o).empty());
+}
+
+TEST(dashboard_token_precedence_is_defaults_env_flag) {
+  // $LLMP_UI_TOKEN is the `ps`-invisible form; an explicit flag still wins, and
+  // --ui-token= is an explicit "mint one", overriding the env too.
+  EnvGuard env_tok{"LLMP_UI_TOKEN", "env_token"};
+  {
+    auto r = run({"--backend", "b=http://h:1"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK_EQ(o->ui_token, "env_token");
+  }
+  {
+    auto r = run({"--backend", "b=http://h:1", "--ui-token", "flag_token"});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK_EQ(o->ui_token, "flag_token");
+  }
+  {
+    auto r = run({"--backend", "b=http://h:1", "--ui-token="});
+    const util::Options* o = opts_of(r);
+    REQUIRE(o != nullptr);
+    CHECK_EQ(o->ui_token, "");  // explicit empty survives the env
+  }
+  {
+    EnvGuard bad{"LLMP_UI_TOKEN", "not a header-safe token!"};
+    auto r = run({"--backend", "b=http://h:1"});
+    CHECK(err_of(r) != nullptr);  // reported, never silently dropped
+  }
+}
+
+TEST(dashboard_token_lexical_rules) {
+  // The token is injected into the page and echoed as a Bearer value: only
+  // [A-Za-z0-9_-] round-trips through both without escaping.
+  auto ok = run({"--backend", "b=http://h:1", "--ui-token", "ok_Tok-9"});
+  CHECK(opts_of(ok) != nullptr);
+  for (const char* bad : {"has space", "quote\"d", "html<script>", "nl\nx", "ünicode"}) {
+    auto r = run({"--backend", "b=http://h:1", "--ui-token", bad});
+    CHECK(err_of(r) != nullptr);
+  }
+}
+
+TEST(dashboard_value_rules_are_rejected_where_they_are_useless) {
+  // Range rules belong to validate() (the parser only checks the shape), so
+  // each case parses and then fails validation.
+  auto zero_streams = run({"--backend", "b=http://h:1", "--ui-max-streams", "0"});
+  REQUIRE(opts_of(zero_streams) != nullptr);
+  CHECK_FALSE(util::validate(*opts_of(zero_streams)).empty());
+  // 0 or inf would leave the stream with no tick at all.
+  for (const char* bad : {"0", "inf"}) {
+    auto r = run({"--backend", "b=http://h:1", "--ui-interval", bad});
+    REQUIRE(opts_of(r) != nullptr);
+    CHECK_FALSE(util::validate(*opts_of(r)).empty());
+  }
+  auto zero_slots = run({"--backend", "b=http://h:1", "--ui-slots-interval", "0"});
+  REQUIRE(opts_of(zero_slots) != nullptr);
+  CHECK_FALSE(util::validate(*opts_of(zero_slots)).empty());
+  // inf IS meaningful for the age cap (never close on age).
+  auto inf_age = run({"--backend", "b=http://h:1", "--ui-stream-max-age", "inf"});
+  REQUIRE(opts_of(inf_age) != nullptr);
+  CHECK(util::is_indefinite(opts_of(inf_age)->ui_stream_max_age));
+  CHECK_EQ(util::validate(*opts_of(inf_age)), "");
+  // Every stream holds a worker thread: the dashboard cannot out-budget the
+  // proxy it is watching.
+  auto too_many =
+      run({"--backend", "b=http://h:1", "--max-clients", "2", "--ui-max-streams", "8"});
+  REQUIRE(opts_of(too_many) != nullptr);
+  CHECK_FALSE(util::validate(*opts_of(too_many)).empty());
+  // ... and with the UI off, no stream can exist, so no budget is at risk.
+  auto off = run({"--backend", "b=http://h:1", "--max-clients", "2",
+                  "--ui-max-streams", "8", "--no-ui"});
+  REQUIRE(opts_of(off) != nullptr);
+  CHECK_EQ(util::validate(*opts_of(off)), "");
 }
 
 TEST(key_value_equals_form) {

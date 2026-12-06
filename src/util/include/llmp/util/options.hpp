@@ -84,6 +84,19 @@ struct Options {                 // default-constructible; every field defaulted
   TuneLevel tune = TuneLevel::Off;
   uint64_t  tune_min_samples = 20;                           // hot gate
   Duration  tune_half_life   = std::chrono::seconds(600);    // slow EWMA
+
+  // Dashboard (v0.3, dashboard.md). The /stats JSON contract exists
+  // unconditionally (llmp-spec §5.3); these gate the browser-facing surface —
+  // the page document, the SSE stream, and the llama-server /slots poll.
+  bool     ui = true;                  // --no-ui ⇒ /ui and /stats/stream 404
+  std::string ui_token;                // "" = mint one at startup (app logs it)
+  Duration   ui_interval = std::chrono::seconds(1);          // stream tick cadence
+  int        ui_max_streams = 4;       // concurrent SSE workers held (they are
+                                       // threads: §1 "not built for 1000s")
+  Duration   ui_stream_max_age = std::chrono::seconds(3600); // client reconnects;
+                                       // 'inf' = never close on age
+  bool     ui_slots = true;            // poll llama-server /slots for the KV panel
+  Duration ui_slots_interval = std::chrono::seconds(2);
 };
 
 // Returns "" if OK: e.g. backends non-empty, unique names, ports in range,

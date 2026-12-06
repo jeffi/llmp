@@ -103,6 +103,32 @@ Self-tuning (M6):
                                   during shutdown drain); 0 = shutdown only
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older
                                   than this are ignored
+
+Dashboard (browser status page + JSON/SSE stats):
+  --no-ui                         serve no dashboard: /ui and /stats/stream
+                                  answer 404. GET /stats exists either way
+  --ui-token TOKEN                credential for /stats and /stats/stream (a
+                                  separate, read-only credential: the API key is
+                                  NEVER sent to a browser, and the page cannot
+                                  perform any mutation). $LLMP_UI_TOKEN is the
+                                  `ps`-invisible form; unset = a random token is
+                                  minted at startup and logged once. The page is
+                                  handed it automatically, which means anyone who
+                                  can reach the listen port can READ stats
+                                  (default bind 127.0.0.1; remote use is
+                                  ssh-tunnel-only, §2)
+  --ui-interval SEC               default 1; stream tick cadence
+  --ui-max-streams N              default 4 concurrent streams; each holds one
+                                  worker thread (counts against --max-clients)
+  --ui-stream-max-age SEC         default 3600; the page reconnects on close, so
+                                  a half-open tab cannot hold a thread forever;
+                                  inf = never close on age
+  --ui-slots                      poll llama-server /slots for the per-slot KV
+                                  panel (needs llama-server -np N; degrades to
+                                  "unavailable" when it answers 501)
+  --no-ui-slots                   do not poll /slots at all
+  --ui-slots-interval SEC         default 2 (polled on the health-probe cadence,
+                                  bounded by --probe-timeout)
   -h, --help                      show this help
   -V, --version                   show version
 )";
@@ -253,6 +279,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
 
   // One-time deprecation notice for --api-key (fires on first use this run).
   bool warned_api_key_deprecation = false;
+  // An explicit --ui-token (even --ui-token=) outranks $LLMP_UI_TOKEN: the
+  // minted-at-startup choice must be expressible while a token is in the env.
+  bool saw_ui_token = false;
 
   for (int i = 1; i < argc; ++i) {
     if (argv[i] == nullptr) continue;
@@ -340,6 +369,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
                k == "--probe-timeout" || k == "--idle-conn-reap" ||
                k == "--connect-timeout" || k == "--tick-interval" ||
                k == "--status-interval" || k == "--state-save-interval" ||
+               k == "--ui-interval" || k == "--ui-stream-max-age" ||
+               k == "--ui-slots-interval" ||
                k == "--stat-ttl" || k == "--tune-half-life") {
       if (!take(val)) return ParseResult{"missing value for " + k};
       Duration d;
@@ -359,6 +390,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--state-save-interval") o.state_save_interval = d;
       else if (k == "--stat-ttl") o.stat_ttl = d;
       else if (k == "--tune-half-life") o.tune_half_life = d;
+      else if (k == "--ui-interval") o.ui_interval = d;
+      else if (k == "--ui-stream-max-age") o.ui_stream_max_age = d;
+      else if (k == "--ui-slots-interval") o.ui_slots_interval = d;
       else o.client_idle_timeout = d;
     } else if (k == "--bound-full-policy") {
       if (!take(val)) return ParseResult{"missing value for --bound-full-policy"};
@@ -434,9 +468,36 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       if (!take(val)) return ParseResult{"missing value for --state-file"};
       if (val.empty()) return ParseResult{"--state-file must not be empty"};
       o.state_file = std::string(val);
+    } else if (k == "--ui-token") {
+      if (!take(val)) return ParseResult{"missing value for --ui-token"};
+      // Lexical only: the token is injected into the page's <meta> and echoed
+      // into an Authorization header, so it stays inside the subset that needs
+      // no escaping anywhere on that round trip. (Empty = mint at startup;
+      // validate() bounds the length.)
+      if (val.empty()) {
+        o.ui_token.clear();
+      } else {
+        for (const char c : val) {
+          const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-';
+          if (!ok)
+            return ParseResult{"invalid value for --ui-token: the token must be "
+                               "1-128 chars of [A-Za-z0-9_-] (it is embedded in "
+                               "the dashboard page and sent as a Bearer token)"};
+        }
+        o.ui_token = std::string(val);
+      }
+      saw_ui_token = true;
+    } else if (k == "--ui-max-streams") {
+      if (!take(val)) return ParseResult{"missing value for --ui-max-streams"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n) || n > 0x7FFFFFFFull)
+        return ParseResult{"invalid value for --ui-max-streams: " + quoted(val)};
+      o.ui_max_streams = static_cast<int>(n);  // >= 1 enforced by validate()
     } else if (k == "--erase-on-evict" || k == "--log-json" ||
                k == "--no-request-log" || k == "--no-backend-header" ||
-               k == "--no-warm-penalty" || k == "--persist-bindings") {
+               k == "--no-warm-penalty" || k == "--persist-bindings" ||
+               k == "--no-ui" || k == "--ui-slots" || k == "--no-ui-slots") {
       if (have_val)
         return ParseResult{k + " takes no value (got " + quoted(val) + ")"};
       if (k == "--erase-on-evict") o.erase_on_evict = true;
@@ -444,6 +505,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--no-request-log") o.request_log = false;
       else if (k == "--no-backend-header") o.send_backend_header = false;
       else if (k == "--no-warm-penalty") o.warm_penalty_enabled = false;
+      else if (k == "--no-ui") o.ui = false;
+      else if (k == "--ui-slots") o.ui_slots = true;
+      else if (k == "--no-ui-slots") o.ui_slots = false;
       else o.persist_bindings = true;
     } else {
       return ParseResult{"unknown option: " + quoted(a) + " (try --help)"};
@@ -457,6 +521,25 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
   if (const char* env_key = std::getenv("LLMP_API_KEY");
       env_key != nullptr && env_key[0] != '\0')
     o.api_keys.emplace_back(env_key);
+
+  // $LLMP_UI_TOKEN is the same idea for the dashboard credential. It is a
+  // single value rather than a set, so an explicit --ui-token wins (defaults <
+  // env < flag); an env value that fails the lexical rule is reported the same
+  // way a bad flag value is, never silently dropped.
+  if (!saw_ui_token) {
+    if (const char* env_tok = std::getenv("LLMP_UI_TOKEN");
+        env_tok != nullptr && env_tok[0] != '\0') {
+      std::string tok(env_tok);
+      bool lexical = tok.size() <= 128;
+      for (const char c : tok)
+        lexical = lexical && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                              (c >= '0' && c <= '9') || c == '_' || c == '-');
+      if (!lexical)
+        return ParseResult{"invalid $LLMP_UI_TOKEN: the token must be 1-128 "
+                           "chars of [A-Za-z0-9_-]"};
+      o.ui_token = std::move(tok);
+    }
+  }
 
   return ParseResult{std::move(o)};
 }

@@ -80,6 +80,29 @@ std::string validate(const Options& o) {
            "to live in without one)";
   if (o.tune_min_samples < 1)
     return "--tune-min-samples must be >= 1";
+
+  // Dashboard (v0.3). The token is compared with constant_time_equal and
+  // injected into the page, so it is bounded here (its lexical form is checked
+  // where it is parsed); empty = the app mints one at startup.
+  if (o.ui_token.size() > 128)
+    return "--ui-token must be 1-128 chars of [A-Za-z0-9_-]";
+  if (o.ui_max_streams < 1)
+    return "--ui-max-streams must be >= 1 (got " + std::to_string(o.ui_max_streams) + ")";
+  // Each stream is a held worker thread (§4.4 T2): a dashboard must never be
+  // able to eat the whole connection budget the proxy exists to serve.
+  if (o.ui && o.ui_max_streams > o.max_clients)
+    return "--ui-max-streams (" + std::to_string(o.ui_max_streams) +
+           ") exceeds --max-clients (" + std::to_string(o.max_clients) +
+           "); every stream holds one of those worker threads";
+  if (o.ui_interval.count() < 1 || is_indefinite(o.ui_interval))
+    return "--ui-interval must be > 0 (got " + std::to_string(o.ui_interval.count()) +
+           " ms; 'inf' would leave the stream with no tick)";
+  if (o.ui_slots_interval.count() < 1 || is_indefinite(o.ui_slots_interval))
+    return "--ui-slots-interval must be > 0";
+  // 'inf' is meaningful here: never age a stream out (the browser keeps its
+  // connection until it closes).
+  if (!is_indefinite(o.ui_stream_max_age) && o.ui_stream_max_age.count() < 1)
+    return "--ui-stream-max-age must be > 0 or 'inf'";
   return "";
 }
 

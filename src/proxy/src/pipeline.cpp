@@ -22,6 +22,7 @@
 #include <llmp/perf/perf.hpp>
 #include <llmp/status/view.hpp>
 #include <llmp/util/log.hpp>
+#include <llmp/util/str.hpp>
 
 namespace llmp::proxy {
 namespace {
@@ -44,18 +45,9 @@ std::span<const std::byte> span_of(std::string_view s) {
   return {reinterpret_cast<const std::byte*>(s.data()), s.size()};  // NOLINT
 }
 
-// Constant-time byte equality for the Bearer-key gate: no early exit on the
-// first differing byte, so a wrong key's shared-prefix length is not
-// recoverable by timing. The size check is an accepted leak (key length is not
-// secret) — llmp-spec §2 pins the key as a convenience gate, not a security
-// boundary; this closes the cheap per-byte timing oracle only.
-bool constant_time_equal(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  unsigned char diff = 0;
-  for (size_t i = 0; i < a.size(); ++i)
-    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
-  return diff == 0;
-}
+// Constant-time byte equality for the Bearer-key gate now lives in
+// util::constant_time_equal — the dashboard token gate (proxy/ui.cpp) compares
+// a presented secret the same way, and the two must not drift apart.
 std::string_view sv_of(const http::Bytes& b) {
   return {reinterpret_cast<const char*>(b.data()), b.size()};  // NOLINT
 }
@@ -374,7 +366,7 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
         // Compare against EVERY configured key without short-circuiting, so the
         // matching index is not observable by timing either (see the helper).
         for (const auto& configured : opts.api_keys)
-          ok |= constant_time_equal(key, configured);
+          ok |= util::constant_time_equal(key, configured);
       }
     }
     if (!ok) {

@@ -1,5 +1,6 @@
 #include <llmp/util/str.hpp>
 
+#include <cstddef>
 #include <limits>
 
 namespace llmp::util {
@@ -208,6 +209,14 @@ bool parse_size(std::string_view s, uint64_t& out) {
   if (mult > 1 && v > std::numeric_limits<uint64_t>::max() / mult) return false;
   out = v * mult;
   return true;
+}
+
+bool constant_time_equal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
 }
 
 }  // namespace llmp::util
