@@ -5,7 +5,11 @@ name: ci
 
 on:
   push:
-    branches: [main, v0.2.0]
+    # Trunk + every vX.Y version line gate on push; vX.Y.Z release tags gate on
+    # tag. Branches are two-segment, tags three-segment, so these never collide
+    # (see CONTRIBUTING.md). Never hard-code a specific vX.Y branch here.
+    branches: [main, 'v*']
+    tags: ['v*.*.*']
   pull_request:
 
 # A newer push to the same branch supersedes an in-flight run.
