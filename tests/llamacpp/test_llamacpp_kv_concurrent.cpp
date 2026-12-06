@@ -1,0 +1,110 @@
+// llamacpp module suite IV — the KV cache under concurrent readers
+// (concurrency-labelled: this is the TSan case for slots.hpp's "one LEAF mutex,
+// poller writes, any reader copies out" claim).
+//
+// The claim worth testing is not "a mutex exists" but the SHAPE of the
+// exchange: the /stats reader must never observe a half-written entry (a state
+// that says Ok with the previous backend's rows, or rows being reallocated while
+// it formats them), because the same Snapshot is rendered while the health
+// poller is mid-write on another thread. TSan sees the data side; the row-count
+// assertions see the torn-read side, which a lock can also get wrong (e.g. a
+// swap-then-clear written under one lock and read under another).
+#include <llmp/test/test.hpp>
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "llamacpp_test.hpp"
+
+namespace {
+
+using namespace lltest;
+using llmp::llamacpp::HealthPoller;
+using llmp::llamacpp::SlotsCache;
+
+std::string slots_payload(int n) {
+  std::string s = "[";
+  for (int i = 0; i < n; ++i) {
+    if (i) s += ",";
+    s += "{\"id\":" + std::to_string(i) + ",\"state\":\"" +
+         (i % 2 ? "idle" : "processing") + "\",\"n_ctx\":4096,\"n_prompt\":" +
+         std::to_string(40 * i) + ",\"n_cache\":" + std::to_string(60 * i) +
+         ",\"n_predict\":8,\"cache_prompt\":true}";
+  }
+  return s + "]";
+}
+
+}  // namespace
+
+// ------------------------------------------------------ test_kv_reader_vs_writer
+
+TEST(test_kv_reader_vs_writer) {
+  // Vary the row count so a torn read cannot hide behind a constant shape: the
+  // reader sees either a complete N-row entry or a complete M-row one, never a
+  // vector being grown underneath it.
+  CannedServer srv([&](const std::string&, const std::string& path) -> CannedServer::Resp {
+    static std::atomic<int> n{2};
+    if (path == "/health") return {200, "{\"status\":\"ok\"}"};
+    if (path == "/v1/models") return {200, "{\"data\":[]}"};
+    if (path == "/slots") {
+      const int rows = 2 + (n.fetch_add(1) % 6);
+      return {200, slots_payload(rows)};
+    }
+    return {404, "{}"};
+  });
+  REQUIRE(srv.started());
+
+  PollerEnv env({srv.port()});
+  env.opts.health_interval = std::chrono::seconds(10);  // one probe; then healthy
+  env.opts.ui_slots = true;
+  env.opts.ui_slots_interval = std::chrono::milliseconds(1);
+  SlotsCache cache;
+  env.poller = std::make_unique<HealthPoller>(env.ptrs, *env.router, env.models, env.opts);
+  env.poller->set_slots_cache(&cache);
+
+  std::atomic<bool> done{false};
+  std::atomic<int> ok_reads{0}, pending_reads{0}, bad_reads{0};
+
+  std::thread reader([&] {
+    while (!done.load()) {
+      const SlotsCache::Entry e = cache.get("b1");
+      switch (e.state) {
+        case SlotsCache::State::Ok:
+          // An Ok entry is only ever a completed read: rows present AND dated.
+          if (!e.rows.empty() && e.at != util::TimePoint{}) ++ok_reads;
+          else ++bad_reads;
+          for (const auto& r : e.rows) (void)r.n_cache;  // touch the copy
+          break;
+        case SlotsCache::State::Pending:
+        case SlotsCache::State::Unavailable:
+        case SlotsCache::State::Unsupported:
+          ++pending_reads;
+          break;
+        case SlotsCache::State::Off:
+          ++bad_reads;  // never set by a poller
+          break;
+      }
+    }
+  });
+
+  const TimePoint start = t_at(1);  // nonzero: `at` stays meaningful
+  for (int i = 0; i < 600; ++i) {
+    env.poller->tick(start + std::chrono::milliseconds(i));
+    // A second backend name read from the writing thread too, so put() and
+    // get() of DIFFERENT keys race (the map's own structure, not one entry).
+    cache.put("other", SlotsCache::Entry{});
+    (void)cache.get("missing");
+  }
+  done.store(true);
+  reader.join();
+
+  CHECK_EQ(bad_reads.load(), 0);
+  CHECK_TRUE(ok_reads.load() > 0);
+  CHECK_TRUE(pending_reads.load() >= 0);  // reads that landed before the first poll
+  CHECK(cache.get("b1").state == SlotsCache::State::Ok);
+}
+
+TEST_MAIN()

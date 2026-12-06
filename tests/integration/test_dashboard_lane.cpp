@@ -11,7 +11,10 @@
 //      can read, and the token cannot spend inference in either direction;
 //   2. /stats "clients_active" is a real number (§5.3 pinned field): it counts
 //      the connections open to llmp, so a monitoring page can see a caller pile
-//      up. It lives in main.cpp's gauge pull, where nothing else can see it.
+//      up. It lives in main.cpp's gauge pull, where nothing else can see it;
+//   3. the KV panel's chain (poller → SlotsCache → gauge pull → document) runs
+//      with the default flags, and says "off" instead of disappearing when
+//      --no-ui-slots turns the polling off.
 #include <memory>
 #include <string>
 #include <vector>
@@ -192,6 +195,67 @@ TEST(stats_counts_the_connections_open_to_llmp) {
       },
       latency(15000));
   CHECK_TRUE(gone);
+}
+
+TEST(kv_detail_is_polled_into_the_document) {
+  // The KV panel's app-level chain — the health poller writes a cache, the gauge
+  // pull copies it into the snapshot, the renderer emits it — is wired in
+  // main.cpp, where no unit suite can see it. A llama-server WITH slot reporting
+  // must therefore end up on the page, unprompted, because --ui-slots is on by
+  // default.
+  MockProc mock({"--port", "0", "--slots", "3", "--tokens", "4"});
+  REQUIRE(mock.started());
+  const std::vector<std::string> args{
+      "--port", "0",
+      "--backend", "m=http://127.0.0.1:" + std::to_string(mock.port()) + ",slots=3,speed=8",
+      "--status-interval", "0", "--ui-slots-interval", "1"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE(llmp->started());
+  REQUIRE(llmp->port() != 0);
+  std::unique_ptr<llmp::http::Client> sc;
+
+  // Polled, so the document does not carry rows the instant the process starts:
+  // the wait is for the transition, and the state field is what says why it is
+  // still empty before that.
+  const auto ok = wait_until(
+      [&] {
+        return http_get_json(stats_client(sc, llmp->port()), "/stats")
+            .at("backends")
+            .elems()
+            .at(0)
+            .at("slots_state")
+            .as_string() == "ok";
+      },
+      latency(15000));
+  CHECK_TRUE(ok);
+  const Value b = http_get_json(stats_client(sc, llmp->port()), "/stats")
+                      .at("backends")
+                      .elems()
+                      .at(0);
+  CHECK_TRUE(b.at("slots_age_s").as_double(-9) >= 0.0);  // a read happened
+  CHECK(b.at("slots_note").as_string().empty());
+  REQUIRE_MSG(b.at("slots_detail").elems().size() == 3, "3 slots, 3 rows");
+  CHECK_EQ(b.at("slots_detail").elems().at(0).at("n_ctx").as_int(0), int64_t{4096});
+  CHECK_EQ(b.at("slots_detail").elems().at(0).at("id").as_int(-1), int64_t{0});
+
+  // --no-ui-slots: the FIELDS stay, and say why the panel is blank. An absent
+  // field is the failure this whole feature exists to avoid — the operator
+  // cannot tell "idle fleet" from "old llama-server" from "flag is off".
+  std::vector<std::string> off_args{args.begin(), args.end() - 2};  // drop the interval
+  off_args.push_back("--no-ui-slots");
+  const std::unique_ptr<LmpProc> quiet = std::make_unique<LmpProc>(off_args);
+  REQUIRE(quiet->started());
+  REQUIRE(quiet->port() != 0);
+  REQUIRE_MSG(wait_backends_healthy(quiet->port(), latency(15000)),
+              "backend never came UP:\n" + quiet->log_contents());
+  sc.reset();  // stats_client() caches: a stale client would query the OTHER server
+  const Value q = http_get_json(stats_client(sc, quiet->port()), "/stats")
+                      .at("backends")
+                      .elems()
+                      .at(0);
+  CHECK_EQ(q.at("slots_state").as_string(), std::string("off"));
+  CHECK_EQ(q.at("slots_age_s").as_double(0), -1.0);
+  CHECK_FALSE(q.has("slots_detail"));
 }
 
 int main(int argc, char** argv) {

@@ -295,8 +295,13 @@ queue entry and cancel-flagged mid-wait (Reject::Shutdown).
   once, known to no one else in the test), reaches the page, and cannot spend
   inference; and `/stats "clients_active"` is a real gauge — a held-open stream
   raises it to ≥ 2 (the stream + the reader), and it falls back when the caller
-  leaves. It also pins why the harness's own unauthenticated health poll must
-  carry a credential once a port has one.
+  leaves. A third case walks the KV chain with default flags (poller →
+  `SlotsCache` → gauge pull → document: state `ok`, one row per advertised slot,
+  a non-negative age) and then restarts with `--no-ui-slots` to pin that the
+  fields report `off` / `-1` / no rows rather than vanishing. It also pins why
+  the harness's own unauthenticated health poll must carry a credential once a
+  port has one — and why `stats_client()` must be reset between two servers, since
+  it caches the connection it opened first.
 
 ## 4. Agent Brief
 

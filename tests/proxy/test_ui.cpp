@@ -243,8 +243,12 @@ TEST(no_ui_disables_the_page_and_stream_but_not_the_document) {
   StreamRead s(env.port());
   REQUIRE(s.ok());
   REQUIRE(s.send_request("GET /stats/stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
-  REQUIRE(s.read_until([&] { return s.bytes().find("404") != std::string::npos; }, 3000));
-  CHECK_CONTAINS(s.bytes(), "disabled");
+  // Wait for a COMPLETE body, not for the status line: "404" is already in the
+  // head, so waiting on it hands back a head-only read and the assertion below
+  // races the body write (a flake that looked like a missing message).
+  REQUIRE(s.read_until([&] { return s.body().find('}') != std::string::npos; }, 3000));
+  CHECK_CONTAINS(s.bytes(), "404");
+  CHECK_CONTAINS(s.body(), "disabled");
 
   // /stats is the debugging surface it has been since v0.1: --no-ui removes the
   // pretty picture and the push channel, never the data.
@@ -470,10 +474,14 @@ TEST(stream_cap_is_a_503_the_client_can_retry) {
   REQUIRE(second.ok());
   REQUIRE(second.send_request(
       "GET /stats/stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  // Wait for the complete body before reading the explanation out of it: "503"
+  // is in the status line, and the flag name the message names is in the body —
+  // a head-only read would make that assertion depend on socket timing.
   REQUIRE(second.read_until(
-      [&] { return second.bytes().find("503") != std::string::npos; }, 4000));
+      [&] { return second.body().find('}') != std::string::npos; }, 4000));
+  CHECK_CONTAINS(second.bytes(), "503");
   CHECK_CONTAINS(second.bytes(), "Retry-After");
-  CHECK_CONTAINS(second.bytes(), "--ui-max-streams");
+  CHECK_CONTAINS(second.body(), "--ui-max-streams");
 
   // Capped streams do not take the data endpoint down with them.
   CHECK_EQ(get_path(c, "/stats").status, 200);
