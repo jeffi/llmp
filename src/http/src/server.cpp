@@ -110,7 +110,12 @@ void Server::Sink::write_head(int status, const Headers& h) {
     chunked_ = false;
     cl_want_ = 0;
   } else if (has_cl) {
-    out.add("Content-Length", std::to_string(want));
+    // set(), not add(): the framing decision OWNS this header. A handler that
+    // already spelled Content-Length (every write_json_response/respond_error
+    // call does) would otherwise get the field twice on the wire — RFC 9110
+    // §6.1 treats a repeated Content-Length as invalid, and it was observed
+    // duplicated on every GET with a handler-supplied CL (404/405 witnesses).
+    out.set("Content-Length", std::to_string(want));
     chunked_ = false;
     cl_want_ = want;
   } else if (http10_) {
