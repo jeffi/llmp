@@ -106,7 +106,9 @@ Self-tuning (M6):
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
-                                  answer 404. GET /stats exists either way
+                                  answer 404. GET /stats exists either way, and
+                                  so does --ui-slots polling: it feeds that
+                                  document, not just the page
   --ui-token TOKEN                credential for /stats and /stats/stream (a
                                   separate, read-only credential: the API key is
                                   NEVER sent to a browser, and the page cannot
@@ -127,7 +129,8 @@ Dashboard (browser status page + JSON/SSE stats):
                                   panel (on by default; needs llama-server run
                                   with slot reporting — one that answers 501 is
                                   asked once, ever, and reported "unsupported")
-  --no-ui-slots                   do not poll /slots at all
+  --no-ui-slots                   do not poll /slots at all — this, not --no-ui,
+                                  is the flag that stops that backend traffic
   --ui-slots-interval SEC         default 2 (own cadence on the health-poller
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)

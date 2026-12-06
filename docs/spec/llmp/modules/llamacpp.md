@@ -168,10 +168,23 @@ which owns both threads.
     poll inside it would fire the alert on KV traffic alone.
   - `501` latches per backend (`Adapter::read_slots`): no slot endpoint is a
     fact about the build, so it is asked once, ever, and the panel says
-    "unsupported" instead of re-polling.
+    "unsupported" instead of re-polling. The latch is the SAME flag the
+    erase-on-evict path has always used — a backend without `/slots` fails both —
+    and v0.3 gave it a second writer: the erase path runs on the maintenance
+    ticker (T3), the KV poll on the health poller (T4), so the flag is
+    `std::atomic<bool>` with relaxed ordering (one bit, one legal transition, and
+    a missed sighting costs at most one probe). Any build with both
+    `--erase-on-evict` and `--ui-slots` would otherwise race it.
   - A failed read keeps the previous rows and stamps the state `unavailable`
     plus the error in `note`: a panel that blanks on one timeout reads like the
     cache was flushed.
+  - The cache is wired into the poller **regardless of `--ui`**, which is a
+    decision rather than an oversight: `--ui-slots` feeds `/stats`, and `/stats`
+    outlives `--no-ui` ("removes the pretty picture and the push channel, never
+    the data"). Overloading `--no-ui` to also stop the polling would hide a
+    polling decision inside a serving flag; `--no-ui-slots` is the one knob with
+    that job. Pinned by `test_dashboard_lane
+    ::no_ui_keeps_the_kv_data_and_drops_only_the_page`.
   - The cache mutex is a LEAF (copy in, copy out, nothing called under it) and
     the poller is its only writer, so the `/stats` reader (C18 gauge pull) can
     never block behind a wedged backend — worst case it reports a stale row.

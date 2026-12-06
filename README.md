@@ -93,7 +93,9 @@ thing that matters: a slot can be idle while carrying someone's 6 000-token
 session, which is why their next request is fast and why you should not restart
 that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
 default) and says how old the read is, and when there is nothing to show it says
-why (`--no-ui-slots`, or a llama-server with no slot endpoint). Plus: in-flight
+why (`--no-ui-slots`, or a llama-server with no slot endpoint). The polling feeds
+`/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
+is the flag that stops the backend traffic. Plus: in-flight
 and fleet tok/s graphs, the requests in flight with their live token counts,
 recently completed requests (ttft, duration, abort and upstream flags), the
 session→backend affinity table, and the status event log with its resume cursor.
@@ -210,7 +212,9 @@ Self-tuning (M6):
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
-                                  answer 404. GET /stats exists either way
+                                  answer 404. GET /stats exists either way, and
+                                  so does --ui-slots polling: it feeds that
+                                  document, not just the page
   --ui-token TOKEN                credential for /stats and /stats/stream (a
                                   separate, read-only credential: the API key is
                                   NEVER sent to a browser, and the page cannot
@@ -231,7 +235,8 @@ Dashboard (browser status page + JSON/SSE stats):
                                   panel (on by default; needs llama-server run
                                   with slot reporting — one that answers 501 is
                                   asked once, ever, and reported "unsupported")
-  --no-ui-slots                   do not poll /slots at all
+  --no-ui-slots                   do not poll /slots at all — this, not --no-ui,
+                                  is the flag that stops that backend traffic
   --ui-slots-interval SEC         default 2 (own cadence on the health-poller
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)
@@ -380,7 +385,7 @@ cost them the data they came for:
 | `tok_per_s_ewma` | EWMA of tok/s over completed requests (feeds future measured routing) | `36.1` |
 | `erase_count` | successful `POST /slots {action:"erase"}` calls issued for evicted bindings (`--erase-on-evict`) | `0` |
 | `oldest_lease_age_s` | age of the longest-held active lease; `0` when idle — wedged-request visibility | `4.2` |
-| `slots_state` | why the KV panel shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (this llama-server has no `/slots`), `off` (`--no-ui-slots`) | `"ok"` |
+| `slots_state` | why the KV panel shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (this llama-server has no `/slots`), `off` (`--no-ui-slots`; `--no-ui` does not imply it — the polling feeds `/stats`, which survives it) | `"ok"` |
 | `slots_age_s` | age of the last good `/slots` read; `-1` when there is none to date. A polled value is only true of its own instant, so the age ships with it | `0.4` |
 | `slots_note` | the failure or reason, verbatim (`"slots endpoint disabled (HTTP 501)"`); empty when `ok` | `""` |
 | `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` means the backend did not report it (not "empty") | see above |

@@ -298,10 +298,13 @@ queue entry and cancel-flagged mid-wait (Reject::Shutdown).
   leaves. A third case walks the KV chain with default flags (poller →
   `SlotsCache` → gauge pull → document: state `ok`, one row per advertised slot,
   a non-negative age) and then restarts with `--no-ui-slots` to pin that the
-  fields report `off` / `-1` / no rows rather than vanishing. It also pins why
-  the harness's own unauthenticated health poll must carry a credential once a
-  port has one — and why `stats_client()` must be reset between two servers, since
-  it caches the connection it opened first.
+  fields report `off` / `-1` / no rows rather than vanishing; a fourth restarts
+  with `--no-ui` to pin the coupling decision — `/ui` 404s while `/stats` still
+  carries rows and `meta.ui_slots` stays true next to `meta.ui` false, because
+  `--no-ui` is a serving flag and `--ui-slots` feeds the document. It also pins
+  why the harness's own unauthenticated health poll must carry a credential once
+  a port has one — and why `stats_client()` must be reset between two servers,
+  since it caches the connection it opened first.
 
 ## 4. Agent Brief
 

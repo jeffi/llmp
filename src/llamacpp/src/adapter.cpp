@@ -175,19 +175,19 @@ Adapter::SlotsRead Adapter::read_slots(std::vector<SlotInfo>& out,
   // KV panel keeps saying "unsupported" from the recorded state, and a poller
   // that re-asked every 2 s would be polling a backend that has already told us
   // the answer.
-  if (slots_unsupported_) {
+  if (slots_unsupported()) {
     err = "slots endpoint disabled (HTTP 501)";
     return SlotsRead::Unsupported;
   }
   int status = 0;
   const SlotsRead rc = read_slots(&out, &status, err);
-  if (rc == SlotsRead::Unsupported) slots_unsupported_ = true;
+  if (rc == SlotsRead::Unsupported) note_slots_unsupported();
   return rc;
 }
 
 int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
   err.clear();
-  if (slots_unsupported_) return 0;  // 501 seen already: stop attempting (§3)
+  if (slots_unsupported()) return 0;  // 501 seen already: stop attempting (§3)
   if (has_erase_attempt_ && now - last_erase_attempt_ < kEraseDebounce) {
     return 0;  // debounced per backend, ≤ once per tick_interval (§3)
   }
@@ -198,7 +198,7 @@ int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
   int status = 0;
   switch (read_slots(&slots, &status, err)) {
     case SlotsRead::Unsupported:
-      slots_unsupported_ = true;
+      note_slots_unsupported();
       if (sink_) {
         sink_->emit(status::EvAlert{
             "slots_unsupported", util::LogLevel::Warn,

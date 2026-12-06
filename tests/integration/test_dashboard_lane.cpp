@@ -258,6 +258,51 @@ TEST(kv_detail_is_polled_into_the_document) {
   CHECK_FALSE(q.has("slots_detail"));
 }
 
+TEST(no_ui_keeps_the_kv_data_and_drops_only_the_page) {
+  // The deliberate coupling decision (llmp-spec §9): --ui-slots feeds /stats,
+  // not just the page, and /stats outlives --no-ui ("removes the pretty picture
+  // and the push channel, never the data"). So the poller keeps polling and the
+  // document keeps its rows; the flag that stops the BACKEND TRAFFIC is
+  // --no-ui-slots, one knob with one job. --no-ui overloading it too would hide
+  // a polling decision inside a serving flag, and an operator monitoring /stats
+  // with curl would lose a panel with nothing in --help saying so.
+  MockProc mock({"--port", "0", "--slots", "2", "--tokens", "4"});
+  REQUIRE(mock.started());
+  const std::vector<std::string> args{
+      "--port", "0", "--no-ui",
+      "--backend", "m=http://127.0.0.1:" + std::to_string(mock.port()) + ",slots=2,speed=8",
+      "--status-interval", "0", "--ui-slots-interval", "1"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE(llmp->started());
+  REQUIRE(llmp->port() != 0);
+
+  RawConn page;
+  REQUIRE(page.connect(llmp->port()));
+  REQUIRE(page.get("/ui"));
+  REQUIRE(page.await_complete(latency(5000)));
+  CHECK_EQ(page.status(), 404);
+
+  std::unique_ptr<llmp::http::Client> sc;
+  const auto ok = wait_until(
+      [&] {
+        return http_get_json(stats_client(sc, llmp->port()), "/stats")
+            .at("backends")
+            .elems()
+            .at(0)
+            .at("slots_state")
+            .as_string() == "ok";
+      },
+      latency(15000));
+  CHECK_TRUE(ok);
+  const Value root = http_get_json(stats_client(sc, llmp->port()), "/stats");
+  // meta states the polling decision as it actually is, next to meta.ui: the two
+  // are independent, and a reader can see that much without reading the source.
+  CHECK_FALSE(root.at("meta").at("ui").as_bool(true));
+  CHECK_TRUE(root.at("meta").at("ui_slots").as_bool(false));
+  CHECK_EQ(root.at("backends").elems().at(0).at("slots_detail").elems().size(),
+           size_t{2});
+}
+
 int main(int argc, char** argv) {
   resolve_bins(argv[0]);
   return llmp::test::run_all(argc > 1 ? argv[1] : nullptr);

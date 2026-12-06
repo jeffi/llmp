@@ -503,7 +503,7 @@ did, in the same positions):**
 | `live` | the requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` = most recent progress event, so a stalled stream shows as age-without-tokens; same shape as the console's live column, `status::StatusModel::Snapshot::live`). |
 | `events` | the catch-up ring (§5.4 `IndexedEvent`): `{seq, t, ev, …}` newest last. Present only when the reader asks (`?since=<seq>`), or on the stream's snapshot frame. `seq` is a monotonic delivery number, per process — a reader that sees a gap must re-baseline from a fresh document instead of trusting a diff. |
 | `capabilities` | the list of *mutations* this build accepts. **Empty in v0.3**, and the whole point of publishing it: a future admin UI reads the list instead of guessing, and the read-only lane has nothing to be cautious about because there is nothing to do. |
-| `backends[].slots_state` | why the per-slot KV panel is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported` \| `off`. **Always a string, in every build** — including one that never polls — because an absent field makes an operator guess between "idle fleet", "old llama-server" and "flag is off", and those are three different problems. |
+| `backends[].slots_state` | why the per-slot KV panel is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported` \| `off`. **Always a string, in every build** — including one that never polls — because an absent field makes an operator guess between "idle fleet", "old llama-server" and "flag is off", and those are three different problems. `off` means `--no-ui-slots` and nothing else: `--no-ui` removes the page and the stream, not the polling that feeds this document (§9). |
 | `backends[].slots_age_s` | age of the last *good* `/slots` read, in `t` units; `-1` when there is none to date (never polled, no endpoint, or nothing read yet). A polled value is only ever true of its own instant, so the age is part of the value rather than a footnote. |
 | `backends[].slots_note` | the failure or reason, verbatim from the poller (`slots endpoint disabled (HTTP 501)`, `ConnectRefused`, …); empty when `slots_state == "ok"`. |
 | `backends[].slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`. Present only when there are rows. `n_cache == -1` is the adapter's "the backend did not say" sentinel and is rendered as a NUMBER on purpose: an unreported cache and an empty cache must not draw the same bar. |
@@ -1218,7 +1218,9 @@ Self-tuning (M6):
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
-                                  answer 404. GET /stats exists either way
+                                  answer 404. GET /stats exists either way, and
+                                  so does --ui-slots polling: it feeds that
+                                  document, not just the page
   --ui-token TOKEN                credential for /stats and /stats/stream (a
                                   separate, read-only credential: the API key is
                                   NEVER sent to a browser, and the page cannot
@@ -1239,7 +1241,8 @@ Dashboard (browser status page + JSON/SSE stats):
                                   panel (on by default; needs llama-server run
                                   with slot reporting — one that answers 501 is
                                   asked once, ever, and reported "unsupported")
-  --no-ui-slots                   do not poll /slots at all
+  --no-ui-slots                   do not poll /slots at all — this, not --no-ui,
+                                  is the flag that stops that backend traffic
   --ui-slots-interval SEC         default 2 (own cadence on the health-poller
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)

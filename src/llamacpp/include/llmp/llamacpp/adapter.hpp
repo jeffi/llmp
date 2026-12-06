@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -77,6 +78,15 @@ class Adapter {                    // per-backend
   SlotsRead read_slots(std::vector<SlotInfo>* out, int* http_status,
                        std::string& err) const;
 
+  // The 501 latch, read and written through these so the memory order is stated
+  // once, beside the member, instead of at four call sites.
+  bool slots_unsupported() const {
+    return slots_unsupported_.load(std::memory_order_relaxed);
+  }
+  void note_slots_unsupported() {
+    slots_unsupported_.store(true, std::memory_order_relaxed);
+  }
+
   BackendId id_;
   http::Client& client_;
   status::StatusSink* sink_;
@@ -86,7 +96,14 @@ class Adapter {                    // per-backend
   util::TimePoint last_erase_{};
   util::TimePoint last_erase_attempt_{};
   bool has_erase_attempt_ = false;   // attempt-time valid (t0 is a legal now)
-  bool slots_unsupported_ = false;   // 501 seen: warn-once, stop attempting (§3)
+  // 501 seen: warn-once, stop attempting (§3). ATOMIC because v0.3 gave it a
+  // second owner: the erase path writes it on the maintenance ticker (T3) and
+  // the KV panel writes it on the health poller (T4), and each reads what the
+  // other latched — with --ui-slots on by default, --erase-on-evict and the panel
+  // race this flag on any build that enables both. Relaxed is enough: it is one
+  // bit whose only legal transition is false→true, so no ordering with any other
+  // state is meaningful, and a missed sighting costs one probe.
+  std::atomic<bool> slots_unsupported_{false};
   // NOTE(M4): debounce window = 1 s = the util::Options::tick_interval DEFAULT;
   // the frozen ctor injects no Options, and the app's maintenance ticker calls
   // erase_idle_slots at that cadence anyway (app-integration §1.3). "At most
@@ -121,8 +138,10 @@ class HealthPoller {               // drives probes for all backends on a ticker
   // One --ui-slots pass. Runs AFTER the health/models work and is deliberately
   // OUTSIDE the probe_iteration_overrun measurement: that latch answers "is a
   // health probe wedged?", and folding a second, faster-cadence poll into the
-  // timed window would trip it on KV polling alone.
-  void poll_slots(util::TimePoint now, const std::vector<core::Router::BackendStats>& snap);
+  // timed window would trip it on KV polling alone. `probed` is the snapshot
+  // taken AFTER this tick's probes — see poll_slots()'s definition for why.
+  void poll_slots(util::TimePoint now,
+                  const std::vector<core::Router::BackendStats>& probed);
 
   // NOTE(M4): PRIVATE state/helpers only — frozen public surface unchanged.
   // NOTE(M4): adapters_[i] ↔ BackendId i+1 ↔ opts_.backends[i]: BackendRegistry

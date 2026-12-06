@@ -358,7 +358,10 @@ TEST(stream_frames_the_document_then_the_events) {
   REQUIRE(s.read_until([&] { return s.bytes().find("event: snapshot") != std::string::npos; },
                        4000));
   const json::Value snap = [&] {
-    const auto p = json::parse(sse_data_of(s.body(), "snapshot"));
+    // `p` is NOT const: on a const variant get_if hands back a const pointer, so
+    // std::move(*v) below would bind only to the copy ctor — a move that copies
+    // (gcc's -Wredundant-move fails the build over it, correctly).
+    auto p = json::parse(sse_data_of(s.body(), "snapshot"));
     if (auto* v = std::get_if<json::Value>(&p)) return std::move(*v);
     return json::Value();
   }();
