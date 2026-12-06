@@ -295,22 +295,32 @@ class RawConn {
   }
 
   // Sends a POST with Connection: keep-alive. Returns false on write failure.
-  bool post(std::string_view path, std::string_view body) {
+  bool post(std::string_view path, std::string_view body,
+            std::string_view extra_headers = {}) {
     if (!ensure_connected()) return false;
     std::string req = "POST ";
     req += path;
-    req += " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ";
+    req += " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    req += extra_headers;  // e.g. "Authorization: Bearer …\r\n" (see get())
+    req += "Content-Type: application/json\r\nContent-Length: ";
     req += std::to_string(body.size());
     req += "\r\nConnection: keep-alive\r\n\r\n";
     req += body;
-    size_t sent = 0;
-    while (sent < req.size()) {
-      const ssize_t n = ::send(fd_, req.data() + sent, req.size() - sent,
-                               LLMP_SEND_NOSIGNAL);
-      if (n <= 0) return false;
-      sent += static_cast<size_t>(n);
-    }
-    return true;
+    return send_all(req);
+  }
+
+  // GET with an optional raw header block ("Authorization: Bearer x\r\n").
+  // The dashboard lane needs one: its credential rides in a header precisely so
+  // it never lands in a URL (access logs, browser history, Referer), which means
+  // a GET-only helper that cannot carry a header cannot test it at all.
+  bool get(std::string_view path, std::string_view extra_headers = {}) {
+    if (!ensure_connected()) return false;
+    std::string req = "GET ";
+    req += path;
+    req += " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    req += extra_headers;
+    req += "Connection: keep-alive\r\n\r\n";
+    return send_all(req);
   }
 
   // Reads until pred(body()) holds, framing completes, EOF, or timeout.
@@ -414,6 +424,17 @@ class RawConn {
   bool ensure_connected() {
     if (fd_ >= 0) return true;
     return false;  // connect() must have been called first
+  }
+
+  bool send_all(const std::string& req) {
+    size_t sent = 0;
+    while (sent < req.size()) {
+      const ssize_t n =
+          ::send(fd_, req.data() + sent, req.size() - sent, LLMP_SEND_NOSIGNAL);
+      if (n <= 0) return false;
+      sent += static_cast<size_t>(n);
+    }
+    return true;
   }
 
   // One poll+read; false when nothing was read (timeout / EOF / error).

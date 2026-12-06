@@ -141,8 +141,11 @@ table.grid th {
 }
 table.grid td { padding: 2px 8px 2px 0; border-bottom: 1px solid var(--bg-raise); white-space: nowrap; }
 table.grid tr:last-child td { border-bottom: 0; }
-table.grid .num, table.grid th.num { text-align: right; padding-right: 0; }
-table.grid th.num { text-align: right; }
+/* A right-aligned column keeps its right-hand gutter on purpose: with none, the
+   last glyph of "depth" lands on the first of "seen" one column over and the
+   header reads as one run-together word. Slack goes to the LAST column, which
+   is always a text column (flags / seen), so nothing looks ragged. */
+table.grid .num, table.grid th.num { text-align: right; padding-right: 10px; }
 .empty { color: var(--fg-faint); padding: 6px 0; }
 .mono-dim { color: var(--fg-dim); }
 

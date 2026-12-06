@@ -134,7 +134,7 @@
   function render_backends(doc) {
     const host = $('backend-rows');
     const list = doc.backends || [];
-    if (!list.length) { host.replace(el('div', 'empty', 'no backends configured')); return; }
+    if (!list.length) { host.replaceChildren(el('div', 'empty', 'no backends configured')); return; }
     const now = clock.now();
     const frag = document.createDocumentFragment();
     for (const b of list) {
@@ -297,7 +297,10 @@
   function render_events() {
     const list = $('event-list');
     $('event-cursor').textContent = String(state.seq);
-    if (!state.events.length) { list.replace(el('li', 'ev-body', 'no events since connect')); return; }
+    if (!state.events.length) {
+      list.replaceChildren(el('li', 'ev-body', 'no events since connect'));
+      return;
+    }
     const frag = document.createDocumentFragment();
     for (const e of state.events.slice(0, 200)) frag.append(event_line(e));
     list.replaceChildren(frag);
@@ -525,7 +528,7 @@
       if (id) state.seq = id;
       state.events.unshift(doc);
       if (state.events.length > 400) state.events.length = 400;
-      render_events();
+      paint(render_events);
       return;
     }
     if (kind === 'snapshot' && doc.events) {
@@ -535,7 +538,23 @@
       state.events = doc.events.slice().reverse();
       for (const e of doc.events) if (e.seq > state.seq) state.seq = e.seq;
     }
-    apply(doc, kind);
+    paint(() => apply(doc, kind));
+  }
+
+  // A broken drawing must not take the data channel with it. Without this the
+  // exception propagates out of the read loop, the stream is torn down, and the
+  // page quietly downgrades to 2 s polling with a half-painted screen — the same
+  // rule llmp's handlers follow (a throwing handler answers 500 and the
+  // connection survives). The cursor is updated BEFORE painting, so a frame lost
+  // to a render bug is still acknowledged and its successors resume from it. The
+  // message stays in the header until the next frame paints, so a persistent bug
+  // is loud rather than silent.
+  function paint(what) {
+    try {
+      what();
+    } catch (e) {
+      note('render failed: ' + (e && e.message ? e.message : String(e)));
+    }
   }
 
   let timer = null;
@@ -580,7 +599,10 @@
         }
       }
       state.via = 'poll';
-      apply(doc, 'snapshot');
+      // Guarded the same way as the stream: an exception here would skip the
+      // re-arm below and stop polling forever, leaving a frozen page that still
+      // claims to be live.
+      paint(() => apply(doc, 'snapshot'));
     }
     timer = setTimeout(poll, 2000);
   }

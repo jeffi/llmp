@@ -699,12 +699,18 @@ int main(int argc, char** argv) {
           : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
 
+  // The server is built below the gauge pull that reports its connection count,
+  // so the pull reaches it through this pointer instead of a reference. Atomic
+  // because the health poller may read it while main() is still constructing:
+  // null simply means "nothing is listening yet", which is the true answer.
+  std::atomic<const http::Server*> server_gauge{nullptr};
+
   // C18 gauges — pulled BEFORE L4 (StatusModel enforces the unlocked window):
   // Server::active_conns (L1), Router::snapshot + queued_oldest_age (L3),
   // AffinityIndex::size, Adapter erase counters. The pull supplies the
   // backend rows; the event mirror merges health on top (status.md §4).
   std::map<std::string, llamacpp::Adapter*> adapters_by_name;  // wired below
-  model.set_pull_gauges([&router, &affinity, &adapters_by_name](
+  model.set_pull_gauges([&router, &affinity, &adapters_by_name, &server_gauge](
                             status::StatusModel::Snapshot& s) {
     const util::TimePoint now = util::now();
     for (const auto& b : router.snapshot(now)) {
@@ -730,6 +736,13 @@ int main(int argc, char** argv) {
     }
     s.queue_depth = router.queued_total();
     s.bindings_total = static_cast<int>(affinity.size());
+    // §5.3 "clients_active": connections OPEN TO llmp (one per client, kept
+    // alive across requests), which is what "how many callers are on me right
+    // now" means and what --max-clients caps. Connections to the BACKENDS are
+    // not counted here — they are exactly the in-flight slots, already reported
+    // per backend. L1 is a leaf, and this is read outside L4 as required.
+    if (const auto* srv = server_gauge.load(std::memory_order_relaxed))
+      s.clients_active = srv->active_conns();
     // §5.3: 0 when queue_depth == 0 — the Router gauge returns 0.0 with no
     // waiters at the source (NOTE(M5a): the former -1.0 sentinel + app clamp
     // is reconciled in router.cpp; the C18 pull is emitted verbatim).
@@ -788,6 +801,7 @@ int main(int argc, char** argv) {
 
   // ---- §1.4 http server: limits + handler ----
   http::Server server;
+  server_gauge.store(&server, std::memory_order_relaxed);
   server.set_limits(32U << 10, opts.max_body_bytes, opts.max_clients,
                     opts.client_idle_timeout);
   std::string err;
@@ -906,6 +920,10 @@ int main(int argc, char** argv) {
   // ---- §1.6 graceful shutdown, §4.4 join order:
   // T1 accept + T2 workers are complete inside serve(); T3 → T4 → T5 last.
   util::stop_requested().store(true);  // covers a programmatic stop() exit too
+  // No connection can exist now (the accept loop and every worker are done), and
+  // T4/T5 may still pull gauges — drop the pointer so a late pull reports the
+  // last true count instead of reading an object that is about to die.
+  server_gauge.store(nullptr, std::memory_order_relaxed);
   router.begin_shutdown();             // queued waiters → 503 (§9 latch)
   if (ticker.joinable()) ticker.join();
   if (health_poller_th.joinable()) health_poller_th.join();

@@ -1,0 +1,200 @@
+// tests/integration — the dashboard lane as an OPERATOR sees it: the llmp binary
+// started with nothing but flags, its own log as the only place the minted read
+// token exists, and the page + data endpoints reached over plain HTTP.
+//
+// The pipeline-level suite (tests/proxy/test_ui.cpp) proves the routing and the
+// stream framing; this pins the two things only app wiring can get wrong:
+//
+//   1. the token is MINTED when a secret exists to keep out of a browser, is
+//      printed exactly once to stderr (the operator's only copy), and reaches
+//      the page — while the API key itself never appears in any byte the browser
+//      can read, and the token cannot spend inference in either direction;
+//   2. /stats "clients_active" is a real number (§5.3 pinned field): it counts
+//      the connections open to llmp, so a monitoring page can see a caller pile
+//      up. It lives in main.cpp's gauge pull, where nothing else can see it.
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "proc_env.hpp"
+
+using namespace itest;
+
+namespace {
+
+// The token as the operator has to find it: in the banner they are told to read.
+std::string minted_token(const std::string& log) {
+  const std::string needle = "dashboard token (read-only: /stats, /stats/stream) ";
+  const size_t at = log.find(needle);
+  if (at == std::string::npos) return {};
+  size_t end = at + needle.size();
+  while (end < log.size() && std::isxdigit(static_cast<unsigned char>(log[end]))) ++end;
+  return log.substr(at + needle.size(), end - at - needle.size());
+}
+
+std::string bearer(std::string_view token) {
+  return "Authorization: Bearer " + std::string(token) + "\r\n";
+}
+
+// The harness's wait_backends_healthy() reads /stats with no credential, which a
+// port that HAS one now refuses — by design, so the credential is what it says
+// it is. The same check through the read credential instead: a fresh connection
+// per poll, closed at the end of each iteration, so the probe cannot be what
+// keeps a slot busy.
+bool backends_up(uint16_t port, std::string_view token, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    RawConn c;
+    if (!c.connect(port) || !c.get("/stats", bearer(token))) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      continue;
+    }
+    const bool ok = c.await_body(
+        [](const std::string& b) { return b.find("\"healthy\":true") != std::string::npos; },
+        std::chrono::milliseconds(500));
+    if (ok) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(minted_token_reaches_the_page_and_never_the_key) {
+  MockProc mock({"--port", "0", "--slots", "2", "--tokens", "4"});
+  REQUIRE(mock.started());
+  const std::vector<std::string> args{
+      "--port", "0",
+      "--backend", "m=http://127.0.0.1:" + std::to_string(mock.port()) + ",slots=2,speed=8",
+      "--api-key", "integkey",
+      "--status-interval", "0"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE(llmp->started());
+  REQUIRE(llmp->port() != 0);
+
+  // 16 random bytes, printed once. Nothing else in this test knows the value —
+  // that is what makes the rest of it a test of the mint rather than of a
+  // token the test itself chose.
+  const std::string token = minted_token(llmp->log_contents());
+  REQUIRE_MSG(token.size() == 32U, "expected a 32-hex minted token, got '" + token + "'");
+  REQUIRE_MSG(backends_up(llmp->port(), token, latency(15000)),
+              "backend never came UP:\n" + llmp->log_contents());
+  {
+    // Once, not per request: an operator reading their own log should not have a
+    // secret repeated on every line, and a repeated mint would mean the value
+    // changed after the page was served.
+    const std::string log = llmp->log_contents();
+    int occurrences = 0;
+    for (size_t at = 0; (at = log.find("dashboard token (read-only", at)) != std::string::npos;
+         at += 1)
+      ++occurrences;
+    CHECK_EQ(occurrences, 1);
+  }
+
+  // The document: 200, public, carrying the minted token in its <meta>. The API
+  // key must be absent from every byte a browser receives — the page is the
+  // thing an operator hands to a browser, and a page that could spend inference
+  // is a page that could burn the GPU.
+  RawConn doc;
+  REQUIRE(doc.connect(llmp->port()));
+  REQUIRE(doc.get("/ui"));
+  REQUIRE(doc.await_head(latency(5000)));
+  CHECK_EQ(doc.status(), 200);
+  REQUIRE(doc.await_body([&](const std::string& b) { return b.find("app.js") != std::string::npos; },
+                         latency(5000)));
+  CHECK_CONTAINS(doc.body(), "content=\"" + token + "\"");
+  CHECK_TRUE(doc.body().find("__LLMP_UI_TOKEN__") == std::string::npos);
+  CHECK_TRUE(doc.body().find("integkey") == std::string::npos);
+
+  // The assets are fixed bytes: no token, no key, nothing per-request.
+  RawConn js;
+  REQUIRE(js.connect(llmp->port()));
+  REQUIRE(js.get("/ui/app.js"));
+  REQUIRE(js.await_complete(latency(5000)));
+  CHECK_EQ(js.status(), 200);
+  CHECK_TRUE(js.body().find(token) == std::string::npos);
+  CHECK_TRUE(js.body().find("integkey") == std::string::npos);
+
+  // Read lane: open to the page's own credential, closed to nobody...
+  RawConn anon;
+  REQUIRE(anon.connect(llmp->port()));
+  REQUIRE(anon.get("/stats"));
+  REQUIRE(anon.await_head(latency(5000)));
+  CHECK_EQ(anon.status(), 401);
+
+  RawConn read;
+  REQUIRE(read.connect(llmp->port()));
+  REQUIRE(read.get("/stats", bearer(token)));
+  REQUIRE(read.await_complete(latency(5000)));
+  CHECK_EQ(read.status(), 200);
+
+  // ...and closed to the page where spending would cost something. The token is
+  // a READ credential: it opens /stats and nothing under /v1.
+  RawConn spend;
+  REQUIRE(spend.connect(llmp->port()));
+  REQUIRE(spend.post("/v1/chat/completions", chat_body("token cannot buy tokens", false),
+                     bearer(token)));
+  REQUIRE(spend.await_head(latency(5000)));
+  CHECK_EQ(spend.status(), 401);
+
+  // The key still does its job (so the 401 above is the lane, not a broken
+  // server), and /health stays open: a liveness probe cannot be asked to hold
+  // a secret.
+  RawConn key;
+  REQUIRE(key.connect(llmp->port()));
+  REQUIRE(key.post("/v1/chat/completions", chat_body("key spends", false), bearer("integkey")));
+  REQUIRE(key.await_complete(latency(30000)));
+  CHECK_EQ(key.status(), 200);
+
+  RawConn live;
+  REQUIRE(live.connect(llmp->port()));
+  REQUIRE(live.get("/health"));
+  REQUIRE(live.await_complete(latency(5000)));
+  CHECK_EQ(live.status(), 200);
+}
+
+TEST(stats_counts_the_connections_open_to_llmp) {
+  MockProc mock({"--port", "0", "--slots", "2", "--tokens", "60", "--speed", "2"});
+  REQUIRE(mock.started());
+  const std::vector<std::string> args{
+      "--port", "0",
+      "--backend", "m=http://127.0.0.1:" + std::to_string(mock.port()) + ",slots=2,speed=2",
+      "--status-interval", "0"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE(llmp->started());
+  REQUIRE(llmp->port() != 0);
+  REQUIRE_MSG(wait_backends_healthy(llmp->port(), latency(15000)),
+              "backend never came UP:\n" + llmp->log_contents());
+
+  // 60 tokens at 2 tok/s: one stream held open for ~30 s. Two connections are
+  // demonstrably established while the request runs — the streamed one and the
+  // one reading /stats — so a count of 0 means the gauge was never wired (which
+  // is exactly the bug this pins: the pull ran, and silently reported nothing).
+  RawConn held;
+  REQUIRE(held.connect(llmp->port()));
+  REQUIRE(held.post("/v1/chat/completions", chat_body("hold the slot", true)));
+  REQUIRE(held.await_head(latency(20000)));
+  CHECK_EQ(held.status(), 200);
+
+  std::unique_ptr<llmp::http::Client> sc;
+  const Value st = http_get_json(stats_client(sc, llmp->port()), "/stats");
+  CHECK(st.at("clients_active").as_int(0) >= 2);
+  CHECK(st.at("requests_in_flight").as_int(0) >= 1);
+
+  // Closing the caller lowers it: the gauge tracks live connections, not a
+  // high-water mark a page would mistake for load that never leaves.
+  held.close();
+  const auto gone = wait_until(
+      [&] {
+        return http_get_json(stats_client(sc, llmp->port()), "/stats")
+                   .at("clients_active")
+                   .as_int(99) <= 1;
+      },
+      latency(15000));
+  CHECK_TRUE(gone);
+}
+
+int main(int argc, char** argv) {
+  resolve_bins(argv[0]);
+  return llmp::test::run_all(argc > 1 ? argv[1] : nullptr);
+}
