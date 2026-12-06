@@ -36,10 +36,18 @@ v2 driver (the sanctioned poll/reactor migration), not a v1 requirement.
   string on every request/backend so it can be added later — see §12).
 - Automatic ssh tunnel management (future: subprocess management of `ssh -L`).
 - Robust reconnect with server-side response buffering (future — see §12).
-- OS status-bar integration, Prometheus metrics, web UI.
-- Authentication beyond a single static API key (via `$LLMP_API_KEY`, or the
-  deprecated `--api-key`; or none).
-- CORS (llmp serves API clients, not browsers; no CORS headers emitted).
+- OS status-bar integration, Prometheus metrics. (A monitoring **page** is not a
+  non-goal since v0.3: llmp serves `/ui` itself from embedded assets — see §8.
+  It is deliberately a *reader*, not a management console: nothing is mutated,
+  and there is no remote code, no bundler and no third-party script in it.)
+- Authentication beyond one static key per lane: the API key (`$LLMP_API_KEY`,
+  or the deprecated `--api-key`; or none) for `/v1/*`, plus one read-only
+  dashboard token (`$LLMP_UI_TOKEN` / `--ui-token`, auto-minted when a key
+  exists) for `/stats` and `/stats/stream`. No users, no sessions, no rotation,
+  no per-key scoping beyond these two lanes.
+- CORS (llmp serves API clients, not cross-origin browsers; no CORS headers
+  emitted). The dashboard works without them because it is served by the same
+  origin as the data it reads — the only browser it is designed for.
 - LAN/WAN exposure: default bind is 127.0.0.1 and remote use is **SSH-tunnel
   only** (`ssh -L 8108:localhost:8108`), which also supplies transport
   security — hence no TLS. The API key (`$LLMP_API_KEY`) is a convenience gate,
@@ -480,14 +488,42 @@ no EvAlert) + totals `{bindings, queue_depth, requests_in_flight,
 clients_active, queued_oldest_age_s}` (`queued_oldest_age_s` = age in
 seconds of the head-of-queue waiter, 0 when `queue_depth == 0`) + `recent`
 RequestRecord list (bounded) + `bindings_view` (capped, status.md §2). This
-doubles as the debugging surface and the data feed for future measured routing
-and status-bar UI.
+doubles as the debugging surface and the data feed for the dashboard (§8) and
+future measured routing.
+
+**v0.3 additions (all additive — a v0.2 reader sees the same values it always
+did, in the same positions):**
+
+| field | meaning |
+|---|---|
+| `schema` | integer document version, **1**. Bumped only on a breaking change; additive fields never bump it, so a reader keys on it to detect *incompatibility*, not evolution. |
+| `t` | llmp's own clock (`steady_clock` seconds since process start) at the instant the document was built. Every other timestamp in the document — `recent[].t_end`, `live[].t_start`, `events[].t`, `bindings_view[].last_seen` — is in this same unit, so ages are `t − ts` and never need a clock comparison. |
+| `wall_t` | Unix epoch seconds for the same instant as `t`. The two exist as a pair so a reader that is not the local clock (a browser) can join the monotonic timeline to wall time and keep aging rows between documents. |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s}` — what is running, and how fast the volatile parts would refresh. |
+| `live` | the requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` = most recent progress event, so a stalled stream shows as age-without-tokens; same shape as the console's live column, `status::StatusModel::Snapshot::live`). |
+| `events` | the catch-up ring (§5.4 `IndexedEvent`): `{seq, t, ev, …}` newest last. Present only when the reader asks (`?since=<seq>`), or on the stream's snapshot frame. `seq` is a monotonic delivery number, per process — a reader that sees a gap must re-baseline from a fresh document instead of trusting a diff. |
+| `capabilities` | the list of *mutations* this build accepts. **Empty in v0.3**, and the whole point of publishing it: a future admin UI reads the list instead of guessing, and the read-only lane has nothing to be cautious about because there is nothing to do. |
+
+Query parameters, both optional and both **ignored rather than rejected** (an
+unknown `?view=` value yields the full document, never a 400 — `/stats` is a
+debugging surface and the person typing it may be typing it by hand):
+
+- `?since=<seq>` — include `events[]` with `seq >` the given cursor.
+- `?view=core` — the volatile subset only: `t`, `wall_t`, `backends`, `live`,
+  `bindings`, `queue_depth`, `requests_in_flight`, `clients_active`,
+  `queued_oldest_age_s`. This is what a `tick` frame carries.
+
+**Credential lanes** (§8): `/stats` and `/stats/stream` accept **either** an API
+key **or** the dashboard read token; `/v1/*` accepts **only** an API key. A
+server with no key configured leaves both open, exactly as `/stats` has been
+unauthenticated since v0.1 — the token protects a *protected* port, it is not a
+promise to lock every port.
 
 ### 5.4 Status event model (status module — MVC)
 
 All status reporting goes through one event bus so the console (v1), `--log-json`
-JSONL (v1), `/stats` (v1), and a future interactive dashboard / menu-bar app are
-all just Views over the same Model:
+JSONL (v1), `/stats` (v1), the dashboard + its SSE stream (v0.3), and a future
+menu-bar app are all just Views over the same Model:
 
 ```cpp
 using StatusEvent = std::variant<
@@ -533,6 +569,19 @@ process lifecycle and programmer-facing diagnostics** (startup banner, config
 errors, internal debug chatter). Module code must not render user-facing status
 state directly to console/JSON.
 
+**Delivery envelope (§5.3 `events[]`, `--log-json` JSONL, and the dashboard
+stream are the same record).** The bus event itself is a fact with no identity;
+`StatusModel` stamps each one a monotonic `seq` (per process, starting at 1) and
+the steady-clock `t` of arrival as it stores it in the catch-up ring. Any
+serialized event is therefore `{seq, t, ev, …fields}` — one field mapping
+(`event_fields()`) feeds both the JSONL line writer and the stream frame writer,
+so a record cannot mean one thing in a log file and another thing on the wire.
+`seq` is the reader's resume cursor (`?since=`, SSE `id:` / `Last-Event-ID`), and
+because it restarts at 1 when the process does, a cursor **ahead of everything
+this process has issued is not a resume point** — it belongs to a previous run
+and is treated as no cursor at all (a reader that trusted it would wait forever
+for events it had, from its own point of view, already seen).
+
 ### 5.5 Inter-module communication matrix (the contract checklist)
 
 Every cross-module call channel. New channels require amending this table
@@ -563,6 +612,8 @@ Every cross-module call channel. New channels require amending this table
 | C20 | ticker → http | `Client::reap_idle(now)` | close idle pool conns | every tick | L2 |
 | C21 | signal → all | `util::stop_requested` atomic + wakeup pipe; `Server::stop()` | shutdown | SIGINT/TERM | atomics (§4.4 whitelist) |
 | C22 | proxy → perf (app-wired fan-out, decision #33) | `status::FanoutSink{StatusModel, app::PerfTap}` → `PerfModel::ingest(backend, Sample)` | extended-Done raw signals: upstream timings + `k_admit`/`k_end` | per Done (only when the app wires a tap; Deps pointers null ⇒ channel absent) | **L9** (leaf); L3-free, same emit context as L4 |
+| C23 | ui → status | `StatusModel::snapshot(now)` + `events_since(seq)` + `events_newest()` (`ui::stats_document` is the one builder for `GET /stats`, snapshot frames and tick frames) | the whole document, or `?view=core` | per `/stats` request; per stream frame cadence (`--ui-interval` ticks, a full `snapshot` re-baseline every 10 s) | L4 read, gauges-before-L4 (§4.4). A snapshot frame's `id:` is read out of the **same** `events_since` call that produced its `events[]`, so a cursor can never be advanced past events that were not delivered |
+| C24 | ui → http | `Sink::write_chunk` (SSE frames) + `Sink::set_write_abort(pred)` (L1 server consults it before every socket write) | `snapshot` / `tick` / `event` frames, `: ping`, `retry:`, `id:` | one connection worker per open stream, for as long as the tab lives | none in ui (its slot counter is a CAS, no lock); L1 per write, released between slices. A stream that never aborts would pin a worker for the full 30 s write budget |
 
 Ownership notes: `RequestRecord` is **owned by status** (the store); proxy only
 supplies `EvRequestDone` field values. `PromptDigest` is produced by core
@@ -965,6 +1016,66 @@ States: **Unknown** (startup, before first probe), **Healthy**, **Unhealthy**.
   `/v1/models`, `/health`, `/stats` accept GET and HEAD (HEAD = same head, no
   body). Wrong method → 405 with Allow. Server suppresses body writes for HEAD
   on all llmp-generated responses. Unknown/other methods → 405/404 per routing.
+- **Routes and credential lanes (v0.3).** The full surface, and which secret (if
+  any) each one costs:
+
+  | route | methods | lane | notes |
+  |---|---|---|---|
+  | `/v1/chat/completions`, `/v1/completions` | POST | **API key** | 401 without one when any key is configured |
+  | `/v1/models` | GET, HEAD | **API key** | a `/v1` route, not a stats route: the read token does **not** open it |
+  | `/stats` | GET, HEAD | **API key or read token** | open when no key is configured (unchanged since v0.1) |
+  | `/stats/stream` | GET | **API key or read token** | SSE; **GET only** — a HEAD stream would discard every frame (the Sink HEAD rule) while still spinning a worker with no backpressure |
+  | `/health` | GET, HEAD | public | a liveness probe cannot be asked to hold a secret |
+  | `/`, `/ui`, `/ui/app.css`, `/ui/app.js` | GET, HEAD | public | `/` → 302 `/ui`; the page is what goes in a browser URL bar |
+
+  The asymmetry is the design: a monitoring page must never hold the credential
+  that can spend GPU time, so the browser's token opens the read lane **only**
+  and the API key never reaches the browser at all (the token is minted —
+  `util::random_hex(16)` — only when a key exists to keep away from it, logged
+  once at Info, and injected into the document as
+  `<meta name="llmp-ui-token" content="…">`).
+
+  Presented as `Authorization: Bearer …` **only**, never as a query parameter:
+  a token in a URL lands in access logs, proxy logs and browser history. The page
+  therefore uses `fetch()` + a hand-rolled SSE reader rather than `EventSource`,
+  which cannot send headers; the wire format stays plain SSE so `curl -N` works
+  unchanged. Comparison is constant-time (`util::constant_time_equal`).
+
+  The page and its assets are **embedded at build time** (`src/ui/*` →
+  `cmake/embed_assets.cmake`, as raw-string literals inside an
+  `add_custom_command`, so editing `app.js` rebuilds instead of silently serving a
+  configure-time embed). There is no static directory and no path resolution —
+  the asset table is an exact-match lookup over three names, so `/ui/../ui/app.js`
+  is a 404 the same way `/ui/app.wasm` is: there is nothing to traverse.
+  `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
+  'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none';
+  form-action 'none'; frame-ancestors 'none'`, plus
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+  `Cache-Control: no-store` on the document (it carries the token); no inline
+  script or style anywhere, which is what makes injecting a secret into that
+  document safe — an injected string has no way to execute, and `frame-ancestors
+  'none'` keeps the page from being dragged into another origin that can reach
+  this port.
+
+  **`--no-ui` removes the page and the stream, never the data**: `/`, `/ui`,
+  `/ui/app.*` and `/stats/stream` 404, `/stats` is served exactly as before. The
+  pretty picture is optional; the debugging surface is not.
+
+- **`/stats/stream` framing (normative).** Response head: `text/event-stream`,
+  chunked (a stream has no `Content-Length`), `Cache-Control: no-store`,
+  `X-Accel-Buffering: no`. First body bytes announce `retry: 1000`, so a client
+  that loses the stream reconnects on the server's cadence. Frame kinds:
+  `snapshot` (the whole `GET /stats` document plus `events[]` catch-up, on
+  connect, every 10 s, and whenever the ring wrapped under the reader), `event`
+  (one `{seq,t,ev,…}` record the moment it lands), `tick` (`?view=core` on
+  `--ui-interval`), and `: ping` comments every 5 s so an idle channel still
+  proves itself alive and a dead one is noticed. `id:` is the delivery `seq`, so
+  `Last-Event-ID` resumes without a gap or a repeat. Over `--ui-max-streams` →
+  503 + `Retry-After` (each stream pins a connection worker, so the cap is a real
+  resource limit; `/stats` still answers). `--ui-stream-max-age` ages a
+  connection out **cleanly**: a farewell comment, then the chunked terminator —
+  a reader must be able to tell "the server rotated this connection" from "the
+  bytes were lost".
 - Limits: header block ≤ 32 KiB → 431; URL+query ≤ 8 KiB → 414; request body ≤
   `--max-body-bytes` (default 64 MiB — multimodal base64 payloads) → 413.
   **Accepted risk (v1):** worst-case concurrent body buffering =
@@ -1068,6 +1179,31 @@ Limits / logging / status:
                                   0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Dashboard (browser status page + JSON/SSE stats):
+  --no-ui                         serve no dashboard: /ui and /stats/stream
+                                  answer 404. GET /stats exists either way
+  --ui-token TOKEN                credential for /stats and /stats/stream (a
+                                  separate, read-only credential: the API key is
+                                  NEVER sent to a browser, and the page cannot
+                                  perform any mutation). $LLMP_UI_TOKEN is the
+                                  `ps`-invisible form; unset = a random token is
+                                  minted at startup and logged once. The page is
+                                  handed it automatically, which means anyone who
+                                  can reach the listen port can READ stats
+                                  (default bind 127.0.0.1; remote use is
+                                  ssh-tunnel-only, §2)
+  --ui-interval SEC               default 1; stream tick cadence
+  --ui-max-streams N              default 4 concurrent streams; each holds one
+                                  worker thread (counts against --max-clients)
+  --ui-stream-max-age SEC         default 3600; the page reconnects on close, so
+                                  aging a connection out is cheap
+  --ui-slots                      poll llama-server /slots for the per-slot KV
+                                  panel (needs llama-server -np N; degrades to
+                                  "unavailable" when it answers 501)
+  --no-ui-slots                   do not poll /slots at all
+  --ui-slots-interval SEC         default 2 (polled on the health-probe cadence,
+                                  bounded by --probe-timeout)
   --tune off|observe|speed|load|cache
                                   self-tuning tier (§7.1/§5.6, decisions
                                   #35–#37); off (default) unwires the perf
@@ -1112,6 +1248,7 @@ environment wins over compiled defaults. Environment variables use the
 | Env var | Equivalent | Notes |
 |---|---|---|
 | `LLMP_API_KEY` | `--api-key` (deprecated) | Single Bearer key. Set-but-empty behaves as unset. Additive: `LLMP_API_KEY` **and** any `--api-key` flags together form the accepted set; only an empty set means an open proxy. |
+| `LLMP_UI_TOKEN` | `--ui-token` | The dashboard **read** credential (§8 lanes). Same set-but-empty rule, same `ps` rationale. Unset *and* a key configured ⇒ llmp mints a random one and prints it once, so this variable is how an operator pins the value instead of reading a log line. Unset *and* no key ⇒ no token at all: the read lane is already open, and printing a secret nobody needs is its own exposure. |
 
 `LLMP_API_KEY` exists so the key need not appear in `argv`: anything in
 `argv` is world-readable via `/proc/<pid>/cmdline` (`ps`), whereas the process
@@ -1120,12 +1257,12 @@ root — strictly stronger. It is **not** a security boundary (§2); remote use
 remains SSH-tunnel-only. The key is read once at startup in `parse_args`, the
 sole writer of `Options`.
 
-v1 defines **only** `LLMP_API_KEY` as an environment source: it is the system's
-only secret (no upstream/backend key is sent in v1 — proxy §2 step 7). All
-other settings stay on the command line (or the reserved `--config-file` hook
-point, §5.1). Deployments pass those via `ExecStart`; systemd should inject the
-secret through `EnvironmentFile=` (a `0600 root:root` file), never an inline
-`Environment=` (the unit file is world-readable).
+Environment sources are **only** the two secrets above (no upstream/backend key
+is sent in v1 — proxy §2 step 7). All other settings stay on the command line
+(or the reserved `--config-file` hook point, §5.1). Deployments pass those via
+`ExecStart`; systemd should inject the secrets through `EnvironmentFile=` (a
+`0600 root:root` file), never an inline `Environment=` (the unit file is
+world-readable).
 
 ## 10. Module Decomposition
 
@@ -1148,6 +1285,17 @@ the headers it depends on are frozen):
 helpers kept adjacent; its logic stays I/O-free and clock-injected. `status` is a
 leaf-ish infrastructure module (event bus + views, §5.4): `core`/`proxy` depend on
 it for the `StatusSink`/event types only — `status` never calls into them.
+
+The **dashboard** (v0.3) does not add a module. Its server half is one component
+of `proxy` (`src/proxy/src/ui.cpp` + `include/llmp/proxy/ui.hpp`): route
+classification, the two credential lanes, the embedded-asset responder, and the
+SSE stream loop. The page itself (`src/ui/dashboard.html`, `app.css`, `app.js` —
+no framework, no build step, no third-party script) is turned into C++ string
+literals by `cmake/embed_assets.cmake`, a build step of `llmp_proxy` rather than
+a module: the deliverable stays one binary, so the assets are compiled in and
+there is no directory on disk to serve, traverse, or accidentally leave
+world-readable. `proxy` gains no new dependency for it (`util::random_hex` for
+the mint, `json` for documents, `http::Sink` for frames).
 
 ## 11. Milestones
 
@@ -1184,7 +1332,21 @@ it for the `StatusSink`/event types only — `status` never calls into them.
 - **ssh tunnels:** subprocess supervisor owning `ssh -N -L` per backend; treat
   tunnels as a `Backend` URL source with health gating — registry needs no change.
 - **Config file:** `--config` loader populating `Options` from our own `json`.
-- **Status bar / dashboard:** implement as a `status::View` — in-process (link a
-  second `llmp` build target later) or out-of-process: a menu-bar app tails the
-  `--log-json` JSONL event stream and polls `/stats`. The event schema is the
-  contract; no core/proxy changes required.
+- **Status bar:** a menu-bar app remains unimplemented and needs nothing new:
+  it tails the `--log-json` JSONL event stream and polls `/stats` — the event
+  schema (§5.4, one field mapping for both envelopes) is the contract, and no
+  core/proxy change is required. The in-process consumer already exists: the
+  dashboard (§8) reads the same document.
+- **Admin / mutations:** the dashboard is a *reader*, and the design keeps it
+  that way without forbidding the alternative. `/stats` publishes
+  `capabilities[]` — the list of mutations this build accepts, **empty in v0.3**
+  — so a future page discovers what it may offer instead of assuming a version
+  implies an endpoint. The lanes are already separated along exactly the axis a
+  mutation needs: the browser holds a read token that cannot spend inference, and
+  anything that changes state would join the API-key lane (or a third lane with
+  its own token), never the read lane. The stream's wire format is plain SSE and
+  the document is already versioned (`schema`), so a mutation surface is additive
+  to both: new capability names, new POST routes, no change to what a reader
+  sees. What must NOT happen is widening the read lane "temporarily" — the
+  property that makes putting llmp in a browser URL bar safe is that the
+  credential the page holds can only ever read.

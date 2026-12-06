@@ -24,25 +24,81 @@ class Pipeline {
     // byte-identical to v0.1.1 (no fan-out tap; /stats carries no "perf").
     status::StatusSink* event_tap = nullptr;  // receives every event too
     const perf::PerfModel* perf = nullptr;    // merged as /stats["perf"]
+    // Display-only /stats envelope values (version, the address ACTUALLY bound,
+    // uptime, dashboard config). Filled by the app AFTER listen() — which is why
+    // the Pipeline is constructed after the socket is bound (§1.4 order): the
+    // envelope must not need a mutable meta the handler could read mid-update.
+    status::StatsMeta meta;
   };
   explicit Pipeline(Deps);
   void handle(http::Request&&, http::Server::Sink&);   // the http::Server handler
+
+ private:
+  Deps deps_;
+  status::FanoutSink bus_;   // every emit: StatusModel + tap when wired
+  ui::StreamSlots streams_;  // live SSE streams vs --ui-max-streams
 };
 
 // Extracted pieces exposed for unit testing:
 struct Classified {                 // step 2–3 of the lifecycle
-  enum class Kind { ChatCompletions, Completions, Models, Health, Stats, Unknown };
+  enum class Kind {
+    ChatCompletions, Completions,   // the proxy lanes
+    Models, Health, Stats,          // served locally, JSON
+    StatsStream,                    // GET /stats/stream (SSE, v0.3)
+    Ui,                             // GET /ui + the embedded assets (v0.3)
+    Index,                          // GET / → 302 /ui (v0.3)
+    Unknown
+  };
   Kind kind; bool wants_stream;     // body.stream == true — honored for BOTH
                                     // chat and completions (same relay path);
                                     // false for non-proxyable kinds
 };
 Classified classify(const http::Request&);
+struct StatsQuery {                  // GET /stats?... (llmp-spec §5.3, v0.3)
+  uint64_t since = 0;                // events[] starts after this delivery seq
+  bool full = true;                  // false for ?view=core
+  bool want_events = false;          // ?since= was present at all
+};
+StatsQuery parse_stats_query(std::string_view query);  // junk ignored, never 400
 std::variant<json::Value, std::string /*400 msg*/> parse_body(
     const http::Request&, size_t max_json_bytes);
 void translate_reject(core::Reject, std::string_view detail,
                       int& status, json::Value& body);   // 429/503 OpenAI-shaped
 }
 ```
+
+### `<llmp/proxy/ui.hpp>` (v0.3 — the dashboard component of `proxy`)
+```cpp
+namespace llmp::proxy::ui {
+// Live SSE streams, counted so --ui-max-streams holds ACROSS handler calls. A
+// CAS counter, not a mutex: it is one integer and the hot path is a connect.
+// Pipeline owns one (per-process, like the Pipeline itself), so a test harness
+// cannot forget to wire it and get an uncapped stream.
+class StreamSlots {
+ public:
+  explicit StreamSlots(int cap);    // cap < 0 clamps to 0
+  bool acquire();                   // +1 when below cap; false = at cap → 503
+  void release();                   // pairs with every successful acquire
+  int active() const;
+};
+// The READ lane (llmp-spec §5.3): accepts EITHER an API key OR the dashboard
+// token, constant-time, never echoed. Nothing here authorizes a mutation — that
+// is the API-key lane, where the dashboard token is deliberately refused.
+bool read_authorized(const http::Request&, const util::Options&);
+// /ui + the three embedded assets (exact-match table, no path resolution). The
+// document gets the token substituted into its <meta>; the assets are fixed
+// bytes carrying no secret, which is what lets them be cached while /ui is not.
+void serve_document(const util::Options&, http::Server::Sink&, std::string_view path);
+}
+```
+
+`src/proxy/src/ui_internal.hpp` is the module-internal seam (same role as
+`status_internal.hpp` there): `respond_error` (so ui.cpp and pipeline.cpp cannot
+grow two error shapes), `stats_document(deps, query, now, &newest_seq)` — **the
+one builder** behind `GET /stats`, every `snapshot` frame and every `tick` frame,
+so the two envelopes can never disagree about what the payload is — and
+`serve_stats_stream(deps, req, sink, slots)`, which blocks its connection worker
+for the life of the stream.
 
 ## 2. Behavior Notes (normative)
 
@@ -56,12 +112,25 @@ pointer is set (§5.6, decision #33); wrong method on a known path → 405 + `Al
 else → 404 OpenAI-shaped error body. Unknown `/v1/*` paths are NOT forwarded
 to backends in v1 (explicit non-goal; avoids surprise surfaces).
 
+v0.3 adds the dashboard routes on the same handler: `GET /` → 302 `/ui`,
+`GET|HEAD /ui` + `/ui/app.css` + `/ui/app.js` → the embedded assets, `GET
+/stats/stream` → SSE. `classify` is the single route table (§1 `Kind`), so a
+route cannot be authenticated on one path and served by another; the
+non-proxy kinds return **before any status emit**, which keeps a 2 s-polling
+dashboard from spamming the console `done` log (it does inflate `clients_active`
+by its own connection — honest: it is a connection to llmp).
+
 Pipeline sequence (chat/completions; completions identical modulo digest):
 
-1. Auth: if `opts.api_keys` non-empty and path ∉ {/health}, check
+1. Auth, by lane (llmp-spec §8). `/v1/*`: if `opts.api_keys` is non-empty, check
    `Authorization: Bearer <key>` against the list (constant-time compare, every
-   key, no short-circuit) → else 401. The list is populated from `$LLMP_API_KEY`
-   and/or the deprecated `--api-key` flag (spec §9.1).
+   key, no short-circuit) → else 401. `/stats` + `/stats/stream`: **either** an
+   API key **or** `opts.ui_token` (`ui::read_authorized`). `/health`, `/`, `/ui`
+   and the assets: no credential. Neither list populated ⇒ that lane is open —
+   including `/stats`, which has been unauthenticated since v0.1. The key list is
+   populated from `$LLMP_API_KEY` and/or the deprecated `--api-key` flag
+   (spec §9.1); the token from `$LLMP_UI_TOKEN` / `--ui-token`, or minted by the
+   app (§ modules/app-integration.md §1).
 2. Parse body JSON (inspection only; raw bytes forwarded later — never re-encode).
    Malformed JSON → 400. `model` field recorded (string or missing).
 3. `canonical_prompt(body)` → nullopt (missing `messages`/`prompt`, non-object)
@@ -123,6 +192,44 @@ Concurrency guards: worker threads capped by `Server::set_limits`; a worker bloc
 in queue holds no connection-pool socket. Shutdown: `stop_requested` checked at
 queue entry and cancel-flagged mid-wait (Reject::Shutdown).
 
+### The status stream (`GET /stats/stream`) — normative mechanics
+
+- **It pins a worker, deliberately.** A stream is not a cheap poll: the
+  connection worker lives as long as the browser tab. That is the whole reason
+  `--ui-max-streams` (default 4, validate()-checked below `--max-clients`) exists
+  and answers 503 + `Retry-After` rather than queuing: the dashboard must never
+  starve the proxy of the pool that serves inference. `--ui-stream-max-age`
+  (default 1 h) rotates connections so a leaked tab cannot hold a slot forever.
+- **Backpressure is honesty.** The loop writes on the worker with
+  `Sink::set_write_abort(pred)` consulted before every socket write, where `pred`
+  is "stop requested, or the peer is gone" — including a non-blocking
+  `probe_hangup()`, because a peer that stops reading (frozen tab, slept laptop)
+  leaves the socket writable until the kernel says otherwise, and without the
+  probe the worker would sit out the pinned 30 s write budget holding a stream
+  slot. The wait between frames is sliced in 100 ms polls so a gone peer is
+  noticed within a slice. It is NOT the ticker's self-pipe: a second reader there
+  would steal that wake and delay the ticker for no benefit.
+- **The age limit is not a write abort.** Folding `--ui-stream-max-age` into the
+  same predicate refuses the farewell comment AND the chunked terminator: the
+  peer is left with a truncated transfer (curl exit 18) instead of a clean close
+  it can reconnect from. A reader must be able to tell "the server rotated this
+  connection" from "the bytes were lost".
+- **Frame cadence.** `snapshot` on connect, every 10 s, and whenever the ring
+  wrapped under this reader; `event` the moment a record lands; `tick`
+  (`?view=core`) every `--ui-interval`; `: ping` every 5 s so an idle channel
+  still proves itself alive. `id:` is the delivery `seq`, and it is taken from the
+  same ring read that produced the frame's `events[]` — advancing a cursor from a
+  second read could skip past events the frame never carried, and a lost event
+  never comes back.
+- **A cursor from a previous run is not a resume point.** `seq` restarts at 1 on
+  restart, so `Last-Event-ID` ahead of `events_newest()` is treated as no cursor
+  at all: resuming from it would freeze the reader's log forever.
+- **GET only.** A HEAD stream would discard every frame (the Sink HEAD rule) while
+  still spinning a worker with no backpressure — a way to burn capacity with no
+  output, so it is not offered.
+- `--no-ui` makes `/`, `/ui`, the assets and `/stats/stream` 404. `/stats` is
+  served either way: the push channel is the optional part, the data is not.
+
 ## 3. Acceptance Tests (BEFORE implementation) — loopback against `mockllama`
 
 `tests/proxy/` (two mockllama instances + hand-built Pipeline in test main):
@@ -162,6 +269,34 @@ queue entry and cancel-flagged mid-wait (Reject::Shutdown).
   sequence per request (Start → Progress×n → Done), progress throttle ≥ 1 s,
   Done carries backend-reported timings tps when mockllama emits it; bind event
   reason correctness (header vs prefix vs load).
+- **`test_ui` (v0.3)** — the dashboard lane, over raw sockets (a stream has no
+  end, so an HTTP client that waits for one is useless here): `/` → 302 `Location:
+  /ui`; `/ui` 200 with the CSP/`no-store`/`nosniff` head, the token substituted
+  into its `<meta>`, the placeholder gone and the **API key absent from every
+  byte**; the two assets 200 with their own content types and no secret in them;
+  `HEAD /ui` head-only; `/ui/app.wasm` and `/ui/../ui/app.js` both 404 (there is
+  no path resolution to traverse). The **lane table in both directions**: `/stats`
+  401 uncredentialed / with a wrong credential, 200 with the key **or** the token;
+  `/v1/chat/completions` 401 with the token and 200 with the key; `/v1/models`
+  key-only; `/health` always 200. An **open server leaves `/stats` open** (the
+  v0.1 behaviour is a compatibility promise, not an accident). Stream: head
+  (`text/event-stream`, chunked, `no-store`), `retry:` before any data frame,
+  `snapshot` = the whole document incl. `events`/`capabilities` with an `id:`,
+  then `event` per status event and `tick` carrying only `?view=core`;
+  `Last-Event-ID` resume returns strictly the events after the cursor, and a
+  cursor ahead of `events_newest()` re-baselines instead of freezing. Cap:
+  `--ui-max-streams 1` → 503 + `Retry-After` naming the flag while `/stats` keeps
+  answering, and the slot is released once the gone peer is noticed (otherwise a
+  dead tab holds one forever). `--ui-stream-max-age` ends the body **cleanly** —
+  farewell comment, then `0\r\n\r\n`. `--no-ui` 404s the page and the stream and
+  still serves `/stats`.
+- **`test_dashboard_lane` (integration, real `llmp` binary)** — the two things
+  only app wiring can get wrong: the token is **minted** (32 hex, printed exactly
+  once, known to no one else in the test), reaches the page, and cannot spend
+  inference; and `/stats "clients_active"` is a real gauge — a held-open stream
+  raises it to ≥ 2 (the stream + the reader), and it falls back when the caller
+  leaves. It also pins why the harness's own unauthenticated health poll must
+  carry a credential once a port has one.
 
 ## 4. Agent Brief
 

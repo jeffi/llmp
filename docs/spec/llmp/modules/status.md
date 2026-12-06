@@ -100,7 +100,12 @@ class StatusModel : public StatusSink {          // thread-safe
                     std::vector<LiveReq> live;
                     std::vector<BindingInfo> bindings;  // newest last_seen first,
                                                         // cap 64 (total in count)
-                    int clients_active;         // http::Server worker conns
+                    int clients_active;         // connections OPEN TO llmp: the
+                                                // http::Server workers, capped by
+                                                // --max-clients, via C18. NOT the
+                                                // backend pool — those are exactly
+                                                // the per-backend `active` slots,
+                                                // so counting both double-counts
                     int queue_depth, bindings_total, in_flight;
                     double queued_oldest_age_s; // head-of-queue waiter age,
                                                 // global (C18 gauge; §5.3)
@@ -110,6 +115,20 @@ class StatusModel : public StatusSink {          // thread-safe
   Snapshot snapshot(util::TimePoint now) const;
   // gauges pulled (not pushed) at snapshot time — app wires providers:
   void set_pull_gauges(std::function<void(Snapshot&)>);
+
+  // ---- delivery ring (v0.3): the reader-facing identity of an event -------
+  // A bus event is a fact with no identity. Storing it assigns one: a monotonic
+  // per-process `seq` (from 1) plus the arrival `t`. Every serialized event —
+  // /stats `events[]`, --log-json, an SSE `event:` frame — is {seq, t, ev, …},
+  // so a record cannot mean one thing in a log file and another on the wire.
+  struct IndexedEvent { uint64_t seq; util::TimePoint t; StatusEvent ev; };
+  std::vector<IndexedEvent> events_since(uint64_t seq) const;  // seq >, oldest
+                                       // first; ring cap 1024 (§ status_internal)
+  // Highest seq issued (0 = nothing yet). Lets a reader of the ring tell "you
+  // are caught up" from "that cursor belongs to a PREVIOUS run of this process"
+  // — seq restarts at 1 on a restart, and resuming from a stale high number
+  // would otherwise wait forever for events the reader already has.
+  uint64_t events_newest() const;
 };
 ```
 
@@ -126,9 +145,49 @@ class ConsoleStatusView : public View {
   ...   // emits the periodic status line + transition/done lines (format §3)
 };
 class JsonlEventView : public View { ... };      // one JSON object per event
-json::Value render_stats(const StatusModel::Snapshot&);  // GET /stats body,
-                                                          // llmp-spec §5.3 shape
+
+// ---- the GET /stats document (llmp-spec §5.3) -----------------------------
+// Display-only values only the app knows: status must not reach for build
+// metadata or Options, so the renderer is handed them.
+struct StatsMeta {
+  std::string version, build;       // --version, build type
+  std::string listen;               // "host:port" ACTUALLY bound (bind-0 ok)
+  std::string tune;                 // off|observe|speed|load|cache
+  util::TimePoint started{};        // uptime_s = now - started
+  bool ui = false;                  // dashboard routes served (--no-ui ⇒ false)
+  bool ui_slots = false;            // llama-server /slots polling enabled
+  double ui_interval_s = 0.0;       // stream tick cadence
+};
+
+// What the caller asked for. Time arrives injected (00-infra §1.1): the renderer
+// reads NO clock, so a golden pins the whole document byte-for-byte — envelope
+// and uptime included. `wall_now` is the one value that comes from outside the
+// injected clock (util::wall_clock_epoch_seconds), because "what Unix time is
+// this uptime stamp?" is a question only the app may answer.
+struct StatsRequest {
+  util::TimePoint now{};            // rendered as "t"
+  double wall_now = 0.0;            // rendered as "wall_t"
+  StatsMeta meta;
+  // Per-event ring ALREADY READ from the model: §4 keeps the event stream a
+  // separate read path from converged state, so the renderer takes it as given
+  // rather than locking the model a second time.
+  std::vector<StatusModel::IndexedEvent> events;
+  bool full = true;                 // false (?view=core, every SSE tick) → the
+                                    // volatile subset: no meta/recent/events
+};
+
+json::Value render_stats(const StatusModel::Snapshot&,
+                         const StatsRequest&);   // the whole document (§5.3)
+json::Value render_event(uint64_t seq, util::TimePoint t,
+                         const StatusEvent&);    // one events[] entry / SSE frame
 ```
+
+`render_stats` and `render_event` share ONE field mapping (`event_fields()`): a
+`{seq,t,ev,…}` record is produced identically whether it is arriving in the
+catch-up section of a document or pushed as its own frame, so a dashboard cannot
+see a session bind one way on connect and another way a second later. Numbers go
+through the same canonicalizing dump→parse round trip in both paths, so `t`
+renders as `5` in an envelope and not `5.0` in one and `5` in the other.
 
 ### `<llmp/status/viewthread.hpp>`
 ```cpp
@@ -196,8 +255,25 @@ flow-controlled terminals) must never stall request workers or the ticker.
   - `tps_now` per backend = sum of its live requests' est_tps.
 - Model handles out-of-order/late events gracefully (Done without Start →
   create+close ephemeral entry).
-- `snapshot()` is the **only** read path (console, JSONL, /stats) — one shape,
-  three consumers.
+- `snapshot()` is the read path for **converged state** (console, JSONL, /stats,
+  dashboard) — one shape, all consumers. The per-event ring is a separate read
+  path (`events_since` / `events_newest`, both L4 reads): a reader that wants the
+  last 3 s of facts must not have to pay for a whole gauge pull, and a gauge pull
+  must not pretend its event list is the same thing as the delivery ring.
+- **The ring is a delivery mechanism, not a history.** `seq` is per process and
+  starts at 1, the cap is 1024 records, and a reader that arrives with a cursor
+  the ring has already dropped gets a whole document (`snapshot`) rather than a
+  diff it cannot verify. Consequences that a View must respect: a gap is normal
+  (overflow), not an error; `events_newest()` is how a stream distinguishes
+  "nothing happened since your cursor" from "your cursor is from a run that has
+  since exited"; and nothing may treat the ring as an audit log — the JSONL
+  stream on stderr is the durable record.
+- **One field mapping for every envelope.** `render_event(seq, t, ev)` and the
+  `events[]` entries inside `render_stats` come from the same `event_fields()`
+  mapping, so `start`, `done`, `bind`, `queue`, `alert` … serialize identically in
+  `/stats`, in `--log-json`, and as a pushed SSE frame. A rename or a new event
+  type is one edit in one function, and a golden test covers all three
+  consumptions at once.
 - No I/O in model; formatting only in views.
 
 ## 5. Acceptance Tests (BEFORE implementation)
@@ -220,7 +296,14 @@ flow-controlled terminals) must never stall request workers or the ticker.
   held-set assertion that L4 is never held across a gauge callback.
 - `test_render_stats`: output matches llmp-spec §5.3 field-by-field (pinned
   field list is SHARED across llmp variants — same golden file in both builds;
-  includes `oldest_lease_age_s` and `queued_oldest_age_s`).
+  includes `oldest_lease_age_s` and `queued_oldest_age_s`). Byte-exact against a
+  whole-document golden, so the **v0.3 envelope is pinned too**: `schema`, `t` and
+  `wall_t` rendered from the injected time (never a clock read), `meta` from the
+  caller's `StatsMeta`, `live`, `events[]` with their delivery `seq`, and an empty
+  `capabilities` — plus the `?view=core` document, whose golden asserts the
+  volatile sections are present and the ones that do not move are ABSENT.
+  `render_event`'s entry is golden-compared against the same record inside
+  `events[]`, which is what keeps the two envelopes from drifting.
 
 ## 6. Agent Brief
 

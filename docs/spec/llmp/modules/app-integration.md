@@ -21,11 +21,34 @@ Responsibilities (no logic, only assembly):
    Gauge providers (C18) wire `Server::active_conns()`, `AffinityIndex::size()`,
    `Router::snapshot()` (incl. per-backend `oldest_lease_age_s`),
    `Router::queued_oldest_age(now)`, and `Adapter::erase_count()/last_erase()`
-   into snapshots.
+   into snapshots. The pull closure is registered BEFORE the server exists and
+   the poller may run at any moment after, so the server reaches it through an
+   `std::atomic<const http::Server*>` set once the object is constructed and
+   cleared the instant the accept loop is gone (T4/T5 are still joined after
+   that, and a late pull must not read a dying object). Null ⇒ "nothing is
+   listening yet", which is the honest value for `clients_active`.
+2b. **Dashboard read credential (v0.3)**: mint `opts.ui_token =
+   util::random_hex(16)` ONLY when `opts.ui && ui_token.empty() &&
+   !api_keys.empty()`, and log it once at Info (`dashboard token (read-only:
+   /stats, /stats/stream) <hex>`) BEFORE the socket starts accepting — it is the
+   only place the value exists. No key configured means no token: the read lane
+   is already open and printing a secret nobody needs is its own exposure. Then
+   fill `Pipeline::Deps::meta` (version, build, the address ACTUALLY bound after
+   `listen()`, tune, start instant, ui/ui_slots/ui_interval), which is why the
+   Pipeline is constructed AFTER the bind: the envelope must never need a
+   mutable value a handler could read mid-update.
 3. `util::signal` install; threads: accept loop (main), health-poller ticker,
    maintenance ticker (sweep + reap_idle + drain the EvictSink queue →
    `Adapter::erase_idle_slots`, skipping `BackendDown` notices, debounced).
 4. `http::Server` with limits from Options; handler = `Pipeline::handle`.
+4b. **Nothing is installed alongside the binary (v0.3).** The dashboard's three
+   assets (`src/ui/dashboard.html`, `app.css`, `app.js`) are turned into C++
+   literals by `cmake/embed_assets.cmake`, run from an `add_custom_command` that
+   depends on them — so editing `app.js` rebuilds, where a
+   `configure_file`/configure-time embed would silently serve the copy that
+   existed when CMake last configured. There is deliberately no static directory:
+   no path resolution means no traversal surface, and `llmp` on a remote host
+   still serves its own page over the ssh tunnel that reaches it.
 5. Startup banner (log Info): listen addr, backend table (name, url, slots,
    speed), queue/session policy summary, **effective fd limit vs need (§8)**,
    JSONL mode indicator — this is the operator's ground truth.

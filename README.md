@@ -57,23 +57,68 @@ llama-server -m models/Qwen3-4B-Q4_K_M.gguf --port 18001 -np 2 --slots &
 # 2. one llmp in front of it
 ./build/mac-release/llmp --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
-# 3. ask it (add "stream": true for SSE — relayed flush-per-chunk)
+# 3. watch it (no install: the page is compiled into the binary)
+open http://127.0.0.1:8108/ui
+
+# 4. ask it (add "stream": true for SSE — relayed flush-per-chunk)
 curl -N http://127.0.0.1:8108/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-4b","messages":[{"role":"user","content":"ping"}],"stream":true}'
 ```
 
 Endpoints: `POST /v1/chat/completions`, `POST /v1/completions`,
-`GET /v1/models`, `GET /health`, `GET /stats`. The response header
+`GET /v1/models`, `GET /health`, `GET /stats` (+ `GET /stats/stream`, and the
+dashboard at `/ui`). The response header
 `X-LLMP-Backend` names the backend that served the request
 (`--no-backend-header` opts out). For a three-instance test topology on one
 machine see [`scripts/topology-llama.sh`](scripts/topology-llama.sh); for
 OpenCode end-to-end acceptance, [`scripts/smoke-opencode.sh`](scripts/smoke-opencode.sh).
 
+## Dashboard
+
+Open **<http://127.0.0.1:8108/ui>** — `/` redirects there. Running llmp is
+running the monitor: the page, its stylesheet and its script are compiled into
+the binary and served from the same port as the API, so there is nothing to
+install, no static directory, no node_modules, and no second process to keep
+alive. Remote? The same ssh tunnel that carries the API carries the page:
+
+```sh
+ssh -L 8108:localhost:8108 host   # then browse http://127.0.0.1:8108/ui
+```
+
+What it shows: per-backend slot bars (one cell per KV slot, htop-style) with an
+activity sparkline, in-flight and fleet tok/s graphs, the requests in flight with
+their live token counts, recently completed requests (ttft, duration, abort and
+upstream flags), the session→backend affinity table, and the status event log
+with its resume cursor. Keys: `p` pause, `g` graphs, `e` clear events, `1`–`4`
+graph window, `?` help. It follows the OS light/dark theme.
+
+It reads the same two endpoints you can read by hand — push over SSE, falling
+back to polling `/stats` if the stream is unavailable (`--no-ui`, or a proxy in
+between that buffers):
+
+```sh
+curl -N localhost:8108/stats/stream      # snapshot / tick / event frames, plain SSE
+curl -s 'localhost:8108/stats?since=0'   # the same document, one shot, with catch-up
+```
+
+**The page holds a read credential, not your API key.** If an API key is
+configured, llmp mints a separate dashboard token at startup (printed once, at
+Info) and hands the page that instead; the key never reaches the browser, so a
+tab looking at the monitor cannot spend inference. The token opens `/stats` and
+`/stats/stream` only — `/v1/*` still demands the key. Pin the value with
+`$LLMP_UI_TOKEN` if you would rather not read it out of the log. With no API key
+configured, `/stats` stays unauthenticated exactly as it has been since v0.1.
+
+The page is three files with no framework, no build step and no third-party
+script (`src/ui/`), and it is served with `Content-Security-Policy: default-src
+'none'; script-src 'self'; style-src 'self'` — which is only credible because
+there is no inline script anywhere and nothing cross-origin to fetch.
+
 ## CLI reference
 
-Generated verbatim from `llmp --help` (output as of v0.2.0; regenerate with
-`llmp --help`).
+Generated verbatim from `llmp --help` (output as of v0.3; regenerate with
+`llmp --help` and paste — this block is documentation, not a duplicate of argparse).
 
 ```
 usage: llmp [options]
@@ -128,6 +173,59 @@ Limits / logging / status:
   --status-interval SEC           default 10; 0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Self-tuning (M6):
+  --tune off|observe|speed|load|cache
+                                  default off = perf pipeline fully unwired
+                                  (routing and /stats identical to v0.1.1);
+                                  observe = collect stats, route unchanged;
+                                  speed = placement uses measured tps@1 where
+                                  hot (falls back to the speed= hint cold);
+                                  load = placement predicts completion time
+                                  (tps@k_after, prefill of uncached bytes,
+                                  queue wait) and scores throughput (§7.1);
+                                  cache = load + measured arithmetic replaces
+                                  the binary warm penalty where it can price
+                                  the stay-warm vs move trade (§7.1)
+  --tune-min-samples N            default 20; hot gate: samples in a stat bin
+                                  before a measurement outranks its hint
+  --tune-half-life SEC            default 600; EWMA half-life of the estimates
+  --state-file PATH               persist perf stats across restarts (requires
+                                  --tune=observe+); unset = OFF (no file I/O)
+  --persist-bindings              also persist affinity bindings in the state
+                                  file (requires --state-file); reload is
+                                  best-effort — a llama restart voids KV, and
+                                  one stale binding only mis-routes one request
+  --state-save-interval SEC       default 60 (final write always happens
+                                  during shutdown drain); 0 = shutdown only
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored
+
+Dashboard (browser status page + JSON/SSE stats):
+  --no-ui                         serve no dashboard: /ui and /stats/stream
+                                  answer 404. GET /stats exists either way
+  --ui-token TOKEN                credential for /stats and /stats/stream (a
+                                  separate, read-only credential: the API key is
+                                  NEVER sent to a browser, and the page cannot
+                                  perform any mutation). $LLMP_UI_TOKEN is the
+                                  `ps`-invisible form; unset = a random token is
+                                  minted at startup and logged once. The page is
+                                  handed it automatically, which means anyone who
+                                  can reach the listen port can READ stats
+                                  (default bind 127.0.0.1; remote use is
+                                  ssh-tunnel-only, §2)
+  --ui-interval SEC               default 1; stream tick cadence
+  --ui-max-streams N              default 4 concurrent streams; each holds one
+                                  worker thread (counts against --max-clients)
+  --ui-stream-max-age SEC         default 3600; the page reconnects on close, so
+                                  a half-open tab cannot hold a thread forever;
+                                  inf = never close on age
+  --ui-slots                      poll llama-server /slots for the per-slot KV
+                                  panel (needs llama-server -np N; degrades to
+                                  "unavailable" when it answers 501)
+  --no-ui-slots                   do not poll /slots at all
+  --ui-slots-interval SEC         default 2 (polled on the health-probe cadence,
+                                  bounded by --probe-timeout)
   -h, --help                      show this help
   -V, --version                   show version
 ```
@@ -147,9 +245,10 @@ Notes on the non-obvious parts:
   by the same user or root). `--api-key` still works but is **deprecated** (it
   prints a one-time warning) and remains available for repeatable multi-key
   setups; `$LLMP_API_KEY` and `--api-key` both add to the accepted set. The key
-  is checked as `Authorization: Bearer` on everything except `/health`, and is a
-  convenience gate, **not** a security boundary — remote access is SSH-tunnel-only
-  (see below).
+  is checked as `Authorization: Bearer` on `/v1/*`; `/stats` and `/stats/stream`
+  also accept the dashboard token (see **Dashboard** above), and `/health`, `/`
+  and the dashboard assets need nothing. It is a convenience gate, **not** a
+  security boundary — remote access is SSH-tunnel-only (see below).
 - **`--health-interval 0`** disables probing entirely: backends start Healthy
   ("trust mode"). `--cache-reserve 0` disables the warm-cache reservation
   window.
@@ -168,6 +267,13 @@ conversation, one taddy serving, one idle:
 
 ```json
 {
+  "schema": 1,
+  "t": 4212.6, "wall_t": 1762285002.9,
+  "meta": {
+    "version": "0.3.0", "build": "Release", "listen": "127.0.0.1:8108",
+    "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
+    "ui_interval_s": 1.0
+  },
   "backends": [
     {
       "name": "jaguar", "url": "http://127.0.0.1:18001",
@@ -188,18 +294,58 @@ conversation, one taddy serving, one idle:
   "clients_active": 12, "queued_oldest_age_s": 2.5,
   "bindings_view": [
     { "session": "p3f7d9a1c55e02b8", "backend": "jaguar",
-      "depth": 6, "last_seen": 1762285001.25 }
+      "depth": 6, "last_seen": 4211.1 }
+  ],
+  "live": [
+    { "session": "p1a4be93", "backend": "jaguar", "kind": "chat", "stream": true,
+      "t_start": 4208.4, "t_last": 4211.0, "tokens": 41, "est_tps": 38.4,
+      "req_bytes": 21374 }
   ],
   "recent": [
-    { "t_start": 1762285000.1, "t_head": 1762285000.34,
-      "t_first_token": 1762285000.9, "t_end": 1762285002.7,
+    { "t_start": 4200.1, "t_head": 4200.34,
+      "t_first_token": 4200.9, "t_end": 4202.7,
       "session": "p9c02e4a77b1d6f5", "backend": "taddy-1",
       "req_bytes": 21374, "resp_bytes": 4021, "sse_events": 96,
       "status": 200, "client_aborted": false, "upstream_failed": false,
       "retried": false, "tps": 18.2 }
-  ]
+  ],
+  "events": [
+    { "seq": 118, "t": 4208.4, "ev": "start", "session": "p1a4be93",
+      "backend": "jaguar", "kind": "chat", "stream": true, "req_bytes": 21374 }
+  ],
+  "capabilities": []
 }
 ```
+
+`events[]` appears only with `?since=` (or on the stream's snapshot frame); the
+`live` row's `est_tps` is what the `tps_now` column on its backend sums up.
+
+**Timestamps are uptime, not wall time.** Every stamp in the document — `t`,
+`recent[].t_*`, `live[].t_start`, `events[].t`, `bindings_view[].last_seen` — is
+seconds since llmp started, so ages are `t - ts` against a clock that cannot jump
+because someone set the system time. `wall_t` says what `t` was in Unix epoch
+seconds, which is what lets a reader that is not this process (a browser) render
+"4 minutes ago" and keep aging rows between documents.
+
+**The v0.3 envelope** (additive — the fields above keep their positions):
+
+| field | meaning |
+|---|---|
+| `schema` | document version, `1`. Additive fields never bump it; a bump means a reader must change. |
+| `t` / `wall_t` | the instant this document was built, in the two units above. |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s}` — what is running, and how often the volatile parts refresh. |
+| `live` | requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` is the most recent progress event, so a stalled stream is visible as age-without-tokens). |
+| `events` | the catch-up ring (`{seq, t, ev, …}`, oldest first) — present only when asked: `?since=<seq>`, or the stream's snapshot frame. `seq` restarts at 1 when the process does, so a cursor from a previous run is treated as no cursor at all rather than freezing a reader that waits for events it already has. |
+| `capabilities` | mutations this build accepts. **Empty**: the dashboard reads and nothing else. Published so a future UI can discover what it may offer instead of inferring it from a version number. |
+
+Query parameters, both optional and both **ignored rather than rejected** —
+`/stats` is a surface people type into by hand, so a typo in a query must not
+cost them the data they came for:
+
+- `?since=<seq>` — include `events[]` for everything after that delivery seq.
+- `?view=core` — the volatile subset only (`t`, `wall_t`, `backends`, `live`,
+  `bindings`, `queue_depth`, `requests_in_flight`, `clients_active`,
+  `queued_oldest_age_s`): what a `tick` frame carries.
 
 **Per-backend** (`backends[]`):
 
@@ -353,6 +499,9 @@ so this behavior is a tested contract, not a promise.
   `docs/acceptance-<date>.md` — real-hardware acceptance records
 - `src/<module>/` — modules (`util`, `json`, `status`, `http`, `core`,
   `llamacpp`, `proxy`, `app`); `tools/mockllama/` — test double
+- `src/ui/` — the dashboard's three files (`dashboard.html`, `app.css`,
+  `app.js`), embedded into `llmp_proxy` at build time; no framework, no build
+  step, no third-party script
 - `tests/` — unit + `tests/integration/` scenario suite over real subprocesses
 - `scripts/` — `ci.sh` (gating), `topology-llama.sh` + `smoke-opencode.sh`
   (manual M5)
