@@ -60,6 +60,12 @@ class Server {
                                                     // safe from the worker between
                                                     // writes — feeds queued-wait
                                                     // CancelFn (llmp-spec §7.2)
+  // Long-lived responses (the v0.3 status stream) additionally get:
+  //   void set_write_abort(std::function<bool()>);  // consulted before every
+  // socket write, not merely between poll slices, so a held worker observes
+  // server stop or a stalled peer within one slice instead of sitting out the
+  // pinned 30 s write budget. An abort marks the client gone (no partial
+  // framing is emitted). Unset is the default and changes nothing else.
   using Handler = std::function<void(Request&&, Sink&)>;
 
   bool listen(std::string_view host, uint16_t port, std::string& err);

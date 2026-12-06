@@ -614,6 +614,68 @@ TEST(server_sink_content_length_is_never_duplicated) {
   CHECK_EQ(body_of(r2), "hello");
 }
 
+TEST(server_sink_write_abort_ends_a_stalled_stream_promptly) {
+  // The status stream holds one worker open and keeps writing until the peer is
+  // gone. A peer that stops reading would otherwise pin that worker for the
+  // pinned 30 s write budget (and push shutdown out to the drain window's
+  // forced socket shutdown); the predicate must end it inside a poll slice.
+  std::atomic<bool> abort_now{false};
+  std::atomic<bool> returned{false};
+  std::atomic<bool> saw_gone{false};
+  TestServer server(
+      [&](llmp::http::Request&&, Server::Sink& sink) {
+        sink.set_write_abort([&] { return abort_now.load(); });
+        const std::string blob(64 << 10, 'x');
+        for (int i = 0; i < 8192 && !sink.client_gone(); ++i)  // 512 MiB offered
+          sink.write_chunk(httptest::span_of(blob));
+        saw_gone.store(sink.client_gone());
+        returned.store(true);
+      },
+      32U << 10, 1U << 20, 16, Duration{30000});
+  REQUIRE(server.listening());
+
+  RawConn conn(server.port());  // never read from: buffers fill, the write stalls
+  REQUIRE(conn.ok());
+  REQUIRE(conn.send(request_text("GET", "/stream")));
+  std::this_thread::sleep_for(llmp::test::latency(200));  // let it wedge
+  CHECK_FALSE(returned.load());                           // still inside the write
+
+  const auto before = std::chrono::steady_clock::now();
+  abort_now.store(true);
+  CHECK_TRUE(llmp::test::wait_until([&] { return returned.load(); },
+                                    llmp::test::latency(3000)));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - before)
+                           .count();
+  CHECK_TRUE(elapsed < 3000);  // the abort, not the 30 s write budget
+  CHECK_TRUE(saw_gone.load());
+}
+
+TEST(server_sink_write_abort_before_the_first_byte_writes_nothing) {
+  // The predicate is consulted before the first write, not only between poll
+  // slices: a server already stopping must not emit a response head at all.
+  std::atomic<bool> returned{false};
+  std::atomic<bool> gone{false};
+  TestServer server(
+      [&](llmp::http::Request&&, Server::Sink& sink) {
+        sink.set_write_abort([] { return true; });
+        sink.write_head(200, Headers{});
+        sink.write_chunk(httptest::span_of("never-sent"));
+        gone.store(sink.client_gone());
+        returned.store(true);
+      },
+      32U << 10, 1U << 20, 16, Duration{30000});
+  REQUIRE(server.listening());
+  RawConn conn(server.port());
+  REQUIRE(conn.ok());
+  REQUIRE(conn.send(request_text("GET", "/abort")));
+  CHECK_TRUE(llmp::test::wait_until([&] { return returned.load(); },
+                                    llmp::test::latency(1000)));
+  CHECK_TRUE(gone.load());
+  CHECK_EQ(conn.recv(llmp::test::latency(100)).find("never-sent"),
+           std::string::npos);
+}
+
 TEST(server_sink_cl_mode_streams_raw_bytes) {
   // The same rule, matching case: CL bytes delivered exactly, keep-alive kept.
   EchoLog log;

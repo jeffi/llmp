@@ -70,6 +70,12 @@ class StatusModel : public StatusSink {          // thread-safe
   // only carries a payload would render "0s ago" for all of them.
   struct IndexedEvent { uint64_t seq; util::TimePoint t; StatusEvent ev; };
   std::vector<IndexedEvent> events_since(uint64_t seq) const;
+  // Highest delivery seq issued so far (0 = nothing emitted). The stream needs
+  // it to tell "you are all caught up" apart from "that cursor is from a
+  // previous run of this process" — seq restarts at 1 when llmp restarts, and a
+  // reader resuming from a stale high number would otherwise wait forever for
+  // events that, from its point of view, already happened.
+  uint64_t events_newest() const;
 
  private:
   // Real mutable state (L4-guarded). NOTE(m0): placeholder comment superseded

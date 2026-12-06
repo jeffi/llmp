@@ -38,6 +38,13 @@ class Server {
                                                     // safe from the worker between
                                                     // writes — feeds queued-wait
                                                     // CancelFn (llmp-spec §7.2)
+    // Abort predicate for the WRITE path (v0.3, for the status stream): a
+    // long-lived response must observe server stop and a stalled peer within one
+    // poll slice instead of sitting out the pinned 30 s write budget — without
+    // it, a wedged dashboard tab delays shutdown to the drain window's forced
+    // socket shutdown. Unset (the default) preserves every existing handler's
+    // behaviour byte-for-byte.
+    void set_write_abort(std::function<bool()> abort);
 
    private:
     friend class Server;
@@ -62,6 +69,8 @@ class Server {
     bool gone_ = false;         // sticky write failure (client_gone)
     std::uint64_t cl_want_ = 0;
     std::uint64_t sent_ = 0;
+    std::function<bool()> write_abort_;  // set_write_abort; empty = the pinned
+                                         // 30 s budget with no early exit
   };
   using Handler = std::function<void(Request&&, Sink&)>;
 

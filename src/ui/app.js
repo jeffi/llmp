@@ -1,0 +1,639 @@
+// llmp dashboard — plain ES2020, no dependencies, no build step. Embedded into
+// the binary at build time and served with CSP script-src 'self', so this file
+// is the only script the page runs.
+//
+// Shape of it:
+//   · one document source: GET /stats (full) then GET /stats/stream (SSE) for
+//     deltas — snapshot (whole doc), tick (volatile subset), event (one record).
+//   · the client owns ALL history: llmp keeps no time series, so the sparklines
+//     and graphs are rings built here from successive documents.
+//   · ages are computed against the server's clock, not the browser's (see
+//     Clock): /stats timestamps are llmp's monotonic uptime seconds.
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------ credential --
+  // Injected into the page's <meta> by the /ui handler. It is a READ credential:
+  // it cannot touch /v1/*, and the server's API key is never sent here, so the
+  // page that runs in a browser cannot spend the key that protects inference.
+  const tokenMeta = document.querySelector('meta[name="llmp-ui-token"]');
+  const TOKEN = tokenMeta ? tokenMeta.content.trim() : '';
+  const AUTH = TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {};
+
+  // ------------------------------------------------------------------ dom --
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  };
+  const row = (pairs) => {
+    const d = document.createElement('div');
+    d.append(el('dt', null, pairs[0]), el('dd', null, pairs[1]));
+    return d;
+  };
+
+  // ------------------------------------------------------------- formatting --
+  const NUM = (v, d) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : '—');
+  function age(s) {
+    if (typeof s !== 'number' || !isFinite(s)) return '—';
+    if (s < 0) s = 0;
+    if (s < 10) return s.toFixed(1) + 's';
+    if (s < 100) return Math.round(s) + 's';
+    if (s < 5400) return Math.round(s / 60) + 'm';
+    if (s < 86400 * 2) return (s / 3600).toFixed(1) + 'h';
+    return Math.round(s / 86400) + 'd';
+  }
+  function bytes(n) {
+    if (typeof n !== 'number' || !isFinite(n)) return '—';
+    if (n < 1000) return n + 'B';
+    if (n < 999950) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + 'k';
+    return (n / 1048576).toFixed(1) + 'M';
+  }
+  const rate = (v) => (typeof v === 'number' && isFinite(v) ? (v >= 100 ? Math.round(v) : v.toFixed(1)) : '—');
+  const status_class = (c) => (c >= 500 ? 'code-5' : c >= 400 ? 'code-4' : 'code-2');
+
+  // ------------------------------------------------------------------ clock --
+  // Every timestamp in the document is llmp's steady_clock (seconds since some
+  // arbitrary epoch, i.e. uptime). wall_t says what that instant was in Unix
+  // time, so the browser can join the two and keep aging rows between frames.
+  class Clock {
+    constructor() { this.offset = null; }
+    sync(doc) {
+      if (typeof doc.t === 'number' && typeof doc.wall_t === 'number')
+        this.offset = doc.t - doc.wall_t;  // serverClock = wallClock + offset
+    }
+    now() { return Date.now() / 1000 + (this.offset || 0); }
+    ageOf(ts) {
+      if (typeof ts !== 'number') return null;
+      return Math.max(0, this.now() - ts);
+    }
+  }
+  const clock = new Clock();
+
+  // ------------------------------------------------------------- history --
+  // The rings the server deliberately does not keep. `load` samples the fleet
+  // totals; each backend keeps its own active-slot history for its sparkline.
+  const WINDOW_S = [30, 120, 600, 3600];
+  class Ring {
+    constructor() { this.pts = []; }
+    push(t, v) {
+      this.pts.push([t, v]);
+      const cutoff = t - WINDOW_S[state.window];
+      let drop = 0;
+      while (drop < this.pts.length - 1 && this.pts[drop][0] < cutoff) drop++;
+      if (drop) this.pts.splice(0, drop);
+    }
+  }
+  const load_ring = new Ring();
+  const rate_ring = new Ring();
+
+  const state = {
+    doc: null,
+    seq: 0,             // last event seq applied → the stream resume cursor
+    window: 1,          // index into WINDOW_S
+    paused: false,
+    events: [],         // rendered event log (client-side cap, newest first)
+    backends: new Map(),// name → {ring:[t,active][], lastActive, lastT}
+    via: null,          // 'stream' | 'poll'
+    lastFrame: 0,       // last byte of stream data seen → the stale watchdog
+    stop: null,         // AbortController for the live stream
+  };
+
+  // ---------------------------------------------------------------- render --
+  function render_header(doc) {
+    const b = doc.backends || [];
+    const up = b.filter((x) => x.healthy).length;
+    const tps = b.reduce((a, x) => a + (typeof x.tps_now === 'number' ? x.tps_now : 0), 0);
+    const totals = $('totals');
+    totals.replaceChildren(
+      kv_total('in flight', doc.requests_in_flight, doc.requests_in_flight > 0),
+      kv_total('queued', doc.queue_depth, doc.queue_depth > 0),
+      kv_total('backends', up + '/' + b.length, up < b.length),
+      kv_total('tok/s', rate(tps), false),
+      kv_total('clients', doc.clients_active, false),
+      kv_total('bound', doc.bindings, false),
+    );
+    const m = doc.meta || {};
+    const ident = $('identity');
+    ident.replaceChildren(
+      el('b', null, 'v' + (m.version || '?')),
+      el('span', null, (m.build ? ' ' + m.build : '') + (m.tune ? ' tune=' + m.tune : '')),
+      el('span', null, ' · ' + (m.listen || '?')),
+      el('span', null, ' · up ' + age(m.uptime_s)),
+    );
+  }
+  function kv_total(label, value, hot) {
+    const d = document.createElement('div');
+    const dd = el('dd', hot ? 'hot' : null, value === undefined ? '—' : String(value));
+    d.append(el('dt', null, label), dd);
+    return d;
+  }
+
+  function render_backends(doc) {
+    const host = $('backend-rows');
+    const list = doc.backends || [];
+    if (!list.length) { host.replace(el('div', 'empty', 'no backends configured')); return; }
+    const now = clock.now();
+    const frag = document.createDocumentFragment();
+    for (const b of list) {
+      let hist = state.backends.get(b.name);
+      if (!hist) { hist = { ring: [], lastActive: null, lastT: 0 }; state.backends.set(b.name, hist); }
+      if (hist.lastActive !== b.active || now - hist.lastT > 2) {
+        hist.ring.push([now, b.active]);
+        const cutoff = now - WINDOW_S[state.window];
+        while (hist.ring.length > 2 && hist.ring[0][0] < cutoff) hist.ring.shift();
+        hist.lastActive = b.active;
+        hist.lastT = now;
+      }
+
+      const box = el('div', 'backend');
+      const head = el('div', 'backend-head');
+      head.append(el('span', 'backend-name', b.name),
+        el('span', 'backend-state ' + (b.healthy ? 'up' : 'down'), b.healthy ? 'up' : 'DOWN'));
+      const metrics = el('span', 'backend-metrics');
+      metric(metrics, 'slots', (b.active ?? '—') + '/' + (b.slots ?? '—'));
+      if (b.queued) metric(metrics, 'queued', String(b.queued));
+      metric(metrics, 'tok/s', rate(b.tps_now));
+      metric(metrics, 'ewma', rate(b.tok_per_s_ewma));
+      if (b.erase_count) metric(metrics, 'erases', String(b.erase_count));
+      if (b.oldest_lease_age_s > 1) metric(metrics, 'oldest lease', age(b.oldest_lease_age_s));
+      if (!b.healthy && b.down_since > 1) metric(metrics, 'down', age(b.down_since));
+      head.append(metrics);
+      if (b.warm_holder) head.append(el('span', 'backend-url', 'warm ' + b.warm_holder));
+      if (b.last_error) head.append(el('span', 'backend-err', b.last_error));
+      box.append(head);
+
+      const body = el('div', 'backend-body');
+      const bar = el('div', 'slots');
+      const n = Math.max(b.slots || 0, b.active || 0);
+      for (let i = 0; i < Math.min(n, 96); i++) {
+        const cls = !b.healthy ? 'slot down' : i < (b.active || 0) ? 'slot busy' : 'slot';
+        bar.append(el('div', cls));
+      }
+      const spark = document.createElement('canvas');
+      spark.className = 'spark';
+      spark.width = 240; spark.height = 26;
+      draw_spark(spark, hist.ring, b.slots || 1, b.healthy);
+      body.append(bar, spark);
+      box.append(body);
+      frag.append(box);
+    }
+    host.replaceChildren(frag);
+  }
+  function metric(host, label, value) {
+    const s = document.createElement('span');
+    s.append(el('span', null, label + ' '), el('b', null, value));
+    host.append(s);
+  }
+
+  function render_live(doc) {
+    const body = $('live-table').tBodies[0];
+    const list = doc.live || [];
+    $('live-count').textContent = list.length ? list.length + ' request' + (list.length === 1 ? '' : 's') : 'idle';
+    if (!list.length) { body.replaceChildren(rowline(['—', 'nothing in flight'])); return; }
+    const frag = document.createDocumentFragment();
+    for (const r of list) {
+      const a = clock.ageOf(r.t_start);
+      const tr = document.createElement('tr');
+      tr.append(
+        el('td', 'sess', r.session),
+        el('td', null, r.backend),
+        el('td', 'kind', (r.kind || '?') + (r.stream ? '⚡' : '')),
+        el('td', 'age' + (a > 60 ? ' long' : ''), age(a)),
+        eltd_num(r.tokens),
+        el('td', 'num', ratetps(r, a)),
+        eltd_num(bytes(r.req_bytes)),
+      );
+      frag.append(tr);
+    }
+    body.replaceChildren(frag);
+  }
+  function ratetps(r, a) {
+    const t = r.est_tps > 0 ? r.est_tps : (a > 0.5 && r.tokens > 0 ? r.tokens / a : 0);
+    return rate(t);
+  }
+  function eltd_num(v) { return el('td', 'num', v === undefined || v === null ? '—' : String(v)); }
+  function rowline(cells) {
+    const tr = document.createElement('tr');
+    for (const c of cells) tr.append(el('td', 'mono-dim', c));
+    return tr;
+  }
+
+  function render_recent(doc) {
+    const body = $('recent-table').tBodies[0];
+    const list = doc.recent || [];
+    $('recent-n').textContent = String(list.length);
+    if (!list.length) { body.replaceChildren(rowline(['—', 'nothing completed yet'])); return; }
+    const frag = document.createDocumentFragment();
+    for (const r of list.slice(0, 40)) {
+      const ttft = num(r.t_first_token) && num(r.t_start) ? (r.t_first_token - r.t_start) * 1000 : null;
+      const dur = num(r.t_end) && num(r.t_start) ? (r.t_end - r.t_start) * 1000 : null;
+      const flags = [r.client_aborted && 'aborted', r.upstream_failed && 'upstream', r.retried && 'retried']
+        .filter(Boolean).map((f) => el('span', 'flag', f));
+      const tr = document.createElement('tr');
+      const fcell = el('td', null, '');
+      if (flags.length) fcell.append(...flags); else fcell.textContent = '—';
+      tr.append(
+        el('td', 'sess', r.session),
+        el('td', null, r.backend),
+        el('td', 'age', age(clock.ageOf(r.t_end))),
+        el('td', status_class(r.status || 0), String(r.status || '—')),
+        eltd_num(r.sse_events),
+        el('td', 'num', rate(r.tps)),
+        el('td', 'num', ttft === null ? '—' : Math.round(ttft) + 'ms'),
+        el('td', 'num', dur === null ? '—' : age(dur / 1000)),
+        fcell,
+      );
+      frag.append(tr);
+    }
+    body.replaceChildren(frag);
+  }
+  const num = (v) => typeof v === 'number' && isFinite(v) && v > 0;
+
+  function render_bindings(doc) {
+    const body = $('binding-table').tBodies[0];
+    const list = doc.bindings_view || [];
+    if (!list.length) { body.replaceChildren(rowline(['—', 'no sessions bound'])); return; }
+    const frag = document.createDocumentFragment();
+    for (const b of list.slice(0, 40)) {
+      const tr = document.createElement('tr');
+      tr.append(el('td', 'sess', b.session), el('td', null, b.backend),
+        eltd_num(b.depth), el('td', 'age', age(clock.ageOf(b.last_seen))));
+      frag.append(tr);
+    }
+    body.replaceChildren(frag);
+  }
+
+  function render_meta(doc) {
+    const m = doc.meta || {};
+    const kv = $('meta-kv');
+    kv.replaceChildren(
+      row(['schema', String(doc.schema ?? '—')]),
+      row(['listen', m.listen || '—']),
+      row(['uptime', age(m.uptime_s)]),
+      row(['tune', m.tune || '—']),
+      row(['dashboard', m.ui ? 'on' : 'off']),
+      row(['kv polling', m.ui_slots ? 'on · ' + age(m.ui_interval_s) : 'off']),
+      row(['events', 'seq ' + state.seq]),
+      row(['capabilities', (doc.capabilities || []).join(' ') || 'read-only']),
+      row(['perf', doc.perf ? perf_summary(doc.perf) : 'not wired']),
+    );
+  }
+  function perf_summary(p) {
+    // The perf section is observe-only tuning state (llmp-spec §5.3, modules/
+    // perf.md): show whatever headline numbers it carries without assuming a
+    // shape beyond "a bunch of numbers per backend".
+    const parts = [];
+    for (const [k, v] of Object.entries(p)) {
+      if (v === null || typeof v === 'object') continue;
+      parts.push(k + '=' + (typeof v === 'number' ? NUM(v, 2) : String(v)));
+      if (parts.length >= 4) break;
+    }
+    return parts.join(' ') || 'on';
+  }
+
+  function render_events() {
+    const list = $('event-list');
+    $('event-cursor').textContent = String(state.seq);
+    if (!state.events.length) { list.replace(el('li', 'ev-body', 'no events since connect')); return; }
+    const frag = document.createDocumentFragment();
+    for (const e of state.events.slice(0, 200)) frag.append(event_line(e));
+    list.replaceChildren(frag);
+  }
+  function event_line(e) {
+    const sev = e.severity === 'error' || (e.ev === 'backend' && e.healthy === false) || (e.ev === 'done' && e.status >= 500)
+      ? 'ev-error' : e.severity === 'warn' || e.ev === 'timeout' || e.ev === 'alert' || e.client_aborted || e.upstream_failed
+        ? 'ev-warn' : 'ev-info';
+    const li = el('li', sev);
+    li.append(el('span', 'ev-seq', String(e.seq)), el('span', 'ev-kind', e.ev),
+      el('span', 'ev-body', event_text(e)));
+    return li;
+  }
+  function event_text(e) {
+    const a = age(clock.ageOf(e.t));
+    switch (e.ev) {
+      case 'backend': return e.name + (e.healthy ? ' healthy' : ' DOWN' + (e.detail ? ' — ' + e.detail : '')) + ' · ' + a;
+      case 'start': return e.session + ' → ' + e.backend + ' ' + e.kind + (e.stream ? ' stream' : '') + ' · ' + bytes(e.req_bytes) + ' · ' + a;
+      case 'progress': return e.session + ' ' + e.tokens + ' tok on ' + e.backend + ' · ' + a;
+      case 'done': return e.session + ' ' + e.status + ' ' + e.tokens + 'tok ' + rate(e.tps) + 'tok/s ' +
+        Math.round(e.dur_ms) + 'ms ttft ' + Math.round(e.ttft_ms) + 'ms' +
+        (e.client_aborted ? ' ABORTED' : '') + (e.upstream_failed ? ' UPSTREAM' : '') +
+        (e.retried ? ' RETRIED' : '') + ' · ' + a;
+      case 'queue': return (e.backend || 'global') + ' queue ' + e.depth + ' · ' + a;
+      case 'timeout': return e.session + ' waited ' + Math.round(e.waited_ms) + 'ms on ' + e.backend + ' · ' + a;
+      case 'alert': return e.code + ' [' + e.severity + '] ' + e.detail + ' · ' + a;
+      case 'bind': return e.session + ' → ' + e.backend + ' (' + e.reason + ') · ' + a;
+      case 'evict': return e.session + ' evicted ' + e.backend + ' (' + e.reason + ') · ' + a;
+      default: return JSON.stringify(e) + ' · ' + a;
+    }
+  }
+
+  // ----------------------------------------------------------------- draw --
+  // getComputedStyle hands back a custom property WITH its original leading
+  // whitespace (" #4aa3ff"), which canvas treats as an invalid colour and an
+  // invalid font shorthand — the picture then silently fails to paint instead of
+  // erroring. Everything that touches a 2D context reads the palette through
+  // this.
+  const cssvar = (name) => getComputedStyle(document.body).getPropertyValue(name).trim();
+  function draw_spark(canvas, pts, max, healthy) {
+    const g = canvas.getContext('2d');
+    if (!g || !canvas.clientWidth) return;  // 0 width: nothing to draw into
+    const w = canvas.width, h = canvas.height;
+    g.clearRect(0, 0, w, h);
+    if (pts.length < 2) return;
+    const line = cssvar(healthy ? '--busy' : '--err');
+    const t1 = pts[0][0], t2 = Math.max(clock.now(), t1 + 1);
+    const sx = (t) => ((t - t1) / (t2 - t1)) * w;
+    const sy = (v) => h - 1 - (Math.min(v, max) / Math.max(max, 1)) * (h - 3);
+    g.beginPath();
+    g.moveTo(sx(pts[0][0]), h);
+    for (const [t, v] of pts) g.lineTo(sx(t), sy(v));
+    g.lineTo(sx(pts[pts.length - 1][0]), h);
+    g.closePath();
+    g.fillStyle = line + '44';
+    g.fill();
+    g.beginPath();
+    pts.forEach(([t, v], i) => (i ? g.lineTo(sx(t), sy(v)) : g.moveTo(sx(t), sy(v))));
+    g.strokeStyle = line;
+    g.lineWidth = 1.5;
+    g.stroke();
+  }
+
+  function draw_graph(canvas, ring, opts) {
+    const g = canvas.getContext('2d');
+    if (!g || !canvas.clientWidth) return;  // hidden panel: skip the work
+    const w = canvas.width, h = canvas.height;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(canvas.clientWidth * dpr)) {
+      canvas.width = Math.round(canvas.clientWidth * dpr);
+      canvas.height = Math.round(110 * dpr);
+    }
+    const W = canvas.width, H = canvas.height;
+    g.clearRect(0, 0, W, H);
+    g.strokeStyle = cssvar('--grid');
+    g.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {  // the dim four-row grid, btop-style
+      const y = Math.round((H / 4) * i) + 0.5;
+      g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke();
+    }
+    const pts = ring.pts;
+    if (pts.length < 2) {
+      g.fillStyle = cssvar('--fg-faint');
+      g.font = (11 * dpr) + 'px ' + cssvar('--mono');
+      g.fillText(opts.label + ' — collecting', 6 * dpr, 14 * dpr);
+      $(opts.maxEl).textContent = '';
+      return;
+    }
+    const peak = pts.reduce((a, p) => Math.max(a, p[1]), 0);
+    const max = Math.max(peak, opts.floor || 1) * 1.15;
+    const t2 = Math.max(clock.now(), pts[0][0] + 1);
+    const t1 = t2 - WINDOW_S[state.window];
+    const sx = (t) => ((Math.max(t, t1) - t1) / (t2 - t1)) * W;
+    const sy = (v) => H - 2 - (Math.min(v, max) / max) * (H - 6);
+    g.beginPath();
+    g.moveTo(sx(pts[0][0]), H);
+    for (const [t, v] of pts) g.lineTo(sx(t), sy(v));
+    g.lineTo(sx(pts[pts.length - 1][0]), H);
+    g.closePath();
+    g.fillStyle = opts.fill;
+    g.fill();
+    g.beginPath();
+    pts.forEach(([t, v], i) => (i ? g.lineTo(sx(t), sy(v)) : g.moveTo(sx(t), sy(v))));
+    g.strokeStyle = opts.stroke;
+    g.lineWidth = 1.5 * dpr;
+    g.stroke();
+    g.fillStyle = cssvar('--fg-dim');
+    g.font = (11 * dpr) + 'px ' + cssvar('--mono');
+    g.fillText(opts.label + ' ' + rate(pts[pts.length - 1][1]), 6 * dpr, 13 * dpr);
+    $(opts.maxEl).textContent = 'peak ' + rate(peak) + ' · window ' + age(WINDOW_S[state.window]);
+  }
+
+  function draw_all() {
+    const busy = cssvar('--busy');
+    const ok = cssvar('--ok');
+    draw_graph($('graph-active'), load_ring, {
+      label: 'in flight', stroke: busy, fill: busy + '33',
+      maxEl: 'graph-active-max', floor: 1,
+    });
+    draw_graph($('graph-rate'), rate_ring, {
+      label: 'tok/s', stroke: ok, fill: ok + '33',
+      maxEl: 'graph-rate-max', floor: 10,
+    });
+  }
+
+  // ---------------------------------------------------------------- merge --
+  // A full snapshot replaces the document; a tick replaces only the volatile
+  // sections (backends/totals/live), which is exactly the split the server
+  // makes between its snapshot and tick frames.
+  function apply(doc, kind) {
+    clock.sync(doc);
+    if (kind === 'snapshot') {
+      state.doc = doc;
+    } else if (state.doc) {
+      const d = state.doc;
+      d.t = doc.t; d.wall_t = doc.wall_t;
+      d.backends = doc.backends; d.live = doc.live;
+      for (const k of ['bindings', 'queue_depth', 'requests_in_flight', 'clients_active', 'queued_oldest_age_s'])
+        d[k] = doc[k];
+    } else {
+      state.doc = doc;
+    }
+    sample(state.doc);
+    render_all(state.doc);
+  }
+
+  function sample(doc) {
+    const t = clock.now();
+    load_ring.push(t, doc.requests_in_flight || 0);
+    const tps = (doc.backends || []).reduce((a, b) => a + (b.tps_now || 0), 0);
+    rate_ring.push(t, tps);
+  }
+
+  function render_all(doc) {
+    render_header(doc);
+    render_backends(doc);
+    render_live(doc);
+    if (doc.recent) render_recent(doc);
+    if (doc.bindings_view) render_bindings(doc);
+    if (doc.meta) render_meta(doc);
+    render_events();
+    if (!document.body.classList.contains('no-graphs')) draw_all();
+    const conn = $('conn');
+    conn.className = 'conn ' + (state.via === null ? 'stale' : 'live');
+    conn.textContent = state.via === 'stream' ? 'stream' : state.via === 'poll' ? 'polling' : 'connecting';
+    $('clock').textContent = new Date().toLocaleTimeString();
+  }
+
+  // ------------------------------------------------------------------ feed --
+  // SSE over fetch rather than EventSource: EventSource cannot send a header,
+  // and the read token must not appear in a URL where it would end up in a
+  // server log line or browser history. The wire format is still plain SSE, so
+  // `curl -N localhost:8108/stats/stream` works unchanged.
+  async function stream() {
+    const ctrl = new AbortController();
+    state.stop = ctrl;
+    const headers = Object.assign({ Accept: 'text/event-stream' }, AUTH);
+    if (state.seq) headers['Last-Event-ID'] = String(state.seq);
+    let res;
+    try {
+      res = await fetch('/stats/stream', { headers: headers, signal: ctrl.signal, cache: 'no-store' });
+    } catch (e) {
+      if (!ctrl.signal.aborted) fallback('stream connect failed: ' + e.message);
+      return;
+    }
+    if (!res.ok || !res.body) { fallback('stream ' + res.status); return; }
+    state.via = 'stream';
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        buf += dec.decode(r.value, { stream: true });
+        let cut;
+        while ((cut = buf.indexOf('\n\n')) >= 0) {   // frames are \n\n separated
+          const frame = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          handle_frame(frame);
+        }
+        if (buf.length > 1 << 20) buf = '';          // absurd: resync, never grow
+      }
+    } catch (e) {
+      if (!ctrl.signal.aborted) { fallback('stream ended: ' + e.message); return; }
+      return;
+    }
+    if (!ctrl.signal.aborted) { note('stream closed by server'); reconnect(); }
+  }
+
+  function handle_frame(frame) {
+    state.lastFrame = Date.now();
+    let kind = 'message', id = 0, data = '';
+    for (let line of frame.split('\n')) {
+      if (line.endsWith('\r')) line = line.slice(0, -1);   // CRLF intermediary
+      if (line.startsWith('event:')) kind = line.slice(6).trim();
+      else if (line.startsWith('id:')) id = Number(line.slice(3).trim()) || 0;
+      else if (line.startsWith('data:')) data += line.slice(5).replace(/^ /, '');
+      // ':' lines are the keepalive comments — nothing to do.
+    }
+    if (!data) return;
+    let doc;
+    try { doc = JSON.parse(data); } catch (e) { return; }
+    if (kind === 'event') {
+      if (id) state.seq = id;
+      state.events.unshift(doc);
+      if (state.events.length > 400) state.events.length = 400;
+      render_events();
+      return;
+    }
+    if (kind === 'snapshot' && doc.events) {
+      // The catch-up ring: a fresh baseline replaces the log. A gap in it (the
+      // first seq is not cursor+1) means the ring wrapped under us — the
+      // snapshot IS the re-baseline, so nothing else is needed.
+      state.events = doc.events.slice().reverse();
+      for (const e of doc.events) if (e.seq > state.seq) state.seq = e.seq;
+    }
+    apply(doc, kind);
+  }
+
+  let timer = null;
+  function reconnect(delay) {
+    // The stream announced `retry: 1000`; matching it (instead of 0) keeps a
+    // server that is restarting from being hammered by the tab.
+    if (delay === undefined) delay = 1000;
+    clearTimeout(timer);
+    if (state.stop) { state.stop.abort(); state.stop = null; }
+    timer = setTimeout(() => { if (!state.paused) stream(); }, delay);
+  }
+  function fallback(why) {
+    note(why + ' — falling back to polling');
+    state.via = 'poll';
+    clearTimeout(timer);
+    poll();
+  }
+  function note(msg) {
+    const conn = $('conn');
+    conn.className = 'conn stale';
+    conn.textContent = msg;
+  }
+
+  // Polling is the fallback path: an llmp built with --no-ui has no stream (and
+  // the same fetch is what a snapshot on a flaky network degrades to).
+  async function poll() {
+    clearTimeout(timer);
+    if (state.paused) return;
+    let doc = null;
+    try {
+      const res = await fetch('/stats?since=' + state.seq, { headers: AUTH, cache: 'no-store' });
+      if (res.ok) doc = await res.json();
+      else note('poll ' + res.status);
+    } catch (e) { note('poll failed'); }
+    if (doc) {
+      if (doc.events && doc.events.length) {
+        for (const e of doc.events) if (e.seq > state.seq) state.seq = e.seq;
+        if (state.events.length === 0) state.events = doc.events.slice().reverse();
+        else for (const e of doc.events.slice().reverse()) {
+          state.events.unshift(e);
+          if (state.events.length > 400) state.events.length = 400;
+        }
+      }
+      state.via = 'poll';
+      apply(doc, 'snapshot');
+    }
+    timer = setTimeout(poll, 2000);
+  }
+
+  // ------------------------------------------------------------- keyboard --
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === 'p') {
+      state.paused = !state.paused;
+      $('paused').hidden = !state.paused;
+      if (state.paused) {
+        clearTimeout(timer);
+        if (state.stop) state.stop.abort();
+        state.stop = null;
+        const conn = $('conn'); conn.className = 'conn stale'; conn.textContent = 'paused';
+      } else reconnect(0);
+    } else if (k === 'g') {
+      document.body.classList.toggle('no-graphs');
+    } else if (k === 'e') {
+      state.events = []; render_events();
+    } else if (k === '?') {
+      $('help').hidden = !$('help').hidden;
+    } else if (k >= '1' && k <= '4') {
+      state.window = Number(k) - 1;
+      load_ring.pts = []; rate_ring.pts = [];
+      for (const v of state.backends.values()) v.ring = [];
+      if (state.doc) render_all(state.doc);
+    }
+  });
+
+  // A hidden tab holding a stream pins one llmp worker for nothing; drop it and
+  // re-baseline on return (Last-Event-ID keeps the events, the snapshot the
+  // state, so a long absence costs nothing but a frame).
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(timer);
+      if (state.stop) { state.stop.abort(); state.stop = null; }
+    } else if (!state.paused) reconnect(0);
+  });
+  window.addEventListener('resize', () => { if (state.doc) draw_all(); });
+
+  // The honest-stale watchdog. A TCP connection can die quietly (laptop slept,
+  // NAT dropped), and then nothing arrives and nothing errors: the frames stop,
+  // the numbers freeze, and a monitoring page that keeps looking healthy is
+  // worse than one that admits it stopped seeing. The server pings every 5 s, so
+  // 15 s of silence means the channel is gone — say so, and rebuild it.
+  setInterval(() => {
+    if (state.paused || state.via !== 'stream') return;
+    if (Date.now() - state.lastFrame < 15000) return;
+    note('no data for 15s — reconnecting');
+    reconnect(0);
+  }, 3000);
+
+  stream();
+})();

@@ -305,4 +305,10 @@ std::vector<StatusModel::IndexedEvent> StatusModel::events_since(uint64_t seq) c
   return out;
 }
 
+uint64_t StatusModel::events_newest() const {
+  std::lock_guard<std::mutex> g(impl_.mtx);
+  HeldGuard held;
+  return impl_.seq_next - 1;
+}
+
 }  // namespace llmp::status

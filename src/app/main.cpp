@@ -42,6 +42,7 @@
 #include <llmp/status/viewthread.hpp>
 #include <llmp/util/argparse.hpp>
 #include <llmp/util/log.hpp>
+#include <llmp/util/random.hpp>
 #include <llmp/util/options.hpp>
 #include <llmp/util/signal.hpp>
 #include <llmp/util/time.hpp>
@@ -630,6 +631,22 @@ int main(int argc, char** argv) {
 
   util::log_init(opts.log_level, opts.log_file, opts.log_json);
   util::install_signal_handlers();
+
+  // ---- v0.3 dashboard read credential ----
+  // Minted only when there IS a secret to keep out of a browser: with no API
+  // key configured the read lane is open anyway (`curl :8108/stats` has been
+  // unauthenticated since v0.1), and printing a secret nobody needs is its own
+  // exposure. --ui-token / $LLMP_UI_TOKEN wins; validate() bounded the length
+  // and argparse bounded the charset to what survives a <meta> and a Bearer
+  // header untouched.
+  if (opts.ui && opts.ui_token.empty() && !opts.api_keys.empty())
+    opts.ui_token = util::random_hex(16);
+  if (!opts.ui_token.empty()) {
+    // Once, at Info, because it is the only place the minted value exists and
+    // the operator needs it to reach /stats from anything but the page.
+    util::log(util::LogLevel::Info, kModule,
+              "dashboard token (read-only: /stats, /stats/stream) " + opts.ui_token);
+  }
 
   // ---- §8 fd budget: raise RLIMIT_NOFILE, shrink --max-clients if short ----
   const FdBudget fd = setup_fd_budget(opts);

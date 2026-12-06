@@ -1,0 +1,107 @@
+<!doctype html>
+<!-- llmp dashboard — one HTML file, one stylesheet, one script, no build step.
+     Served by llmp itself from bytes embedded at build time
+     (src/ui/* → cmake/embed_assets.cmake). Nothing here is fetched from a third
+     party, so CSP can be default-deny: script-src 'self'; style-src 'self'. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="llmp-ui-token" content="__LLMP_UI_TOKEN__">
+<title>llmp</title>
+<link rel="stylesheet" href="/ui/app.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+
+<header id="top">
+  <div class="brand">llmp</div>
+  <div class="identity" id="identity">connecting…</div>
+  <dl class="totals" id="totals"></dl>
+  <div class="status">
+    <span id="conn" class="conn">…</span>
+    <span id="clock" class="clock"></span>
+  </div>
+</header>
+
+<main>
+  <section id="backends" class="panel">
+    <h2>backends <span class="hint">slot bars: <b class="ok">▮</b> idle
+      <b class="busy">▮</b> busy <b class="err">▮</b> down</span></h2>
+    <div id="backend-rows"></div>
+  </section>
+
+  <section id="graphs" class="panel">
+    <h2>load <span class="hint">g toggles · 1/2/3/4 window</span></h2>
+    <div class="graph-pair">
+      <div class="graph">
+        <canvas id="graph-active" width="800" height="110"></canvas>
+        <div class="graph-label">in flight · <span id="graph-active-max"></span></div>
+      </div>
+      <div class="graph">
+        <canvas id="graph-rate" width="800" height="110"></canvas>
+        <div class="graph-label">tok/s across fleet · <span id="graph-rate-max"></span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="live" class="panel">
+    <h2>in flight <span class="hint" id="live-count"></span></h2>
+    <table class="grid" id="live-table">
+      <thead><tr>
+        <th>session</th><th>backend</th><th>kind</th><th>age</th>
+        <th class="num">tok</th><th class="num">tok/s</th><th class="num">req</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="recent" class="panel">
+    <h2>completed <span class="hint">last <span id="recent-n">0</span></span></h2>
+    <table class="grid" id="recent-table">
+      <thead><tr>
+        <th>session</th><th>backend</th><th>age</th><th>code</th>
+        <th class="num">tok</th><th class="num">tok/s</th><th class="num">ttft</th>
+        <th class="num">dur</th><th>flags</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="events" class="panel">
+    <h2>events <span class="hint">e clears · cursor <span id="event-cursor">0</span></span></h2>
+    <ul id="event-list" class="events"></ul>
+  </section>
+
+  <section id="affinity" class="panel">
+    <h2>affinity <span class="hint">sessions bound to a warm KV slot</span></h2>
+    <table class="grid" id="binding-table">
+      <thead><tr>
+        <th>session</th><th>backend</th><th class="num">depth</th><th>seen</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="meta" class="panel">
+    <h2>server</h2>
+    <dl class="kv" id="meta-kv"></dl>
+  </section>
+</main>
+
+<footer>
+  <span class="keys">
+    <b>p</b> pause · <b>g</b> graphs · <b>e</b> clear events ·
+    <b>1–4</b> window · <b>?</b> help
+  </span>
+  <span id="help" class="help" hidden>
+    llmp dashboard · data from <code>GET /stats</code> + <code>GET /stats/stream</code>
+    (SSE) · this page and its two assets come from the llmp binary · no third-party
+    script, no cookies, nothing leaves this origin.
+  </span>
+  <span id="paused" class="paused" hidden>PAUSED</span>
+</footer>
+
+<script src="/ui/app.js"></script>
+</body>
+</html>

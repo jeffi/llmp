@@ -11,11 +11,14 @@
 #include <llmp/http/server.hpp>
 #include <llmp/json/json.hpp>
 #include <llmp/llamacpp/adapter.hpp>
+#include <llmp/proxy/ui.hpp>  // StreamSlots member (ui.hpp never includes this)
 #include <llmp/status/model.hpp>
 #include <llmp/status/view.hpp>
 #include <llmp/util/options.hpp>
 
 namespace llmp::perf { class PerfModel; }  // fwd: Deps carries it by pointer
+
+namespace llmp::proxy::ui { class StreamSlots; }  // fwd: Deps carries it by pointer
 
 namespace llmp::proxy {
 
@@ -47,11 +50,23 @@ class Pipeline {
   // Every emit goes here: StatusModel always, plus the tap when wired. The
   // vector is built ONCE in the ctor — the hot path allocates nothing.
   status::FanoutSink bus_;
+  // Live SSE streams, capped by --ui-max-streams. A member (not Deps state)
+  // because it is per-server by nature: exactly one Pipeline is handling every
+  // request for the life of the process, so the counter needs no wiring and a
+  // test harness cannot forget to give it one.
+  ui::StreamSlots streams_;
 };
 
 // Extracted pieces exposed for unit testing:
 struct Classified {                 // step 2–3 of the lifecycle
-  enum class Kind { ChatCompletions, Completions, Models, Health, Stats, Unknown };
+  enum class Kind {
+    ChatCompletions, Completions,   // the proxy lanes
+    Models, Health, Stats,          // served locally, JSON
+    StatsStream,                    // GET /stats/stream (SSE, v0.3)
+    Ui,                             // GET /ui + the embedded assets (v0.3)
+    Index,                          // GET / → redirect to /ui (v0.3)
+    Unknown
+  };
   Kind kind; bool wants_stream;     // body.stream == true — honored for BOTH
                                     // chat and completions (same relay path);
                                     // false for non-proxyable kinds
