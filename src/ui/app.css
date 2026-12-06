@@ -125,6 +125,52 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .slot.down { background: color-mix(in srgb, var(--err) 55%, var(--bg-raise)); }
 .spark { flex: 1 1 160px; height: 26px; min-width: 80px; display: block; }
 
+/* ------------------------------------------------------- KV slot detail -- */
+/* One column per KV slot, filled by how much context it HOLDS. A slot can be
+   idle and still carry a full session's cache, which is the whole reason this
+   strip exists next to the busy/idle bar above it. Columns are capped rather
+   than stretched: with -np 2 four cells should not span the page, and with
+   -np 32 they still read. */
+.kvbox { margin-top: 8px; }
+.kv-strip { display: flex; gap: 5px; align-items: flex-start; flex-wrap: wrap; }
+.kv { flex: 0 1 74px; min-width: 44px; max-width: 96px; }
+.kv-head {
+  display: flex; gap: 4px; align-items: baseline;
+  font-size: 9px; line-height: 1.2; color: var(--fg-faint);
+  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden;
+}
+.kv-id { color: var(--fg-dim); }
+.kv-state.busy { color: var(--busy); }
+.kv-state.idle { color: var(--fg-faint); }
+.kv-state.paused, .kv-state.other { color: var(--warn); }
+.kv-bar {
+  position: relative; height: 18px; margin-top: 1px;
+  border-radius: 1px; overflow: hidden;
+  background: var(--bg-raise); border: 1px solid var(--grid);
+}
+.kv-ctx { position: absolute; inset: 0; background: color-mix(in srgb, var(--idle) 30%, transparent); }
+.kv-cache {
+  position: absolute; left: 0; top: 0; bottom: 0; min-width: 3px;
+  background: var(--idle);
+}
+/* A warm slot is the thing worth seeing, so a nonzero cache is never drawn as
+   an invisible sliver. */
+.kv.busy .kv-cache { background: var(--busy); }
+.kv.paused .kv-cache { background: color-mix(in srgb, var(--warn) 70%, var(--bg-raise)); }
+.kv-unknown {
+  position: absolute; inset: 0;
+  background: repeating-linear-gradient(135deg, var(--grid) 0 2px, transparent 2px 5px);
+}
+.kv-num {
+  font-size: 9px; line-height: 1.2; color: var(--fg-dim); text-align: right;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.kv-of { color: var(--fg-faint); }
+.kv-foot { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-dim); margin-top: 5px; }
+.kv-foot b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
+.kv-none { font-size: 11px; color: var(--fg-faint); }
+.kv-none.unavailable { color: var(--warn); }
+
 /* --------------------------------------------------------------- graphs -- */
 .graph-pair { display: grid; grid-template-columns: 1fr; gap: 8px; }
 @media (min-width: 1100px) { .graph-pair { grid-template-columns: 1fr 1fr; } }

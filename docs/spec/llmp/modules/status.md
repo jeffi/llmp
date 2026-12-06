@@ -300,10 +300,15 @@ flow-controlled terminals) must never stall request workers or the ticker.
   whole-document golden, so the **v0.3 envelope is pinned too**: `schema`, `t` and
   `wall_t` rendered from the injected time (never a clock read), `meta` from the
   caller's `StatsMeta`, `live`, `events[]` with their delivery `seq`, and an empty
-  `capabilities` — plus the `?view=core` document, whose golden asserts the
-  volatile sections are present and the ones that do not move are ABSENT.
-  `render_event`'s entry is golden-compared against the same record inside
-  `events[]`, which is what keeps the two envelopes from drifting.
+  `capabilities` — plus the **KV detail trio**: `slots_state` rendered on EVERY
+  backend (including one that is merely `off`, because "polling is disabled" is
+  information, not an absence), `slots_age_s` at `-1` when no read is datable,
+  and `slots_detail` present only when rows exist and carrying the `-1`
+  "backend did not say" `n_cache` sentinel as a number. Plus the `?view=core`
+  document, whose golden asserts the volatile sections are present and the ones
+  that do not move are ABSENT. `render_event`'s entry is golden-compared against
+  the same record inside `events[]`, which is what keeps the two envelopes from
+  drifting.
 
 ## 6. Agent Brief
 

@@ -178,6 +178,11 @@
       draw_spark(spark, hist.ring, b.slots || 1, b.healthy);
       body.append(bar, spark);
       box.append(body);
+      // The KV detail (--ui-slots): what each slot is actually HOLDING, which
+      // "3/8 busy" cannot say. A polled value, so it carries its age, and it
+      // says why when there is nothing to show instead of leaving a blank the
+      // operator has to interpret.
+      box.append(kv_panel(b));
       frag.append(box);
     }
     host.replaceChildren(frag);
@@ -186,6 +191,83 @@
     const s = document.createElement('span');
     s.append(el('span', null, label + ' '), el('b', null, value));
     host.append(s);
+  }
+
+  // ---- KV slot detail (--ui-slots) -----------------------------------------
+  // A slot's own words: n_cache/n_ctx is how much of someone's context is
+  // resident, which is the thing "3/8 busy" cannot say and the thing that makes
+  // a warm session worth keeping bound.
+  const KV_STATE = {
+    processing: 'busy', idle: 'idle', paused: 'paused', active: 'busy',
+  };
+  // One column per slot: id + state, the bar, then the token count. Columns are
+  // equal width on purpose — a capacity-scaled strip would make the bars
+  // impossible to compare, and the capacity is printed right there.
+  function kv_slot(s) {
+    const cls = KV_STATE[s.state] || 'other';
+    const wrap = el('div', 'kv ' + cls);
+    const head = el('div', 'kv-head');
+    head.append(el('span', 'kv-id', '#' + s.id), el('span', 'kv-state ' + cls, cls));
+    wrap.append(head);
+    const bar = el('div', 'kv-bar');
+    if (s.n_ctx > 0) {
+      // Capacity first, then the resident cache on top: a slot can be idle and
+      // still hold a full context, and that is exactly the difference the panel
+      // exists to show.
+      bar.append(el('div', 'kv-ctx'));
+      if (s.n_cache > 0) {
+        const f = el('div', 'kv-cache');
+        f.style.width = Math.min(100, 100 * s.n_cache / s.n_ctx) + '%';
+        bar.append(f);
+      }
+    } else {
+      bar.append(el('div', 'kv-unknown'));  // the backend said nothing about size
+    }
+    wrap.append(bar);
+    // Tokens, not percent: "38%" of what is the question an operator actually
+    // asks, so the capacity sits beside the amount instead of in a tooltip.
+    const num = el('div', 'kv-num');
+    num.append(el('span', null, s.n_cache >= 0 ? kfmt(s.n_cache) : '?'),
+               el('span', 'kv-of', s.n_ctx ? '/' + kfmt(s.n_ctx) : ''));
+    wrap.append(num);
+    wrap.title = 'slot #' + s.id + ' ' + s.state +
+      (s.n_cache >= 0 ? ' · n_cache ' + s.n_cache : ' · n_cache unknown') +
+      (s.n_ctx ? ' · n_ctx ' + s.n_ctx : '') +
+      (s.n_prompt ? ' · n_prompt ' + s.n_prompt : '') +
+      (s.n_predict > 0 ? ' · n_predict ' + s.n_predict : '') +
+      (s.cache_prompt ? ' · prompt cached' : '');
+    return wrap;
+  }
+  function kfmt(n) { return n >= 1000000 ? (n / 1000000).toFixed(1) + 'M'
+    : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
+
+  function kv_panel(b) {
+    const host = el('div', 'kvbox');
+    const st = b.slots_state || 'off';
+    if (st !== 'ok') {
+      // Every non-ok state explains itself in the operator's terms, because the
+      // three reasons for an empty panel are unrelated problems and a blank box
+      // cannot tell them apart.
+      const why = st === 'off' ? 'KV polling off (--no-ui-slots)'
+        : st === 'unsupported' ? 'backend has no /slots endpoint'
+        : st === 'unavailable' ? 'KV read failed' + (b.slots_note ? ' — ' + b.slots_note : '')
+        : 'waiting for first KV poll';
+      host.append(el('div', 'kv-none ' + st, why));
+      return host;
+    }
+    const rows = b.slots_detail || [];
+    if (!rows.length) { host.append(el('div', 'kv-none', 'backend reports no slots')); return host; }
+    const strip = el('div', 'kv-strip');
+    for (const s of rows) strip.append(kv_slot(s));
+    host.append(strip);
+    const foot = el('div', 'kv-foot');
+    const held = rows.reduce((a, r) => a + Math.max(r.n_cache || 0, 0), 0);
+    const cap = rows.reduce((a, r) => a + (r.n_ctx || 0), 0);
+    metric(foot, 'cache', held + ' tok');
+    if (cap) metric(foot, 'of', cap + ' tok');
+    if (b.slots_age_s >= 0) metric(foot, 'read', age(b.slots_age_s) + ' ago');
+    host.append(foot);
+    return host;
   }
 
   function render_live(doc) {

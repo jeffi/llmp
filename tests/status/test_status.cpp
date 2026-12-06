@@ -605,6 +605,16 @@ TEST(test_render_stats) {
     j.warm_holder = "pA1b2C3dX";
     j.erase_count = 7;
     j.oldest_lease_age_s = 0.0;
+    // KV detail on ONE backend, off on the other: the golden then pins both the
+    // row shape and the explanation-only shape, and the -1 sentinel that means
+    // "the backend did not report n_cache" (a full cache and an unreported one
+    // must not render the same).
+    j.slots_state = "ok";
+    j.slots_age_s = 0.4;
+    j.slots_detail.push_back(StatusModel::SlotSnap{
+        0, "processing", 4096, 512, 900, 128, true});
+    j.slots_detail.push_back(
+        StatusModel::SlotSnap{1, "idle", 4096, 0, -1, 0, false});
     s.backends.push_back(j);
     StatusModel::BackendSnap t{};
     t.name = "taddy-2";
@@ -649,11 +659,17 @@ TEST(test_render_stats) {
       "\"url\":\"http://127.0.0.1:18001\",\"slots\":2,\"active\":0,\"queued\":1,"
       "\"healthy\":true,\"warm_holder\":\"pA1b2C3dX\",\"last_error\":\"\","
       "\"down_since\":0,\"tps_now\":0,\"tok_per_s_ewma\":25,\"erase_count\":7,"
-      "\"oldest_lease_age_s\":0},{\"name\":\"taddy-2\","
+      "\"oldest_lease_age_s\":0,\"slots_state\":\"ok\",\"slots_age_s\":0.4,"
+      "\"slots_note\":\"\",\"slots_detail\":[{\"id\":0,\"state\":\"processing\","
+      "\"n_ctx\":4096,\"n_prompt\":512,\"n_cache\":900,\"n_predict\":128,"
+      "\"cache_prompt\":true},{\"id\":1,\"state\":\"idle\",\"n_ctx\":4096,"
+      "\"n_prompt\":0,\"n_cache\":-1,\"n_predict\":0,\"cache_prompt\":false}]},"
+      "{\"name\":\"taddy-2\","
       "\"url\":\"http://127.0.0.1:18002\",\"slots\":1,\"active\":0,\"queued\":0,"
       "\"healthy\":false,\"warm_holder\":\"\",\"last_error\":\"connect refused\","
       "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"erase_count\":0,"
-      "\"oldest_lease_age_s\":0}],\"bindings\":1,\"queue_depth\":3,"
+      "\"oldest_lease_age_s\":0,\"slots_state\":\"off\",\"slots_age_s\":-1,"
+      "\"slots_note\":\"\"}],\"bindings\":1,\"queue_depth\":3,"
       "\"requests_in_flight\":1,\"clients_active\":4,"
       "\"queued_oldest_age_s\":2.5,\"live\":[{\"session\":\"pFeedBeef9\","
       "\"backend\":\"jaguar\",\"kind\":\"chat\",\"stream\":true,\"t_start\":TIME,"

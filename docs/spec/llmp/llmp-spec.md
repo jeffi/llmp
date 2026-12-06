@@ -503,6 +503,17 @@ did, in the same positions):**
 | `live` | the requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` = most recent progress event, so a stalled stream shows as age-without-tokens; same shape as the console's live column, `status::StatusModel::Snapshot::live`). |
 | `events` | the catch-up ring (§5.4 `IndexedEvent`): `{seq, t, ev, …}` newest last. Present only when the reader asks (`?since=<seq>`), or on the stream's snapshot frame. `seq` is a monotonic delivery number, per process — a reader that sees a gap must re-baseline from a fresh document instead of trusting a diff. |
 | `capabilities` | the list of *mutations* this build accepts. **Empty in v0.3**, and the whole point of publishing it: a future admin UI reads the list instead of guessing, and the read-only lane has nothing to be cautious about because there is nothing to do. |
+| `backends[].slots_state` | why the per-slot KV panel is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported` \| `off`. **Always a string, in every build** — including one that never polls — because an absent field makes an operator guess between "idle fleet", "old llama-server" and "flag is off", and those are three different problems. |
+| `backends[].slots_age_s` | age of the last *good* `/slots` read, in `t` units; `-1` when there is none to date (never polled, no endpoint, or nothing read yet). A polled value is only ever true of its own instant, so the age is part of the value rather than a footnote. |
+| `backends[].slots_note` | the failure or reason, verbatim from the poller (`slots endpoint disabled (HTTP 501)`, `ConnectRefused`, …); empty when `slots_state == "ok"`. |
+| `backends[].slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`. Present only when there are rows. `n_cache == -1` is the adapter's "the backend did not say" sentinel and is rendered as a NUMBER on purpose: an unreported cache and an empty cache must not draw the same bar. |
+
+KV detail comes from `GET /slots` on the backend, polled at
+`--ui-slots-interval` by the health-poller thread (modules/llamacpp.md §3), and
+reaches the document through the C18 gauge pull — never through a fetch on the
+read path, so a wedged backend can make the panel stale but never make `/stats`
+slow. A `501` is latched per backend: no slot endpoint is a fact about the build,
+so it is asked once, ever.
 
 Query parameters, both optional and both **ignored rather than rejected** (an
 unknown `?view=` value yields the full document, never a 400 — `/stats` is a
@@ -1125,14 +1136,20 @@ States: **Unknown** (startup, before first probe), **Healthy**, **Unhealthy**.
 ## 9. CLI Surface (complete v1)
 
 ```
-llmp [options]
+usage: llmp [options]
 
 All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
 
+Secrets / environment: the API key can come from $LLMP_API_KEY instead of the
+command line — a key passed as a flag is visible to any local user via `ps`.
+Precedence: defaults < environment < flags (both $LLMP_API_KEY and --api-key
+add to the accepted-key set; neither set = open proxy). More options may adopt
+the LLMP_<FLAG> environment form later.
+
 Backends (at least one required):
   --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
-      URL: http://host[:port][/prefix]  (omitted port → 80; commas inside URLs
-      must be %-encoded; see §8 grammar)
+      URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
+      must be %-encoded)
       example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
 Server:
@@ -1152,16 +1169,12 @@ Routing / affinity:
   --prefix-block N                default 1024 bytes
   --warm-penalty F                default 0.25
   --no-warm-penalty
-  --retries N                     default 2 total attempts (≥ 1)
+  --retries N                     default 2 total attempts (>= 1)
 
 llama.cpp integration:
   --health-interval SEC           default 15 (poll Healthy backends); 0 disables
   --offline-probe-interval SEC    default 60 (re-probe Unhealthy backends)
-  --probe-timeout SEC             default 5; bounds the ENTIRE probe transaction
-                                  (connect + head + body) per probe, per
-                                  backend, on a dedicated non-pooled
-                                  connection — NOT the request-path read
-                                  timeout (§8, llamacpp §2)
+  --probe-timeout SEC             default 5 (entire probe transaction)
   --idle-conn-reap SEC            default 120
   --connect-timeout SEC           default 5 (DNS included)
   --erase-on-evict                default off
@@ -1171,14 +1184,37 @@ Limits / logging / status:
   --max-body-bytes N              default 64MiB
   --log-level error|warn|info|debug|trace     default info
   --log-file PATH                 default stderr; append mode; NO rotation
-                                  (external tooling assumed, §2)
   --log-json                      stderr becomes the JSONL event stream
-                                  (replaces human console lines; --log-file
-                                  logging continues per --log-level)
-  --status-interval SEC           default 10; periodic console status line;
-                                  0 disables
+  --status-interval SEC           default 10; 0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Self-tuning (M6):
+  --tune off|observe|speed|load|cache
+                                  default off = perf pipeline fully unwired
+                                  (routing and /stats identical to v0.1.1);
+                                  observe = collect stats, route unchanged;
+                                  speed = placement uses measured tps@1 where
+                                  hot (falls back to the speed= hint cold);
+                                  load = placement predicts completion time
+                                  (tps@k_after, prefill of uncached bytes,
+                                  queue wait) and scores throughput (§7.1);
+                                  cache = load + measured arithmetic replaces
+                                  the binary warm penalty where it can price
+                                  the stay-warm vs move trade (§7.1)
+  --tune-min-samples N            default 20; hot gate: samples in a stat bin
+                                  before a measurement outranks its hint
+  --tune-half-life SEC            default 600; EWMA half-life of the estimates
+  --state-file PATH               persist perf stats across restarts (requires
+                                  --tune=observe+); unset = OFF (no file I/O)
+  --persist-bindings              also persist affinity bindings in the state
+                                  file (requires --state-file); reload is
+                                  best-effort — a llama restart voids KV, and
+                                  one stale binding only mis-routes one request
+  --state-save-interval SEC       default 60 (final write always happens
+                                  during shutdown drain); 0 = shutdown only
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
@@ -1197,40 +1233,18 @@ Dashboard (browser status page + JSON/SSE stats):
   --ui-max-streams N              default 4 concurrent streams; each holds one
                                   worker thread (counts against --max-clients)
   --ui-stream-max-age SEC         default 3600; the page reconnects on close, so
-                                  aging a connection out is cheap
+                                  a half-open tab cannot hold a thread forever;
+                                  inf = never close on age
   --ui-slots                      poll llama-server /slots for the per-slot KV
-                                  panel (needs llama-server -np N; degrades to
-                                  "unavailable" when it answers 501)
+                                  panel (on by default; needs llama-server run
+                                  with slot reporting — one that answers 501 is
+                                  asked once, ever, and reported "unsupported")
   --no-ui-slots                   do not poll /slots at all
-  --ui-slots-interval SEC         default 2 (polled on the health-probe cadence,
+  --ui-slots-interval SEC         default 2 (own cadence on the health-poller
+                                  thread, healthy backends only, each read
                                   bounded by --probe-timeout)
-  --tune off|observe|speed|load|cache
-                                  self-tuning tier (§7.1/§5.6, decisions
-                                  #35–#37); off (default) unwires the perf
-                                  pipeline: /stats and routing byte-identical
-                                  to v0.1.1; observe = collect only; speed =
-                                  hot measured tps@1 replaces the speed=
-                                  hint; load = predicted-throughput scoring
-                                  (tps@k_after, uncached prefill, queue);
-                                  cache = load + arithmetic replaces the
-                                  binary warm penalty where priced
-  --tune-min-samples N            default 20; hot gate for measurement use
-  --tune-half-life SEC            default 600; slow-EWMA half-life
-  --state-file PATH               persist perf state across restarts (§5.6);
-                                  unset = OFF (no file I/O at all); requires
-                                  --tune=observe or higher
-  --persist-bindings              also persist affinity bindings in that
-                                  same doc (§5.6, decision #38); requires
-                                  --state-file; stale-after-restart bindings
-                                  are harmless (one re-route, then re-bind)
-  --state-save-interval SEC       default 60; 0 = save on shutdown drain only
-                                  (the final drain write always happens)
-  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
-                                  than this are ignored on load (§5.6)
-  -h, --help                      usage; -V, --version →
-                                  "llmp <version> (<build type>, <compiler>)"
-                                  from llmp/version.hpp (version.hpp is the
-                                  single source of the version constant)
+  -h, --help                      show this help
+  -V, --version                   show version
 ```
 
 Exit codes: 0 clean shutdown; 2 usage/config error; 3 listen failure.

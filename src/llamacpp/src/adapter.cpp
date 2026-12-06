@@ -169,6 +169,22 @@ std::optional<std::vector<SlotInfo>> Adapter::get_slots(std::string& err) {
   return out;
 }
 
+Adapter::SlotsRead Adapter::read_slots(std::vector<SlotInfo>& out,
+                                       std::string& err) {
+  // A 501 is permanent for this backend, so stop paying a probe for it (§3): the
+  // KV panel keeps saying "unsupported" from the recorded state, and a poller
+  // that re-asked every 2 s would be polling a backend that has already told us
+  // the answer.
+  if (slots_unsupported_) {
+    err = "slots endpoint disabled (HTTP 501)";
+    return SlotsRead::Unsupported;
+  }
+  int status = 0;
+  const SlotsRead rc = read_slots(&out, &status, err);
+  if (rc == SlotsRead::Unsupported) slots_unsupported_ = true;
+  return rc;
+}
+
 int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
   err.clear();
   if (slots_unsupported_) return 0;  // 501 seen already: stop attempting (§3)

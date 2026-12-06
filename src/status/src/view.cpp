@@ -402,6 +402,33 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     e["tok_per_s_ewma"] = json::Value(b.tok_per_s_ewma);
     e["erase_count"] = json::Value(static_cast<int64_t>(b.erase_count));
     e["oldest_lease_age_s"] = json::Value(b.oldest_lease_age_s);
+    // KV slot detail (§5.3, v0.3). `slots_state` is ALWAYS a string from the
+    // fixed vocabulary, including for builds that never poll: a reader must be
+    // able to explain an empty panel without special-casing absent fields.
+    // The rows themselves only appear when there are rows.
+    e["slots_state"] = json::Value(b.slots_state);
+    e["slots_age_s"] = json::Value(b.slots_age_s);
+    e["slots_note"] = json::Value(b.slots_note);
+    if (!b.slots_detail.empty()) {
+      std::vector<json::Value> rows;
+      rows.reserve(b.slots_detail.size());
+      for (const StatusModel::SlotSnap& sl : b.slots_detail) {
+        json::Value r = json::Value::object();
+        r["id"] = json::Value(sl.id);
+        r["state"] = json::Value(sl.state);
+        r["n_ctx"] = json::Value(sl.n_ctx);
+        r["n_prompt"] = json::Value(sl.n_prompt);
+        // -1 is the "backend did not say" sentinel from Adapter — kept as a
+        // NUMBER rather than dropped so the panel draws an unknown bar instead
+        // of a zero-filled one (a full cache and an unreported one are not the
+        // same news).
+        r["n_cache"] = json::Value(sl.n_cache);
+        r["n_predict"] = json::Value(sl.n_predict);
+        r["cache_prompt"] = json::Value(sl.cache_prompt);
+        rows.push_back(std::move(r));
+      }
+      e["slots_detail"] = array_of(rows);
+    }
     backends.push_back(std::move(e));
   }
   root["backends"] = array_of(backends);

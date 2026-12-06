@@ -27,6 +27,18 @@ Responsibilities (no logic, only assembly):
    cleared the instant the accept loop is gone (T4/T5 are still joined after
    that, and a late pull must not read a dying object). Null ⇒ "nothing is
    listening yet", which is the honest value for `clients_active`.
+2a. **KV panel cache (v0.3, `--ui-slots`)**: one `llamacpp::SlotsCache` declared
+   beside the gauge pull (it is read there) and handed to
+   `HealthPoller::set_slots_cache()` where the poller is built — BEFORE the
+   health-poller thread starts, so no tick can run without somewhere to put what
+   it reads. The pull copies entries out per backend into
+   `BackendSnap::slots_state/slots_age_s/slots_note/slots_detail`, translating
+   the cache's enum to the §5.3 string vocabulary in `main.cpp` (status must not
+   learn llamacpp's types to carry a panel) and computing the age against the
+   pull's own `now`. With `--no-ui-slots` the fields keep their `off`/`-1`
+   defaults, which is the honest answer rather than a lookup. The cache's mutex
+   is a leaf held only for a copy, so this stays inside the C18 contract: a
+   wedged backend can make the panel stale, never make a reader wait.
 2b. **Dashboard read credential (v0.3)**: mint `opts.ui_token =
    util::random_hex(16)` ONLY when `opts.ui && ui_token.empty() &&
    !api_keys.empty()`, and log it once at Info (`dashboard token (read-only:

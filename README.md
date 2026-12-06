@@ -87,11 +87,18 @@ ssh -L 8108:localhost:8108 host   # then browse http://127.0.0.1:8108/ui
 ```
 
 What it shows: per-backend slot bars (one cell per KV slot, htop-style) with an
-activity sparkline, in-flight and fleet tok/s graphs, the requests in flight with
-their live token counts, recently completed requests (ttft, duration, abort and
-upstream flags), the session→backend affinity table, and the status event log
-with its resume cursor. Keys: `p` pause, `g` graphs, `e` clear events, `1`–`4`
-graph window, `?` help. It follows the OS light/dark theme.
+activity sparkline, and below them the **KV strip** — one column per slot filled
+by how much context that slot is actually holding, because "3/8 busy" hides the
+thing that matters: a slot can be idle while carrying someone's 6 000-token
+session, which is why their next request is fast and why you should not restart
+that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
+default) and says how old the read is, and when there is nothing to show it says
+why (`--no-ui-slots`, or a llama-server with no slot endpoint). Plus: in-flight
+and fleet tok/s graphs, the requests in flight with their live token counts,
+recently completed requests (ttft, duration, abort and upstream flags), the
+session→backend affinity table, and the status event log with its resume cursor.
+Keys: `p` pause, `g` graphs, `e` clear events, `1`–`4` graph window, `?` help.
+It follows the OS light/dark theme.
 
 It reads the same two endpoints you can read by hand — push over SSE, falling
 back to polling `/stats` if the stream is unavailable (`--no-ui`, or a proxy in
@@ -221,10 +228,12 @@ Dashboard (browser status page + JSON/SSE stats):
                                   a half-open tab cannot hold a thread forever;
                                   inf = never close on age
   --ui-slots                      poll llama-server /slots for the per-slot KV
-                                  panel (needs llama-server -np N; degrades to
-                                  "unavailable" when it answers 501)
+                                  panel (on by default; needs llama-server run
+                                  with slot reporting — one that answers 501 is
+                                  asked once, ever, and reported "unsupported")
   --no-ui-slots                   do not poll /slots at all
-  --ui-slots-interval SEC         default 2 (polled on the health-probe cadence,
+  --ui-slots-interval SEC         default 2 (own cadence on the health-poller
+                                  thread, healthy backends only, each read
                                   bounded by --probe-timeout)
   -h, --help                      show this help
   -V, --version                   show version
@@ -280,7 +289,14 @@ conversation, one taddy serving, one idle:
       "slots": 2, "active": 1, "queued": 1, "healthy": true,
       "warm_holder": "p3f7d9a1c55e02b8", "last_error": "", "down_since": 0,
       "tps_now": 38.4, "tok_per_s_ewma": 36.1, "erase_count": 0,
-      "oldest_lease_age_s": 4.2
+      "oldest_lease_age_s": 4.2,
+      "slots_state": "ok", "slots_age_s": 0.4, "slots_note": "",
+      "slots_detail": [
+        { "id": 0, "state": "processing", "n_ctx": 8192, "n_prompt": 2110,
+          "n_cache": 2391, "n_predict": 128, "cache_prompt": true },
+        { "id": 1, "state": "idle", "n_ctx": 8192, "n_prompt": 0,
+          "n_cache": 6104, "n_predict": 0, "cache_prompt": true }
+      ]
     },
     {
       "name": "taddy-1", "url": "http://127.0.0.1:18002",
@@ -364,6 +380,10 @@ cost them the data they came for:
 | `tok_per_s_ewma` | EWMA of tok/s over completed requests (feeds future measured routing) | `36.1` |
 | `erase_count` | successful `POST /slots {action:"erase"}` calls issued for evicted bindings (`--erase-on-evict`) | `0` |
 | `oldest_lease_age_s` | age of the longest-held active lease; `0` when idle — wedged-request visibility | `4.2` |
+| `slots_state` | why the KV panel shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (this llama-server has no `/slots`), `off` (`--no-ui-slots`) | `"ok"` |
+| `slots_age_s` | age of the last good `/slots` read; `-1` when there is none to date. A polled value is only true of its own instant, so the age ships with it | `0.4` |
+| `slots_note` | the failure or reason, verbatim (`"slots endpoint disabled (HTTP 501)"`); empty when `ok` | `""` |
+| `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` means the backend did not report it (not "empty") | see above |
 
 **Totals** (root):
 

@@ -124,10 +124,12 @@ Dashboard (browser status page + JSON/SSE stats):
                                   a half-open tab cannot hold a thread forever;
                                   inf = never close on age
   --ui-slots                      poll llama-server /slots for the per-slot KV
-                                  panel (needs llama-server -np N; degrades to
-                                  "unavailable" when it answers 501)
+                                  panel (on by default; needs llama-server run
+                                  with slot reporting — one that answers 501 is
+                                  asked once, ever, and reported "unsupported")
   --no-ui-slots                   do not poll /slots at all
-  --ui-slots-interval SEC         default 2 (polled on the health-probe cadence,
+  --ui-slots-interval SEC         default 2 (own cadence on the health-poller
+                                  thread, healthy backends only, each read
                                   bounded by --probe-timeout)
   -h, --help                      show this help
   -V, --version                   show version

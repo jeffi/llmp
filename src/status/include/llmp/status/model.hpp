@@ -33,15 +33,36 @@ class StatusModel : public StatusSink {          // thread-safe
   };
   struct BindingInfo { std::string session /* truncated */, backend;
                        size_t depth; util::TimePoint last_seen; };
+  // One KV slot, as the backend's own /slots endpoint described it (v0.3). The
+  // shape is status's OWN: the model must not learn llamacpp's types just to
+  // carry a panel, and a poll that reported fewer fields still renders.
+  struct SlotSnap { int64_t id; std::string state;
+                    int64_t n_ctx, n_prompt, n_cache, n_predict;
+                    bool cache_prompt; };
   struct BackendSnap { std::string name, url; int slots, active, queued;
                        bool healthy; std::string warm_holder, last_error;
                        util::TimePoint last_ok, last_down_since /*epoch if up*/;
                        double tps_now;         // sum of live reqs on this backend
                        double tok_per_s_ewma;  // EWMA over completed records
                        uint64_t erase_count;   // via gauge pull (C18)
-                       double oldest_lease_age_s; };  // longest-held active lease
-                       // on this backend, 0 if none — stall observability,
-                       // pinned §5.3 field list, pulled via C18 (Router::snapshot)
+                       double oldest_lease_age_s;
+                       // longest-held active lease on this backend, 0 if none —
+                       // stall observability, pinned §5.3, pulled via C18
+                       // ---- KV slot detail (v0.3, --ui-slots): also C18-pulled,
+                       // never event-fed, because it comes from a POLL whose
+                       // freshness is part of the value ----
+                       // slots_state is why the panel is empty when it is empty,
+                       // so an operator reads an explanation instead of guessing
+                       // between "idle fleet", "old llama-server" and "polling is
+                       // off": off|pending|unavailable|unsupported|ok.
+                       // slots_age_s is the age of the last GOOD read (-1 = never,
+                       // and never a lie about freshness on a failed poll);
+                       // slots_note carries the failure the panel should name.
+                       std::string slots_state = "off";
+                       double slots_age_s = -1.0;
+                       std::string slots_note;
+                       std::vector<SlotSnap> slots_detail;
+                     };
   struct Snapshot { std::vector<BackendSnap> backends;
                     std::vector<LiveReq> live;
                     std::vector<BindingInfo> bindings;  // newest last_seen first,

@@ -106,6 +106,30 @@ class ModelRegistry {
 }}
 ```
 
+### `<llmp/llamacpp/slots.hpp>` (v0.3 — KV panel cache)
+
+```cpp
+class SlotsCache {                    // shared between the poller (writer) and
+  struct Slot { int64_t id; std::string state;   // the /stats gauge pull
+                int64_t n_ctx, n_prompt, n_cache, n_predict; bool cache_prompt; };
+  enum class State { Ok, Off, Unsupported, Unavailable, Pending };
+  struct Entry { State state; util::TimePoint at; std::string note;
+                 std::vector<Slot> rows; };
+  void put(const std::string& backend, Entry e);
+  Entry get(const std::string& backend) const;   // unknown ⇒ State::Pending
+};
+// HealthPoller gains: void set_slots_cache(SlotsCache*);  // unwired ⇒ no /slots
+```
+
+Keyed by backend NAME (the name is what `/stats` renders and what the gauge pull
+has in hand). `Adapter::read_slots(rows, err)` is the tri-state public read
+(`SlotsRead::Ok|Unsupported|Failed`) that `get_slots()`'s optional cannot
+express: a panel that has to explain an empty KV view must tell "this build has
+no slot endpoint" from "the read failed".
+
+`HealthPoller` gains `set_slots_cache()` (§3); `SlotsCache` lives in the app,
+which owns both threads.
+
 ## 3. Behavior Notes
 
 - `probe_health` result feeds `Router::on_health` only — no other routing input.
@@ -131,6 +155,28 @@ class ModelRegistry {
   ignored; missing fields default per struct above; `n_cache` absent → treat as
   -1 (unknown) → still erase idle slots (idle+unknown-cache ⇒ erase is safe: the
   request pipeline never expects cached content for a new session).
+- **KV panel polling (`--ui-slots`, v0.3).** `HealthPoller::set_slots_cache()`
+  opts a poller into a `--ui-slots-interval` read of `GET /slots` per backend
+  into a `SlotsCache` (header `<llmp/llamacpp/slots.hpp>`). Unwired callers —
+  every pre-v0.3 test, `--no-ui` — see no `/slots` traffic at all. Rules that
+  exist because the value is POLLED rather than observed:
+  - Healthy backends only. A down backend's `/slots` can only fail, costing the
+    serial probe budget for a row the panel would then have to explain away; the
+    last good read stays cached and simply ages.
+  - Runs LAST in `tick()` and OUTSIDE the `probe_iteration_overrun` window. That
+    latch answers "is a health probe wedged?"; measuring a faster, separate
+    poll inside it would fire the alert on KV traffic alone.
+  - `501` latches per backend (`Adapter::read_slots`): no slot endpoint is a
+    fact about the build, so it is asked once, ever, and the panel says
+    "unsupported" instead of re-polling.
+  - A failed read keeps the previous rows and stamps the state `unavailable`
+    plus the error in `note`: a panel that blanks on one timeout reads like the
+    cache was flushed.
+  - The cache mutex is a LEAF (copy in, copy out, nothing called under it) and
+    the poller is its only writer, so the `/stats` reader (C18 gauge pull) can
+    never block behind a wedged backend — worst case it reports a stale row.
+    `slots_state`/`slots_age_s`/`slots_note` are how that staleness is stated
+    instead of implied (llmp-spec §5.3).
 - Control-plane traffic uses dedicated **non-pooled** `probe`/`probe_post`
   conns (§2, bounded by `--probe-timeout`); only the request-path relay
   (proxy → pooled `http::Client`) uses keep-alive pooling. Nothing in this
@@ -169,6 +215,22 @@ http — instead test through mockllama on loopback).
   fires **once** per down→overrun transition (recording sink: exactly one
   alert, no repeats while wedged, a new one only after a recovered→re-overrun
   cycle).
+- **KV panel polling (`test_llamacpp_kv.cpp`, v0.3)** — `test_kv_poll_cadence`
+  (first tick after the backend is Healthy reads once; a tick that is not due
+  reads NOTHING; a down backend is skipped with its schedule DEFERRED rather than
+  consumed and its last good read left to age; `--no-ui-slots` produces zero
+  `/slots` traffic on identical wiring), `test_kv_501_latch` (state
+  `unsupported`, note names the 501, exactly one read ever),
+  `test_kv_stale_on_fail` (a failed read keeps the previous rows AND their
+  instant, state `unavailable` + note; recovery replaces and re-dates),
+  `test_kv_unwired_is_quiet` (no cache handed over ⇒ no `/slots` request on any
+  tick, while health keeps working), `test_kv_trust_mode`
+  (`--health-interval 0` disables probing but not the panel) and
+  `test_kv_absent_is_explained_off` (an unseen backend reads back as `pending`
+  with a zero instant, so "no read yet" stays distinguishable from "read, empty").
+  Driven by `CannedServer` + a FAKE clock: cadence is schedule logic, and the
+  scripted responses (501, 500-after-success) are things live mockllama cannot
+  be asked to do mid-case.
 
 ## 5. Agent Brief
 

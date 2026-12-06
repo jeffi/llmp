@@ -62,6 +62,21 @@ namespace util = llmp::util;
 constexpr std::string_view kModule = "app";
 constexpr int kEvictQueueCap = 256;  // llmp-spec §5.5 C10
 
+// The /stats `slots_state` vocabulary (llmp-spec §5.3). Named here rather than
+// in status so the cache's enum stays llamacpp's private business: the model
+// carries a string precisely so it does not have to know who polls /slots.
+const char* status_slots_state(llamacpp::SlotsCache::State st) {
+  using S = llamacpp::SlotsCache::State;
+  switch (st) {
+    case S::Ok: return "ok";
+    case S::Off: return "off";
+    case S::Unsupported: return "unsupported";
+    case S::Unavailable: return "unavailable";
+    case S::Pending: return "pending";
+  }
+  return "pending";  // unreachable: every enumerator above is listed
+}
+
 std::string dur_str(util::Duration d) {
   if (util::is_indefinite(d)) return "inf";
   const double secs = static_cast<double>(d.count()) / 1000.0;
@@ -710,8 +725,12 @@ int main(int argc, char** argv) {
   // AffinityIndex::size, Adapter erase counters. The pull supplies the
   // backend rows; the event mirror merges health on top (status.md §4).
   std::map<std::string, llamacpp::Adapter*> adapters_by_name;  // wired below
-  model.set_pull_gauges([&router, &affinity, &adapters_by_name, &server_gauge](
-                            status::StatusModel::Snapshot& s) {
+  // The KV panel's cache (v0.3, --ui-slots). Declared here because the gauge
+  // pull below is its reader; the health-poller thread is its only writer and
+  // set_slots_cache() hands it out where the poller is built.
+  llamacpp::SlotsCache slots_cache;
+  model.set_pull_gauges([&router, &affinity, &adapters_by_name, &server_gauge,
+                         &slots_cache, &opts](status::StatusModel::Snapshot& s) {
     const util::TimePoint now = util::now();
     for (const auto& b : router.snapshot(now)) {
       status::StatusModel::BackendSnap* row = nullptr;
@@ -733,6 +752,32 @@ int main(int argc, char** argv) {
       if (auto it = adapters_by_name.find(b.cfg.name);
           it != adapters_by_name.end())
         row->erase_count = it->second->erase_count();
+    }
+    // §5.3 KV slot detail (v0.3), for EVERY row the snapshot will carry. Only
+    // when polling is on: with --no-ui-slots each row keeps its "off" default,
+    // which is the honest answer and costs no lookup. The cache is a leaf mutex
+    // held only long enough to copy, so this stays inside the C18 contract —
+    // a wedged backend can make the panel stale, never make a reader wait.
+    if (opts.ui_slots) {
+      for (auto& row : s.backends) {
+        const llamacpp::SlotsCache::Entry e = slots_cache.get(row.name);
+        row.slots_state = status_slots_state(e.state);
+        row.slots_note = e.note;
+        // Dated only when a read actually produced rows or carried them: the
+        // age of a 501 or of "no poll yet" would read like a usable panel that
+        // has simply gone quiet.
+        const bool datable =
+            e.at != util::TimePoint{} &&
+            (e.state == llamacpp::SlotsCache::State::Ok ||
+             e.state == llamacpp::SlotsCache::State::Unavailable);
+        row.slots_age_s =
+            datable ? std::chrono::duration<double>(now - e.at).count() : -1.0;
+        for (const llamacpp::SlotsCache::Slot& sl : e.rows) {
+          row.slots_detail.push_back(status::StatusModel::SlotSnap{
+              sl.id, sl.state, sl.n_ctx, sl.n_prompt, sl.n_cache, sl.n_predict,
+              sl.cache_prompt});
+        }
+      }
     }
     s.queue_depth = router.queued_total();
     s.bindings_total = static_cast<int>(affinity.size());
@@ -778,6 +823,11 @@ int main(int argc, char** argv) {
   }
 
   llamacpp::HealthPoller poller(adapter_ptrs, router, models, opts);
+  // The KV panel is polled, not derived (llmp-spec §5.3 slots_detail): the
+  // poller is the only writer, the gauge pull above is the reader. Handed out
+  // BEFORE the poller thread starts, so no tick can run without a place to put
+  // what it reads.
+  poller.set_slots_cache(&slots_cache);
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();
