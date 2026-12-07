@@ -209,8 +209,13 @@ table.grid .num, table.grid th.num { text-align: right; padding-right: 10px; }
 .events li {
   display: flex; gap: 10px; padding: 1px 0;
   border-bottom: 1px solid var(--bg-raise);
-  animation: pop 0.35s ease-out;
 }
+/* Only app.js marks an arrival. The pop must NOT live on `.events li`: the log
+   is rebuilt on every stream tick to refresh each row's relative age, and an
+   animation declared on the rule restarts whenever the element is created — so
+   every row pulsed once a second. `.ev-new` is applied to rows whose seq the
+   page has not drawn before, which is the one thing worth flashing about. */
+.events li.ev-new { animation: pop 0.35s ease-out; }
 .events li:last-child { border-bottom: 0; }
 @keyframes pop { from { background: var(--bg-raise); } to { background: transparent; } }
 .ev-seq { color: var(--fg-faint); font-variant-numeric: tabular-nums; flex: 0 0 auto; }

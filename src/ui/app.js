@@ -376,22 +376,57 @@
     return parts.join(' ') || 'on';
   }
 
+  // Newest seq the log has been drawn with. The pop belongs to an ARRIVAL, so
+  // the render has to know which rows it has already shown: the list is rebuilt
+  // on every 1 s tick (each row carries a relative age that must refresh), and
+  // an animation that lives on `.events li` replays on all 200 rows once a
+  // second — the whole panel pulses with nothing new in it.
+  let drawnSeq = 0;
+
+  // Newest-first log, deduped by seq, capped. All three ways an event reaches
+  // the page go through here (a single `event` frame, a `snapshot`'s events[],
+  // the poll fallback) so they cannot disagree about whether a row appears twice.
+  // `incoming` is oldest-first, exactly as the server sends it, and everything
+  // in it is newer than the cursor we asked with — which is why the merge is a
+  // prepend and not a replace: a snapshot's events[] is what arrived SINCE the
+  // cursor, never the whole log. Replacing with it dropped every row older than
+  // the last 10 s refresh, so the panel visibly collapsed while idle.
+  function merge_events(incoming) {
+    // Compare against the newest row we HOLD, never against a cursor advanced
+    // inside the loop: doing that meant the first (newest) event of a batch
+    // raised the bar and every older event in the same batch was discarded —
+    // a whole-ring snapshot on connect rendered as a single row.
+    const held = state.events.length ? state.events[0].seq || 0 : 0;
+    let newest = state.seq;
+    for (const e of incoming) {              // oldest first, as the server sends
+      if (!e || typeof e.seq !== 'number') continue;
+      if (e.seq > newest) newest = e.seq;
+      if (e.seq <= held) continue;           // already drawn (live frame won first)
+      state.events.unshift(e);               // ends up newest-first
+    }
+    state.seq = newest;
+    if (state.events.length > 400) state.events.length = 400;
+  }
+
   function render_events() {
     const list = $('event-list');
     $('event-cursor').textContent = String(state.seq);
     if (!state.events.length) {
       list.replaceChildren(el('li', 'ev-body', 'no events since connect'));
+      drawnSeq = 0;   // cleared log: the next arrival is new again
       return;
     }
     const frag = document.createDocumentFragment();
-    for (const e of state.events.slice(0, 200)) frag.append(event_line(e));
+    for (const e of state.events.slice(0, 200)) frag.append(event_line(e, (e.seq || 0) > drawnSeq));
     list.replaceChildren(frag);
+    const head = state.events[0].seq || 0;
+    if (head > drawnSeq) drawnSeq = head;
   }
-  function event_line(e) {
+  function event_line(e, fresh) {
     const sev = e.severity === 'error' || (e.ev === 'backend' && e.healthy === false) || (e.ev === 'done' && e.status >= 500)
       ? 'ev-error' : e.severity === 'warn' || e.ev === 'timeout' || e.ev === 'alert' || e.client_aborted || e.upstream_failed
         ? 'ev-warn' : 'ev-info';
-    const li = el('li', sev);
+    const li = el('li', sev + (fresh ? ' ev-new' : ''));
     li.append(el('span', 'ev-seq', String(e.seq)), el('span', 'ev-kind', e.ev),
       el('span', 'ev-body', event_text(e)));
     return li;
@@ -607,18 +642,19 @@
     let doc;
     try { doc = JSON.parse(data); } catch (e) { return; }
     if (kind === 'event') {
-      if (id) state.seq = id;
-      state.events.unshift(doc);
-      if (state.events.length > 400) state.events.length = 400;
+      // The frame id IS the event's seq — trust it if the payload ever loses the
+      // field, so the resume cursor cannot stall and re-deliver the same row.
+      if (doc && typeof doc.seq !== 'number') doc.seq = id;
+      merge_events(doc ? [doc] : []);
+      if (id > state.seq) state.seq = id;
       paint(render_events);
       return;
     }
     if (kind === 'snapshot' && doc.events) {
-      // The catch-up ring: a fresh baseline replaces the log. A gap in it (the
-      // first seq is not cursor+1) means the ring wrapped under us — the
-      // snapshot IS the re-baseline, so nothing else is needed.
-      state.events = doc.events.slice().reverse();
-      for (const e of doc.events) if (e.seq > state.seq) state.seq = e.seq;
+      // Merge, do not replace (see merge_events). If the ring wrapped while this
+      // tab was away the surviving tail is all there is: the rows we already hold
+      // plus what survived, with the cursor moving to the newest either way.
+      merge_events(doc.events);
     }
     paint(() => apply(doc, kind));
   }
@@ -672,14 +708,7 @@
       else note('poll ' + res.status);
     } catch (e) { note('poll failed'); }
     if (doc) {
-      if (doc.events && doc.events.length) {
-        for (const e of doc.events) if (e.seq > state.seq) state.seq = e.seq;
-        if (state.events.length === 0) state.events = doc.events.slice().reverse();
-        else for (const e of doc.events.slice().reverse()) {
-          state.events.unshift(e);
-          if (state.events.length > 400) state.events.length = 400;
-        }
-      }
+      if (doc.events) merge_events(doc.events);   // same delta semantics as the stream
       state.via = 'poll';
       // Guarded the same way as the stream: an exception here would skip the
       // re-arm below and stop polling forever, leaving a frozen page that still
