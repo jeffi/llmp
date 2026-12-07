@@ -99,6 +99,8 @@ struct Cfg {
   bool fail_connect = false;
   bool fail_health = false;
   bool no_slots_endpoint = false;
+  std::string slots_shape = "modern";  // --slots-shape: "alt" = is_processing +
+                                       // n_prompt_tokens, no cache counters
   bool fail_hang = false;
   int64_t fail_after = 0;         // 0 = disabled
   bool echo_session = false;
@@ -546,16 +548,27 @@ void handle_models(Sink& sink) {
 
 json::Value slots_json() {
   std::lock_guard<std::mutex> lk(g_mock.slots_mtx);
+  const bool alt = g_cfg.slots_shape == "alt";
   std::vector<json::Value> out;
   for (const Slot& s : g_mock.slots) {
     json::Value e = json::Value::object();
     e["id"] = json::Value(s.id);
-    e["state"] = json::Value(std::string(s.busy ? "processing" : "idle"));
     e["n_ctx"] = json::Value(kSlotCtx);
-    e["n_prompt"] = json::Value(s.n_prompt);
-    e["n_cache"] = json::Value(s.n_cache);
-    e["n_predict"] = json::Value(s.n_predict);
-    e["cache_prompt"] = json::Value(true);
+    if (alt) {
+      // --slots-shape alt: the vocabulary llama.cpp answered before it had cache
+      // counters, and the one a wrapper in front of it still answers — a busy
+      // flag instead of a state string, prompt tokens under another name, and no
+      // cache counter at all. Captured from a live fleet, so that shape is
+      // testable end to end instead of only in a parse fixture.
+      e["is_processing"] = json::Value(s.busy);
+      e["n_prompt_tokens"] = json::Value(s.n_prompt);
+    } else {
+      e["state"] = json::Value(std::string(s.busy ? "processing" : "idle"));
+      e["n_prompt"] = json::Value(s.n_prompt);
+      e["n_cache"] = json::Value(s.n_cache);
+      e["n_predict"] = json::Value(s.n_predict);
+      e["cache_prompt"] = json::Value(true);
+    }
     out.push_back(std::move(e));
   }
   return json_array(out);
@@ -863,6 +876,7 @@ void usage() {
       "                 [--speed TOKS] [--speed-after N=VAL] [--first-token-delay MS] [--tokens N]\n"
       "                 [--hold] [--control-port P]\n"
       "                 [--fail-connect] [--fail-health] [--no-slots-endpoint]\n"
+      "                 [--slots-shape modern|alt]  (alt: is_processing + n_prompt_tokens)\n"
       "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
       "                 [--state-file PATH] [--sse-ping-interval MS]\n"
       "                 [--log-level L] [--help]\n");
@@ -993,6 +1007,13 @@ bool parse_args(int argc, char** argv) {
       g_cfg.fail_health = true;
     } else if (key == "--no-slots-endpoint") {
       g_cfg.no_slots_endpoint = true;
+    } else if (key == "--slots-shape") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val != "modern" && val != "alt") {
+        std::fprintf(stderr, "mockllama: --slots-shape must be modern or alt\n");
+        return false;
+      }
+      g_cfg.slots_shape = val;
     } else if (key == "--fail-hang") {
       g_cfg.fail_hang = true;
     } else if (key == "--echo-session") {

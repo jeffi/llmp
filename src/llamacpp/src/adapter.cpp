@@ -147,10 +147,32 @@ Adapter::SlotsRead Adapter::read_slots(std::vector<SlotInfo>* out,
   for (const json::Value& e : arr->elems()) {
     if (!e.is_object()) continue;  // garbage elements ignored
     SlotInfo s;
-    s.id = e.at("id").as_int();
-    s.state = std::string(e.at("state").as_string());
+    // `id` is a number in every build seen so far. llama.cpp groups slots when
+    // it runs --parallel > 1, where the field becomes an array of the grouped
+    // ids; the group is still one column, so its first id names it (an array
+    // read as a number would silently number every column #0).
+    const json::Value& idv = e.at("id");
+    s.id = (idv.is_array() && !idv.elems().empty()) ? idv.elems().front().as_int()
+                                                    : idv.as_int();
+    // Two vocabularies answer GET /slots. The modern one: state="idle"|
+    // "processing" alongside n_prompt/n_cache/n_predict/cache_prompt. The older
+    // one, seen live on builds whose /slots is rewritten by a wrapper, answers
+    // is_processing alongside n_prompt_tokens and carries NO cache counter at
+    // all. Read whichever is present and never answer for the one that is not —
+    // an absent n_cache stays -1, so the panel draws an unknown bar rather than
+    // an empty cache, and the page says which counter a bar came from.
+    if (e.has("state")) {
+      s.state = std::string(e.at("state").as_string());
+    } else if (e.has("is_processing")) {
+      s.state = e.at("is_processing").as_bool(false) ? "processing" : "idle";
+    }
     s.n_ctx = e.at("n_ctx").as_int();
-    s.n_prompt = e.at("n_prompt").as_int();
+    // n_prompt follows the n_cache rule (§3): absent is UNKNOWN (-1), not zero.
+    // A slot whose backend reports `n_prompt_tokens: 0` is empty; a slot that
+    // reported nothing is not, and the panel must not print "0 tok" for it.
+    s.n_prompt = e.has("n_prompt") ? e.at("n_prompt").as_int()
+               : e.has("n_prompt_tokens") ? e.at("n_prompt_tokens").as_int()
+                                          : -1;
     // §3: n_cache absent → -1 (unknown). An unknown-cache idle slot still
     // gets erased — safe: a new session never expects cached content.
     s.n_cache = e.has("n_cache") ? e.at("n_cache").as_int() : -1;

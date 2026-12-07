@@ -258,6 +258,69 @@ TEST(kv_detail_is_polled_into_the_document) {
   CHECK_FALSE(q.has("slots_detail"));
 }
 
+TEST(kv_backend_with_the_other_vocabulary_is_still_honest) {
+  // A llama-server whose /slots predates the cache counters (--slots-shape alt:
+  // is_processing + n_prompt_tokens, no state string, no n_cache) is what a live
+  // fleet actually answers. Reading only the modern names there produced state
+  // "", n_prompt 0 and n_cache unknown for sixteen slots that each held two
+  // thirds of a 262k context — a panel of empty bars on the busiest backends.
+  // The chain must stay honest on this shape: a derived state, the real prompt
+  // count, and n_cache left UNKNOWN rather than invented as 0.
+  MockProc mock({"--port", "0", "--slots", "2", "--tokens", "8", "--slots-shape", "alt"});
+  REQUIRE(mock.started());
+  const std::vector<std::string> args{
+      "--port", "0",
+      "--backend", "m=http://127.0.0.1:" + std::to_string(mock.port()) + ",slots=2,speed=8",
+      "--status-interval", "0", "--ui-slots-interval", "1"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE(llmp->started());
+  std::unique_ptr<llmp::http::Client> sc;
+
+  const auto derived = wait_until(
+      [&] {
+        const Value b = http_get_json(stats_client(sc, llmp->port()), "/stats")
+                            .at("backends")
+                            .elems()
+                            .at(0);
+        if (b.at("slots_state").as_string() != "ok") return false;
+        const Value rows = b.at("slots_detail");
+        return rows.elems().size() == 2 &&
+               rows.elems().at(0).at("state").as_string() == "idle";
+      },
+      latency(15000));
+  CHECK_TRUE(derived);
+  const Value b = http_get_json(stats_client(sc, llmp->port()), "/stats")
+                      .at("backends")
+                      .elems()
+                      .at(0);
+  REQUIRE_MSG(b.at("slots_state").as_string() == "ok",
+              "alt vocabulary did not read as supported:\n" + llmp->log_contents());
+  REQUIRE(b.at("slots_detail").elems().size() == 2);
+  const Value& r0 = b.at("slots_detail").elems().at(0);
+  CHECK_EQ(r0.at("state").as_string(), std::string("idle"));  // from is_processing
+  CHECK_EQ(r0.at("n_cache").as_int(0), int64_t{-1});          // unknown, not 0 (§3)
+
+  // And the number that used to be discarded: after a turn the slot's prompt
+  // count has to reach the document, or the bar draws empty on a warm slot.
+  RawConn c;
+  REQUIRE(c.connect(llmp->port()));
+  REQUIRE(c.post("/v1/chat/completions", chat_body("alt vocabulary", false)));
+  REQUIRE(c.await_complete(latency(15000)));
+  const auto warm = wait_until(
+      [&] {
+        const Value rows = http_get_json(stats_client(sc, llmp->port()), "/stats")
+                               .at("backends")
+                               .elems()
+                               .at(0)
+                               .at("slots_detail");
+        for (const Value& r : rows.elems())
+          if (r.at("n_prompt").as_int(0) > 0) return true;
+        return false;
+      },
+      latency(15000));
+  REQUIRE_MSG(warm, "n_prompt_tokens never reached the document:\n" + llmp->log_contents());
+}
+
 TEST(no_ui_keeps_the_kv_data_and_drops_only_the_page) {
   // The deliberate coupling decision (llmp-spec §9): --ui-slots feeds /stats,
   // not just the page, and /stats outlives --no-ui ("removes the pretty picture

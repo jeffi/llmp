@@ -200,24 +200,36 @@
   const KV_STATE = {
     processing: 'busy', idle: 'idle', paused: 'paused', active: 'busy',
   };
+  // Which number the backend actually gave us for this slot. llama.cpp reports
+  // n_cache (the resident KV) on newer builds and nothing at all — only
+  // n_prompt_tokens — on the ones whose /slots predates the cache counters.
+  // They are close enough to draw in the same bar and different enough to say
+  // so: the fill gets its own colour and the tooltip names its source.
+  function kv_used(s) {
+    if (s.n_cache >= 0) return { n: s.n_cache, src: 'cache' };
+    if (s.n_prompt >= 0) return { n: s.n_prompt, src: 'prompt' };
+    return { n: -1, src: null };   // neither counter was reported: unknown, not 0
+  }
   // One column per slot: id + state, the bar, then the token count. Columns are
   // equal width on purpose — a capacity-scaled strip would make the bars
   // impossible to compare, and the capacity is printed right there.
   function kv_slot(s) {
-    const cls = KV_STATE[s.state] || 'other';
-    const wrap = el('div', 'kv ' + cls);
+    const cls = KV_STATE[s.state] || 'unknown';
+    const wrap = el('div', 'kvslot ' + cls);
     const head = el('div', 'kv-head');
-    head.append(el('span', 'kv-id', '#' + s.id), el('span', 'kv-state ' + cls, cls));
+    head.append(el('span', 'kv-id', '#' + s.id),
+      el('span', 'kv-state ' + cls, s.state || 'unknown'));
     wrap.append(head);
+    const used = kv_used(s);
     const bar = el('div', 'kv-bar');
     if (s.n_ctx > 0) {
-      // Capacity first, then the resident cache on top: a slot can be idle and
+      // Capacity first, then what is resident on top: a slot can be idle and
       // still hold a full context, and that is exactly the difference the panel
       // exists to show.
       bar.append(el('div', 'kv-ctx'));
-      if (s.n_cache > 0) {
-        const f = el('div', 'kv-cache');
-        f.style.width = Math.min(100, 100 * s.n_cache / s.n_ctx) + '%';
+      if (used.n > 0) {
+        const f = el('div', 'kv-' + used.src);
+        f.style.width = Math.min(100, 100 * used.n / s.n_ctx) + '%';
         bar.append(f);
       }
     } else {
@@ -227,13 +239,14 @@
     // Tokens, not percent: "38%" of what is the question an operator actually
     // asks, so the capacity sits beside the amount instead of in a tooltip.
     const num = el('div', 'kv-num');
-    num.append(el('span', null, s.n_cache >= 0 ? kfmt(s.n_cache) : '?'),
+    num.append(el('span', null, used.n >= 0 ? kfmt(used.n) : '?'),
                el('span', 'kv-of', s.n_ctx ? '/' + kfmt(s.n_ctx) : ''));
     wrap.append(num);
-    wrap.title = 'slot #' + s.id + ' ' + s.state +
-      (s.n_cache >= 0 ? ' · n_cache ' + s.n_cache : ' · n_cache unknown') +
+    wrap.title = 'slot #' + s.id + ' ' + (s.state || 'state not reported') +
+      (used.src === 'cache' ? ' · n_cache ' + used.n :
+       used.src === 'prompt' ? ' · n_prompt ' + used.n + ' (this backend reports no n_cache)' :
+       ' · no token counts reported') +
       (s.n_ctx ? ' · n_ctx ' + s.n_ctx : '') +
-      (s.n_prompt ? ' · n_prompt ' + s.n_prompt : '') +
       (s.n_predict > 0 ? ' · n_predict ' + s.n_predict : '') +
       (s.cache_prompt ? ' · prompt cached' : '');
     return wrap;
@@ -261,10 +274,19 @@
     for (const s of rows) strip.append(kv_slot(s));
     host.append(strip);
     const foot = el('div', 'kv-foot');
-    const held = rows.reduce((a, r) => a + Math.max(r.n_cache || 0, 0), 0);
+    // Sum the number each bar actually drew. With no counter reported at all the
+    // footer has to say so: "cache 0 tok" above a strip of empty bars reads as
+    // "nothing resident", which is a different claim from "not reported". And
+    // when the total came from prompt counters rather than cache counters, the
+    // label says resident — the word the number supports.
+    const useds = rows.map(kv_used);
+    const anyKnown = useds.some((u) => u.n > 0);
+    const allCache = rows.every((r) => r.n_cache >= 0);
+    const held = useds.reduce((a, u) => a + Math.max(u.n, 0), 0);
     const cap = rows.reduce((a, r) => a + (r.n_ctx || 0), 0);
-    metric(foot, 'cache', held + ' tok');
-    if (cap) metric(foot, 'of', cap + ' tok');
+    metric(foot, anyKnown ? (allCache ? 'cache' : 'resident') : 'cache',
+           anyKnown ? kfmt(held) + ' tok' : 'unknown');
+    if (cap) metric(foot, 'of', kfmt(cap) + ' tok');
     if (b.slots_age_s >= 0) metric(foot, 'read', age(b.slots_age_s) + ' ago');
     host.append(foot);
     return host;

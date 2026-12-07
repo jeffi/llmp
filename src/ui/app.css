@@ -133,7 +133,10 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
    -np 32 they still read. */
 .kvbox { margin-top: 8px; }
 .kv-strip { display: flex; gap: 5px; align-items: flex-start; flex-wrap: wrap; }
-.kv { flex: 0 1 74px; min-width: 44px; max-width: 96px; }
+/* .kvslot, not .kv: the meta grid below already owns `.kv` (a dl of dt/dd), and
+   at equal specificity its `display: grid` was winning on the slot columns too,
+   so the strip's own box rules never applied. */
+.kvslot { flex: 0 1 74px; min-width: 44px; max-width: 96px; }
 .kv-head {
   display: flex; gap: 4px; align-items: baseline;
   font-size: 9px; line-height: 1.2; color: var(--fg-faint);
@@ -142,21 +145,29 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .kv-id { color: var(--fg-dim); }
 .kv-state.busy { color: var(--busy); }
 .kv-state.idle { color: var(--fg-faint); }
-.kv-state.paused, .kv-state.other { color: var(--warn); }
+.kv-state.paused, .kv-state.unknown { color: var(--warn); }
 .kv-bar {
   position: relative; height: 18px; margin-top: 1px;
   border-radius: 1px; overflow: hidden;
   background: var(--bg-raise); border: 1px solid var(--grid);
 }
 .kv-ctx { position: absolute; inset: 0; background: color-mix(in srgb, var(--idle) 30%, transparent); }
-.kv-cache {
+.kv-cache, .kv-prompt {
   position: absolute; left: 0; top: 0; bottom: 0; min-width: 3px;
-  background: var(--idle);
+}
+.kv-cache { background: var(--idle); }
+/* A bar from n_prompt_tokens, not n_cache: same shape, honest colour. It is the
+   only occupancy a pre-cache-counter backend can report, and it must not be
+   readable as a cache hit ratio. */
+.kv-prompt {
+  background: repeating-linear-gradient(135deg,
+    color-mix(in srgb, var(--idle) 85%, transparent) 0 3px,
+    color-mix(in srgb, var(--idle) 45%, transparent) 3px 6px);
 }
 /* A warm slot is the thing worth seeing, so a nonzero cache is never drawn as
    an invisible sliver. */
-.kv.busy .kv-cache { background: var(--busy); }
-.kv.paused .kv-cache { background: color-mix(in srgb, var(--warn) 70%, var(--bg-raise)); }
+.kvslot.busy .kv-cache { background: var(--busy); }
+.kvslot.paused .kv-cache { background: color-mix(in srgb, var(--warn) 70%, var(--bg-raise)); }
 .kv-unknown {
   position: absolute; inset: 0;
   background: repeating-linear-gradient(135deg, var(--grid) 0 2px, transparent 2px 5px);

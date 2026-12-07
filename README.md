@@ -388,7 +388,7 @@ cost them the data they came for:
 | `slots_state` | why the KV panel shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (this llama-server has no `/slots`), `off` (`--no-ui-slots`; `--no-ui` does not imply it — the polling feeds `/stats`, which survives it) | `"ok"` |
 | `slots_age_s` | age of the last good `/slots` read; `-1` when there is none to date. A polled value is only true of its own instant, so the age ships with it | `0.4` |
 | `slots_note` | the failure or reason, verbatim (`"slots endpoint disabled (HTTP 501)"`); empty when `ok` | `""` |
-| `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` means the backend did not report it (not "empty") | see above |
+| `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` (or `n_prompt == -1`) means the backend did not report it (not "empty") | see above |
 
 **Totals** (root):
 

@@ -14,7 +14,13 @@ knowledge of llama beyond its documented REST surface.
 - `GET /slots` (enabled by default since 2025; `--slots` can disable) → JSON array
   of slots: `{id, state: idle|processing|processing-continuing|paused,
   n_ctx, n_prompt, n_cache, n_predict, cache_prompt, ...}`; some slots include
-  `prompt_id`/`speculative`. With `-np 1` exactly one slot.
+  `prompt_id`/`speculative`. With `-np 1` exactly one slot. **Two vocabularies
+  answer this in the wild.** The modern one above; and an older one — captured
+  live from a fleet whose `/slots` is answered behind a wrapper — of
+  `{id, n_ctx, is_processing, n_prompt_tokens}`, carrying neither a state string
+  nor any cache counter. `id` is an ARRAY of the grouped slot ids where the
+  server groups slots (`-np N`), not a number. llmp reads both (§3);
+  mockllama answers the older one with `--slots-shape alt` so it stays testable.
 - `POST /slots/{id}?action=erase` clears that slot's cache; `action=save|restore`
   require `--slot-save-path` (we never use them). `--slots` disabled → 501.
 - `GET /v1/models` → `{"object":"list","data":[{"id":...,"object":"model",...}]}`.
@@ -152,9 +158,16 @@ which owns both threads.
   `EvAlert{slots_unsupported}` once per backend and stop attempting (feature
   unavailable).
 - The adapter must tolerate llama.cpp's `/slots` schema drift: unknown fields
-  ignored; missing fields default per struct above; `n_cache` absent → treat as
-  -1 (unknown) → still erase idle slots (idle+unknown-cache ⇒ erase is safe: the
-  request pipeline never expects cached content for a new session).
+  ignored; missing fields default per struct above; **`n_cache` or `n_prompt`
+  absent → treat as -1 (unknown)** — a reported `0` and an unreported count are
+  different news, and only the latter earns a `?` on the panel. Idle slots with
+  unknown cache still erase (idle+unknown-cache ⇒ erase is safe: the request
+  pipeline never expects cached content for a new session).
+- Mapping across the two vocabularies (§1), precise field first so a backend that
+  answers both is never read through the coarse one: `state` when present, else
+  derived from `is_processing` (`true` → `processing`, else `idle`); `n_prompt`
+  when present, else `n_prompt_tokens`. `id` from an array takes its first
+  element — reading an array as a number answers 0 for every slot.
 - **KV panel polling (`--ui-slots`, v0.3).** `HealthPoller::set_slots_cache()`
   opts a poller into a `--ui-slots-interval` read of `GET /slots` per backend
   into a `SlotsCache` (header `<llmp/llamacpp/slots.hpp>`). Unwired callers —

@@ -90,7 +90,7 @@ TEST(test_slots_parse) {
   REQUIRE(s2.has_value());
   REQUIRE(s2->size() == std::size_t{1});
   CHECK_EQ((*s2)[0].n_cache, int64_t{-1});   // unknown, not 0 (§3)
-  CHECK_EQ((*s2)[0].n_prompt, int64_t{0});
+  CHECK_EQ((*s2)[0].n_prompt, int64_t{-1});  // same rule: unreported ≠ empty
   CHECK_EQ((*s2)[0].n_ctx, int64_t{4096});
 
   // Empty array → valid empty list; garbage / non-array JSON → nullopt (§4);
@@ -150,6 +150,70 @@ TEST(test_slots_parse) {
   CHECK_EQ((*used)[0].n_prompt, int64_t{14});  // "user\ncache-me\n"
   CHECK((*used)[0].n_cache > 0);
   CHECK_EQ(m.terminate(), 0);
+}
+
+// ------------------------------------------------ test_slots_parse_alt_vocab --
+//
+// llama.cpp does not have ONE /slots vocabulary. Live builds whose /slots is
+// answered by a wrapper reply with `is_processing` and `n_prompt_tokens`, and
+// carry neither a state string nor a cache counter — captured verbatim from a
+// 16-slot box. Reading only the modern names there yielded state "" and
+// n_prompt 0 with n_cache unknown, so the panel showed sixteen empty slots on a
+// fleet holding two thirds of a 262k context in each. Grouped slots (--parallel)
+// are the other shape: `id` becomes an ARRAY, and a number read off an array is
+// 0 for every slot, which is how sixteen columns all come to claim they are #0.
+TEST(test_slots_parse_alt_vocab) {
+  CannedServer alt([](const std::string&, const std::string&) {
+    return CannedServer::Resp{200,
+        "[{\"id\": 0, \"n_ctx\": 262144, \"is_processing\": false, \"n_prompt_tokens\": 166628},"
+        " {\"id\": 1, \"n_ctx\": 262144, \"is_processing\": true, \"n_prompt_tokens\": 208369},"
+        " {\"id\": 2, \"n_ctx\": 262144, \"is_processing\": false, \"n_prompt_tokens\": 0}]"};
+  });
+  REQUIRE(alt.started());
+  PollerEnv env({alt.port()});
+  std::string err;
+  auto slots = env.ptrs[0]->get_slots(err);
+  REQUIRE_MSG(slots.has_value(), "the alternate vocabulary must parse, not fail");
+  REQUIRE(slots->size() == std::size_t{3});
+  CHECK_EQ((*slots)[0].state, std::string("idle"));  // derived from is_processing
+  CHECK_EQ((*slots)[1].state, std::string("processing"));
+  CHECK_EQ((*slots)[0].n_prompt, int64_t{166628});   // read off n_prompt_tokens
+  CHECK_EQ((*slots)[1].n_prompt, int64_t{208369});
+  CHECK_EQ((*slots)[2].n_prompt, int64_t{0});        // a REPORTED zero stays 0:
+  CHECK_EQ((*slots)[2].n_cache, int64_t{-1});        // empty ≠ unreported
+  CHECK_EQ((*slots)[0].n_ctx, int64_t{262144});
+  CHECK_EQ((*slots)[0].n_cache, int64_t{-1});  // nothing said → unknown, never 0 (§3)
+  CHECK_EQ((*slots)[0].n_predict, int64_t{0});
+  CHECK_FALSE((*slots)[0].cache_prompt);       // absent → not asserted either way
+
+  // A backend that answers BOTH vocabularies must be read with the precise names
+  // first: falling back to the coarse one would silently downgrade the panel.
+  CannedServer both_srv([](const std::string&, const std::string&) {
+    return CannedServer::Resp{200,
+        "[{\"id\":3,\"state\":\"idle\",\"is_processing\":true,\"n_ctx\":1024,"
+        "\"n_prompt\":5,\"n_prompt_tokens\":900,\"n_cache\":7}]"};
+  });
+  REQUIRE(both_srv.started());
+  PollerEnv env2({both_srv.port()});
+  auto both = env2.ptrs[0]->get_slots(err);
+  REQUIRE(both.has_value());
+  CHECK_EQ((*both)[0].state, std::string("idle"));  // state beats is_processing
+  CHECK_EQ((*both)[0].n_prompt, int64_t{5});        // n_prompt beats n_prompt_tokens
+  CHECK_EQ((*both)[0].n_cache, int64_t{7});
+
+  CannedServer grouped([](const std::string&, const std::string&) {
+    return CannedServer::Resp{200,
+        "[{\"id\":[0,1],\"state\":\"idle\",\"n_ctx\":1024},"
+        "{\"id\":[2,3],\"state\":\"processing\",\"n_ctx\":1024}]"};
+  });
+  REQUIRE(grouped.started());
+  PollerEnv env3({grouped.port()});
+  auto gs = env3.ptrs[0]->get_slots(err);
+  REQUIRE(gs.has_value());
+  REQUIRE(gs->size() == std::size_t{2});
+  CHECK_EQ((*gs)[0].id, int64_t{0});
+  CHECK_EQ((*gs)[1].id, int64_t{2});  // not 0, which is what an array read as a
+                                      // number would have given both columns
 }
 
 // ------------------------------------------------------------------ test_erase
