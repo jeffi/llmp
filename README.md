@@ -286,33 +286,50 @@ conversation, one taddy serving, one idle:
   "meta": {
     "version": "0.3.0", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
-    "ui_interval_s": 1.0
+    "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
+    "cost": { "usd_per_m_prompt": 1.5, "usd_per_m_completion": 5.0,
+      "basis": "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $5.00/M completion)" }
   },
   "backends": [
     {
       "name": "jaguar", "url": "http://127.0.0.1:18001",
       "slots": 2, "active": 1, "queued": 1, "healthy": true,
       "warm_holder": "p3f7d9a1c55e02b8", "last_error": "", "down_since": 0,
-      "tps_now": 38.4, "tok_per_s_ewma": 36.1, "erase_count": 0,
-      "oldest_lease_age_s": 4.2,
+      "tps_now": 38.4, "tok_per_s_ewma": 36.1,
+      "tps_smooth": 34.9, "tps_1m": 21.4, "tps_5m": 6.9, "tps_15m": 2.8,
+      "tps_peak": 44, "erase_count": 0, "oldest_lease_age_s": 4.2,
       "slots_state": "ok", "slots_age_s": 0.4, "slots_note": "",
       "slots_detail": [
         { "id": 0, "state": "processing", "n_ctx": 8192, "n_prompt": 2110,
           "n_cache": 2391, "n_predict": 128, "cache_prompt": true },
         { "id": 1, "state": "idle", "n_ctx": 8192, "n_prompt": 0,
           "n_cache": 6104, "n_predict": 0, "cache_prompt": true }
-      ]
+      ],
+      "totals": { "requests": 431, "requests_timed": 429, "tokens_in": 1180400,
+        "tokens_out": 96120, "tokens_cached": 1092300, "cache_hit": 0.9254,
+        "head_avg_s": 0.34, "usd_saved": 2.2512, "peak_active": 2 }
     },
     {
       "name": "taddy-1", "url": "http://127.0.0.1:18002",
       "slots": 1, "active": 0, "queued": 0, "healthy": true,
       "warm_holder": "p9c02e4a77b1d6f5", "last_error": "", "down_since": 0,
-      "tps_now": 0, "tok_per_s_ewma": 17.9, "erase_count": 0,
-      "oldest_lease_age_s": 0
+      "tps_now": 0, "tok_per_s_ewma": 17.9,
+      "tps_smooth": 0, "tps_1m": 0, "tps_5m": 0, "tps_15m": 0, "tps_peak": 26,
+      "erase_count": 0, "oldest_lease_age_s": 0,
+      "totals": { "requests": 512, "requests_timed": 512, "tokens_in": 2019400,
+        "tokens_out": 210380, "tokens_cached": 1888100, "cache_hit": 0.935,
+        "head_avg_s": 0.29, "usd_saved": 4.081, "peak_active": 1 }
     }
   ],
   "bindings": 3, "queue_depth": 1, "requests_in_flight": 1,
   "clients_active": 12, "queued_oldest_age_s": 2.5,
+  "fleet": {
+    "tps_now": 38.4, "tps_smooth": 34.9, "tps_1m": 21.4, "tps_5m": 6.9,
+    "tps_15m": 2.8, "tps_peak": 52,
+    "totals": { "requests": 943, "requests_timed": 941, "tokens_in": 3199800,
+      "tokens_out": 306500, "tokens_cached": 2980400, "cache_hit": 0.9314,
+      "head_avg_s": 0.313, "usd_saved": 6.3322, "peak_active": 3 }
+  },
   "bindings_view": [
     { "session": "p3f7d9a1c55e02b8", "backend": "jaguar",
       "depth": 6, "last_seen": 4211.1 }
@@ -339,7 +356,9 @@ conversation, one taddy serving, one idle:
 ```
 
 `events[]` appears only with `?since=` (or on the stream's snapshot frame); the
-`live` row's `est_tps` is what the `tps_now` column on its backend sums up.
+`live` row's `est_tps` is what the `tps_now` column on its backend sums up — and
+`tps_now` is the only tokens/s on this page built that way, which is why it is not
+the headline (see "Load and the ledger" below).
 
 **Timestamps are uptime, not wall time.** Every stamp in the document — `t`,
 `recent[].t_*`, `live[].t_start`, `events[].t`, `bindings_view[].last_seen` — is
@@ -357,6 +376,7 @@ seconds, which is what lets a reader that is not this process (a browser) render
 | `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s}` — what is running, and how often the volatile parts refresh (the stream's tick and the KV poll's cadence are separate numbers because they are separate flags) |
 | `live` | requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` is the most recent progress event, so a stalled stream is visible as age-without-tokens). |
 | `events` | the catch-up ring (`{seq, t, ev, …}`, oldest first) — present only when asked: `?since=<seq>`, or the stream's snapshot frame. `seq` restarts at 1 when the process does, so a cursor from a previous run is treated as no cursor at all rather than freezing a reader that waits for events it already has. |
+| `fleet` | the fleet's own load windows and since-start ledger: `{tps_now, tps_smooth, tps_1m, tps_5m, tps_15m, tps_peak, totals}` (below). Ships on `tick` frames too, so a streaming reader gets a smoothed rate without a second request. |
 | `capabilities` | mutations this build accepts. **Empty**: the dashboard reads and nothing else. Published so a future UI can discover what it may offer instead of inferring it from a version number. |
 
 Query parameters, both optional and both **ignored rather than rejected** —
@@ -366,7 +386,9 @@ cost them the data they came for:
 - `?since=<seq>` — include `events[]` for everything after that delivery seq.
 - `?view=core` — the volatile subset only (`t`, `wall_t`, `backends`, `live`,
   `bindings`, `queue_depth`, `requests_in_flight`, `clients_active`,
-  `queued_oldest_age_s`): what a `tick` frame carries.
+  `queued_oldest_age_s`, `fleet`): what a `tick` frame carries. `fleet` is inside
+  the cut because it moves every second; `meta.cost` is outside it, because a rate
+  that changed while the page was open would be a different conversation.
 
 **Per-backend** (`backends[]`):
 
@@ -382,7 +404,11 @@ cost them the data they came for:
 | `last_error` | detail of the last failure, `""` when clean | `""` |
 | `down_since` | epoch seconds of the last Healthy→Unhealthy transition; `0` = up | `0` |
 | `tps_now` | summed live-request tok/s estimates (SSE event rate; prefers llama.cpp's `timings.predicted_per_second` when present) | `38.4` |
-| `tok_per_s_ewma` | EWMA of tok/s over completed requests (feeds future measured routing) | `36.1` |
+| `tok_per_s_ewma` | EWMA of tok/s over **completed** requests (feeds future measured routing). Not a fleet rate: it is how fast one request ran, and the only figure here that says how fast the hardware decodes | `36.1` |
+| `tps_smooth` | tokens/s over a 15-second exponential window fed by the token **arrivals** themselves — the headline number and the graph's series. `tps_now` is a sum of per-request estimates: `0` for a stream's first seconds, a step when a request starts, whatever the survivors say when one finishes. Same traffic, without the geometry of how it was cut up | `34.9` |
+| `tps_1m` `tps_5m` `tps_15m` | the same kernel at 1-, 5- and 15-minute windows — top's load averages, for tokens. 1 m says a backend is busy; 15 m says it has been busy long enough to be worth routing around. All of them decay as a function of the instant **read**, so an idle fleet falls to zero with no timer and no monitoring thread | `21.4` |
+| `tps_peak` | highest one-second bucket since llmp started. Counted in whole seconds because the claim is tokens-per-**second**: a 100-token chunk flushed in 10 ms is 10 000 tok/s for 10 ms and a peak of 100 for the second that holds it. The bucket a stream ends in is never closed by a later token, so a peak is a FLOOR, never an overstatement | `44` |
+| `totals` | since-start counts over completed requests — see "Load and the ledger" | see below |
 | `erase_count` | successful `POST /slots {action:"erase"}` calls issued for evicted bindings (`--erase-on-evict`) | `0` |
 | `oldest_lease_age_s` | age of the longest-held active lease; `0` when idle — wedged-request visibility | `4.2` |
 | `slots_state` | why the KV panel shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (this llama-server has no `/slots`), `off` (`--no-ui-slots`; `--no-ui` does not imply it — the polling feeds `/stats`, which survives it) | `"ok"` |
@@ -399,6 +425,60 @@ cost them the data they came for:
 | `requests_in_flight` | requests inside the pipeline | `1` |
 | `clients_active` | open client connections | `12` |
 | `queued_oldest_age_s` | wait time of the head-of-queue waiter; `0` when no queue | `2.5` |
+| `fleet` | load windows + ledger for the whole fleet. The windows are fed by the fleet's own arrivals, which is **the same number** as the sum of the backends — an exponential kernel is linear — so the header and the cards cannot disagree. `tps_peak` is the fleet's own busiest second and can exceed every backend's (two backends busy in the same second is one fast fleet-second); `totals.peak_active` is the most live sessions held at one instant, so it is neither the sum nor the max of the per-backend peaks | see below |
+
+### Load and the ledger
+
+Every rate on this page is an estimate of **now**; the ledger is a **count** of the
+run. They are built differently on purpose.
+
+The load windows are an exponential kernel over the arrival process, normalised by
+its own area — `rate(t) = ∫ tokens(τ)·e^-(t-τ)/T dτ / T` — which is the same
+construction as `top`'s 1/5/15-minute load averages, applied to tokens:
+
+- **A steady fleet reads true.** The kernel's area is 1, so a constant R reads R on
+  every window: not 12 because an estimator is slow to learn, not 400 because a
+  chunk landed. (Tokens arrive in lumps — llmp throttles progress to one event per
+  second per stream — so the reading carries a bias of about Δ/2T: ~3% under on the
+  15-second window, a fraction of a percent on the minute and above.)
+- **No timer.** The kernel decays as a function of the instant READ. Nothing ticks,
+  so an idle fleet's rate falls to zero on its own and every reader — stream, poll,
+  one `curl` — sees the value for its own instant. llmp has no monitoring thread to
+  do the ticking, and a snapshot rendered with a stamp older than the newest event
+  reads the undecayed sum rather than something inflated.
+- **Linear,** so `fleet` is the sum of the backends and the two cannot drift.
+
+**The since-start ledger** (`totals`, on every backend and in `fleet`) counts
+`EvRequestDone`, exactly one event per request, streamed or not (§7.3), and takes
+its token figures from the upstream's own response `timings`. Nothing here decays,
+and all of it **resets when llmp restarts**: a ledger for this run, not a database.
+
+| field | meaning | example |
+|---|---|---|
+| `requests` | completed requests since llmp started | `431` |
+| `requests_timed` | of those, the ones whose upstream sent response timings — the denominator that keeps `tokens_in` honest. A fleet that "saved $0" because nothing reported a prompt count has a coverage gap, not a cheap fleet | `429` |
+| `tokens_in` | prompt tokens, counted for `requests_timed` only | `1180400` |
+| `tokens_out` | completion tokens, counted from the relayed stream, so known for every request | `96120` |
+| `tokens_cached` | of those prompt tokens, the ones served from the backend's own cache (`timings.cache_n`) — the tokens prefix-caching kept from being recomputed | `1092300` |
+| `cache_hit` | `tokens_cached / tokens_in`; `-1` when nothing reported timings. `-1` is *unknown*, not `0` | `0.9254` |
+| `head_avg_s` | mean seconds to the response head over the requests that were timed; `-1` when none. The same instant the completed table prints as `ttft` — `EvRequestDone` carries no separate first-token stamp (the C8 fact set, llmp-spec §5.6), so this is named after the field that supplies it, not after a precision we do not have. Millisecond resolution has a consequence: a head that arrives in the same millisecond as the request is indistinguishable from no head at all, so an instant backend reads `-1` here rather than `0` | `0.34` |
+| `usd_saved` | what `tokens_in` + `tokens_out` would have cost **rented**, at `meta.cost` | `2.2512` |
+| `peak_active` | high-water mark of requests held at once, sampled at admit from the live-session map — so a burst that opens and closes between two snapshots still counts, and a client retry (Start per attempt, Done once) is still one request | `2` |
+
+**The money basis** (`meta.cost` = `{usd_per_m_prompt, usd_per_m_completion,
+basis}`) is **$1.50 per million prompt tokens, $5.00 per million completion
+tokens**: the middle of the December 2026 band for a generally-available hosted
+API, i.e. "what this traffic would have cost rented at a mid-tier API" — the
+comparison a local fleet is actually making. One pair of constants in one place
+(`status/aggregate.hpp`), and deliberately **not** a flag: two operators comparing
+two dashboards have to be comparing the same assumption, and a flag is how two
+boxes silently start printing different dollars. Cached prompt tokens are billed
+at FULL price, because the saving being estimated is local-vs-rented and
+conservative is the side of an estimate that does not oversell the box. The rate
+rides along in every full document, so the figure is checkable by whoever reads it
+and not only by whoever wrote it. What it cannot see is what a rented API would
+have actually cost — a different model, a batch tier, a subscription — so read it
+as "tokens × a stated rate", which is exactly what it is.
 
 **`bindings_view[]`** (capped): `session` (derived id, `p<hex>`), `backend`,
 `depth` (checkpoints indexed for that session — deeper = more cached

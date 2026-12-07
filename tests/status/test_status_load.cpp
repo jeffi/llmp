@@ -1,0 +1,441 @@
+// status module — the load averages and the since-start ledger the v0.3
+// dashboard renders as `backends[].tps_* / totals` and `fleet` (llmp-spec §5.3,
+// status/aggregate.hpp).
+//
+// Two kinds of thing are pinned here, and the split is deliberate:
+//
+//   · The METER gets exact arithmetic at instants the test writes down.
+//     Throughput owns no clock, so this is the only place "a steady fleet reads
+//     true", "silence decays on its own" and "a peak is a whole second" can be
+//     checked instead of asserted.
+//   · The MODEL gets properties, not values: emit() stamps arrivals with
+//     util::now() itself (the frozen event signature carries no time — see the
+//     NOTE in model.cpp), so no unit test can place an event at a chosen
+//     instant. What IS stable at that level is the relationships: the fleet's
+//     average equals the sum of the backends' at any read instant (a kernel is
+//     linear), a long idle reads exactly zero, and the ledger never decays.
+//
+// The byte-exact /stats golden in test_status.cpp normalises these five numbers
+// to RATE for the same reason: it emits microseconds apart, so its values are
+// stable only to ~1e-6 and a pinned float there would flicker.
+#include <llmp/test/test.hpp>
+
+#include <llmp/status/aggregate.hpp>
+#include <llmp/status/events.hpp>
+#include <llmp/status/model.hpp>
+#include <llmp/util/time.hpp>
+
+#include <cmath>
+#include <string>
+#include <vector>
+
+using namespace llmp;          // test-only convenience (util::, test::)
+using namespace llmp::status;
+using llmp::util::Duration;
+using llmp::util::TimePoint;
+
+namespace {
+
+// An instant the test owns: an offset from now, never a reading of a clock.
+TimePoint at(double secs) {
+  return util::now() + std::chrono::duration_cast<Duration>(
+                           std::chrono::duration<double>(secs));
+}
+// A flat arrival stream: `per_s` tokens every second, starting at t0, for
+// `secs`. One lump per second is the cadence llmp's throttled EvRequestProgress
+// actually delivers at, so this is the shape the meter really sees.
+void stream(Throughput& m, TimePoint t0, double secs, uint64_t per_s) {
+  for (double t = 0.0; t < secs; t += 1.0) {
+    m.add(t0 + std::chrono::duration_cast<Duration>(std::chrono::duration<double>(t)),
+          per_s);
+  }
+}
+bool near(double got, double want, double rel) {
+  if (want == 0.0) return std::fabs(got) <= rel;
+  return std::fabs(got - want) <= std::fabs(want) * rel;
+}
+
+// ------------------------------------------------------------------ meter ---
+
+TEST(test_throughput_nothing_arrived_is_zero) {
+  Throughput m;
+  const TimePoint now = util::now();
+  CHECK_EQ(m.m1(now), 0.0);
+  CHECK_EQ(m.m5(now), 0.0);
+  CHECK_EQ(m.m15(now), 0.0);
+  CHECK_EQ(m.smooth(now), 0.0);
+  CHECK_EQ(m.peak(), 0.0);
+  // A tau this meter does not keep is not a window: 0, never the nearest one.
+  CHECK_EQ(m.avg(now, 7.0), 0.0);
+}
+
+TEST(test_throughput_steady_fleet_reads_true) {
+  // A fleet doing a flat 20 tok/s has to READ 20: not 12 because the estimator
+  // is slow to learn, and not 200 because one chunk landed. Two effects keep the
+  // reading off the continuous ideal, and both are the kernel doing what it was
+  // built to do:
+  //
+  //   · it takes a few taus to stop missing the time BEFORE the traffic started:
+  //     after L seconds of a flat stream it still misses e^-L/tau of the tail, so
+  //     the longest window settles last (the stream below runs 20 000 s, some 22
+  //     taus of the quarter-hour window);
+  //   · a lump is credited at the instant it lands and the read is one lump later
+  //     than the last arrival, so a fleet whose tokens arrive one lump per second
+  //     reads R·x·e^-x/(1-e^-x) for x = Δ/tau — 3% under on the 15-second window,
+  //     0.8% under on the minute, 0.06% on the quarter hour. llmp's progress
+  //     events ARE lumps (one per second per stream), which is exactly what this
+  //     pins instead of pretending it away.
+  Throughput m;
+  // ONE base instant for the whole stream and the read: 20 000 iterations take
+  // milliseconds, and a read taken from a later util::now() would be that much
+  // further from the last lump than the arithmetic below assumes (the loop's own
+  // runtime is not part of the quantity under test).
+  const TimePoint base = util::now();
+  stream(m, base - std::chrono::duration_cast<Duration>(std::chrono::seconds(20000)),
+         20000.0, 20);  // one lump per second, as they arrive
+  const TimePoint now = base;
+  CHECK(near(m.smooth(now), 20.0, 0.05));
+  CHECK(near(m.m1(now), 20.0, 0.02));
+  CHECK(near(m.m5(now), 20.0, 0.01));
+  CHECK(near(m.m15(now), 20.0, 0.005));
+  // And the residual is the closed form of the sum, not a mystery: the error is
+  // O(Δ/tau) and shrinks as the window grows, which is why the headline number
+  // sits on the minute and above rather than on the shortest window.
+  const auto ideal = [](double tau) {
+    const double x = 1.0 / tau;                        // Δ = 1 s
+    return 20.0 * x * std::exp(-x) / (1.0 - std::exp(-x));
+  };
+  CHECK(near(m.smooth(now), ideal(Throughput::kTauSmooth), 1e-6));
+  CHECK(near(m.m1(now), ideal(Throughput::kTau1), 1e-6));
+  CHECK(near(m.m15(now), ideal(Throughput::kTau15), 1e-6));
+}
+
+TEST(test_throughput_silence_decays_without_a_timer) {
+  // Nothing ticked between the traffic and the read: the kernel decays as a
+  // function of the instant READ, which is what lets llmp have no monitoring
+  // thread at all. One tau of silence is EXACTLY e^-1 of the previous value —
+  // same weight, more decay, so this is an identity and not a tolerance.
+  Throughput m;
+  stream(m, at(-600.0), 600.0, 20);  // ten minutes of a flat 20 tok/s
+  CHECK(near(m.m1(at(0.0)), 20.0, 0.05));       // settled, bar the lump bias
+  CHECK(near(m.m1(at(60.0)), m.m1(at(0.0)) * std::exp(-1.0), 1e-6));
+  CHECK(near(m.m15(at(1800.0)), m.m15(at(0.0)) * std::exp(-2.0), 1e-6));
+  // The short window is the one that gives up first — four of its taus of
+  // silence leave e^-4 of a busy fleet — and it is compared with its OWN earlier
+  // value: by then the 1-minute window holds a different sum, and that difference
+  // is the whole point of having three numbers instead of one.
+  CHECK(near(m.smooth(at(60.0)), m.smooth(at(0.0)) * std::exp(-4.0), 1e-6));
+  CHECK_TRUE(m.smooth(at(60.0)) < m.m1(at(60.0)));
+  // An hour of silence leaves e^-60 of the 1-minute window — arithmetically
+  // nothing — while the quarter-hour window still owes the traffic it averaged.
+  CHECK_TRUE(m.m1(at(3600.0)) < 1e-20);
+  CHECK_TRUE(m.m15(at(3600.0)) > 0.0);
+  // Far enough out and even that is exactly zero, so nobody downstream has to
+  // decide for itself when "very small" has finished meaning "busy".
+  CHECK_EQ(m.m1(at(1e6)), 0.0);
+  CHECK_EQ(m.m15(at(1e6)), 0.0);
+  CHECK_EQ(m.peak(), 20.0);  // the peak is a high-water mark: idle time, however
+                             // long, never lowers it
+}
+
+TEST(test_throughput_reads_are_pure_and_never_inflate) {
+  Throughput m;
+  stream(m, at(-30.0), 30.0, 10);
+  const TimePoint read = at(0.0);
+  const double first = m.m5(read);
+  CHECK_EQ(m.m5(read), first);            // a reader cannot move the number
+  // Asking about an instant before the last arrival gets the undecayed value,
+  // never an inflated one: the decay is one-directional whichever way a reader's
+  // clock goes (the fake clock in tests steps, and a snapshot may be rendered at
+  // a stamp older than the newest event).
+  CHECK_EQ(m.m5(at(-25.0)), m.m5(at(-5.0)));
+  CHECK_TRUE(m.m5(at(-25.0)) >= first);
+  CHECK_TRUE(m.m5(at(120.0)) <= first);   // and time only ever takes it down
+}
+
+TEST(test_throughput_peak_counts_whole_seconds) {
+  // "Peak tokens/s" is a tokens-per-SECOND claim, so the buckets are a second
+  // wide and the divisor is the bucket's WIDTH — never the elapsed time the
+  // tokens happened to take. 100 tokens flushed in 6 ms are a burst of 16 000
+  // tok/s for 6 ms and a peak of 100 tok/s for the second that holds them: the
+  // flush is what a network does, the second is what the number claims.
+  Throughput flush;
+  flush.add(at(0.0), 60);
+  flush.add(at(0.0) + std::chrono::milliseconds(6), 40);
+  CHECK_EQ(flush.peak(), 100.0);
+
+  Throughput m;
+  const TimePoint t0 = at(0.0);
+  m.add(t0, 100);
+  m.add(t0 + std::chrono::milliseconds(10), 100);
+  CHECK_EQ(m.peak(), 200.0);   // the open bucket reads as the tokens it holds...
+  m.add(t0 + std::chrono::seconds(2), 40);  // ...closed by the next arrival a
+  CHECK_EQ(m.peak(), 200.0);               // bucket later: 200 stands
+  m.add(t0 + std::chrono::milliseconds(2600), 270);  // the second from +2 s now
+  CHECK_EQ(m.peak(), 310.0);               // holds 310 and wins
+  m.add(t0 + std::chrono::seconds(9), 1);  // closes it; nothing beat 310
+  CHECK_EQ(m.peak(), 310.0);
+
+  // The trailing bucket is a FLOOR, and saying so is the honest half of the
+  // claim: the second a stream ends in is never closed by a later token, so its
+  // 310 tokens count as 310 tok/s rather than the 517 that 0.6 s really held.
+  // Under-counting a peak needs a stream to stop mid-second; overstating one
+  // needs only a flush, which is the common case.
+  Throughput ends;
+  ends.add(t0, 310);
+  ends.add(t0 + std::chrono::milliseconds(600), 0);  // a Done that streamed all
+  CHECK_EQ(ends.peak(), 310.0);
+}
+
+TEST(test_throughput_a_zero_arrival_opens_no_bucket) {
+  // A Done that streamed everything adds nothing to the meter — and must not
+  // open a bucket that would then read as a peak of 0 tokens per second forever.
+  Throughput m;
+  m.add(at(0.0), 0);
+  m.add(at(1.0), 0);
+  CHECK_EQ(m.peak(), 0.0);
+  CHECK_EQ(m.m1(at(0.0)), 0.0);
+}
+
+TEST(test_throughput_fleet_is_the_sum_of_the_backends) {
+  // Linearity: the kernel of a sum is the sum of the kernels, so a fleet figure
+  // computed from the fleet's own arrivals and one computed by adding backends
+  // cannot drift apart at any read instant. This is why the dashboard may add
+  // per-backend numbers in a browser and still agree with llmp's own `fleet`.
+  Throughput a, b, both;
+  const TimePoint t0 = at(-120.0);
+  for (double t = 0.0; t < 120.0; t += 1.0) {
+    const TimePoint when =
+        t0 + std::chrono::duration_cast<Duration>(std::chrono::duration<double>(t));
+    const uint64_t na = static_cast<uint64_t>(7 + (t > 60 ? 13 : 0));  // a lumpy
+    const uint64_t nb = static_cast<uint64_t>(t < 90 ? 25 : 0);        // fleet
+    a.add(when, na);
+    b.add(when, nb);
+    both.add(when, na + nb);
+  }
+  for (const double tau : {Throughput::kTauSmooth, Throughput::kTau1,
+                           Throughput::kTau5, Throughput::kTau15}) {
+    for (const double at_s : {-30.0, 0.0, 90.0, 900.0}) {
+      const TimePoint now = at(at_s);
+      CHECK(near(both.avg(now, tau), a.avg(now, tau) + b.avg(now, tau), 1e-12));
+    }
+  }
+  // The peak is NOT linear: the fleet's busiest second is not each backend's
+  // busiest second at once, which is why the model keeps its own meter.
+  Throughput p1, p2;
+  p1.add(at(0.0), 100);
+  p1.add(at(5.0), 1);
+  p2.add(at(2.0), 200);
+  p2.add(at(5.0), 1);
+  CHECK_TRUE(p1.peak() + p2.peak() > std::fmax(p1.peak(), p2.peak()));
+}
+
+// ------------------------------------------------------------- the ledger ---
+
+TEST(test_ledger_counts_the_upstreams_own_numbers) {
+  StatusModel m;
+  m.emit(EvRequestStart{"pA1b2C3dXe", "jaguar", "chat", true, 2048});
+  m.emit(EvRequestProgress{"pA1b2C3dXe", "jaguar", 40});
+  m.emit(EvRequestDone{"pA1b2C3dXe", "jaguar", 200, Duration{500}, Duration{4000},
+                       80, 25.0, false, false, false,
+                       /*prompt_n=*/200, /*prompt_ms=*/100.0, /*cache_n=*/120});
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  REQUIRE(s.backends.size() == 1);
+  const Totals& t = s.backends[0].totals;
+  CHECK_EQ(t.requests, uint64_t{1});
+  CHECK_EQ(t.requests_timed, uint64_t{1});
+  CHECK_EQ(t.tokens_out, uint64_t{80});     // the Done's total, not the delta
+  CHECK_EQ(t.tokens_in, uint64_t{200});     // the upstream's own prompt count
+  CHECK_EQ(t.tokens_cached, uint64_t{120});
+  CHECK(near(t.cache_hit(), 0.6, 1e-12));
+  CHECK(near(t.head_avg_s(), 0.5, 1e-12));  // 500 ms in seconds
+  // $1.50/M prompt + $5.00/M completion: 200·1.5e-6 + 80·5e-6.
+  CHECK(near(Cost::usd_saved(t), 200.0 * 1.5e-6 + 80.0 * 5e-6, 1e-12));
+  CHECK_EQ(t.peak_active, int64_t{1});
+}
+
+TEST(test_ledger_unknown_is_not_zero) {
+  // A backend that sends no response timings (older llama-server, a proxy in
+  // front of one) has not served 0 prompt tokens. requests_timed is the coverage
+  // figure that makes the rest of the ledger readable rather than flattering.
+  StatusModel m;
+  m.emit(EvRequestStart{"pOne", "old", "chat", true, 10});
+  m.emit(EvRequestDone{"pOne", "old", 200, Duration{0}, Duration{100}, 5, 50.0,
+                       false, false, false, -1, -1.0, -1});
+  const StatusModel::Snapshot snap = m.snapshot(util::now());
+  const Totals& t = snap.backends[0].totals;  // the Snapshot is NAMED: t is read
+                                              // on the following lines, so a
+                                              // reference into the temporary
+                                              // snapshot() returns would dangle
+  CHECK_EQ(t.requests, uint64_t{1});
+  CHECK_EQ(t.requests_timed, uint64_t{0});
+  CHECK_EQ(t.tokens_in, uint64_t{0});
+  CHECK_EQ(t.cache_hit(), -1.0);   // unknown, and rendered "?"
+  CHECK_EQ(t.head_avg_s(), -1.0);  // no head stamp → never measured
+  CHECK_EQ(t.tokens_out, uint64_t{5});  // completion tokens are always known
+}
+
+TEST(test_ledger_counts_each_request_once) {
+  // Progress is cumulative and Done repeats the running total; a one-shot
+  // response emits no Progress at all. Both shapes must land as ONE request with
+  // its own token count — the ledger is the one place the page is allowed to
+  // claim an exact number.
+  StatusModel m;
+  m.emit(EvRequestStart{"pStream", "a", "chat", true, 10});
+  m.emit(EvRequestProgress{"pStream", "a", 30});
+  m.emit(EvRequestProgress{"pStream", "a", 70});
+  m.emit(EvRequestDone{"pStream", "a", 200, Duration{10}, Duration{1000}, 70, 70.0,
+                       false, false, false, 100, 10.0, 0});
+  m.emit(EvRequestStart{"pOneshot", "a", "completion", false, 20});
+  m.emit(EvRequestDone{"pOneshot", "a", 200, Duration{20}, Duration{400}, 60, 150.0,
+                       false, false, false, 50, 5.0, 50});
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  const Totals& t = s.backends[0].totals;
+  CHECK_EQ(t.requests, uint64_t{2});
+  CHECK_EQ(t.tokens_out, uint64_t{130});
+  CHECK_EQ(t.tokens_in, uint64_t{150});
+  CHECK_EQ(t.tokens_cached, uint64_t{50});   // a fully cached prompt, exactly once
+  CHECK_EQ(s.fleet_totals.requests, uint64_t{2});
+  CHECK_EQ(s.fleet_totals.tokens_out, uint64_t{130});
+  CHECK(near(t.head_avg_s(), 0.015, 1e-9));  // (10 ms + 20 ms) / 2
+  // The rate meter saw the same arrivals once each: 130 tokens at one instant
+  // read 130/60 on the 1-minute window (the events are microseconds apart, so
+  // the decay between them and the read is nil).
+  CHECK(near(s.backends[0].rate.m1, 130.0 / 60.0, 1e-3));
+}
+
+TEST(test_peak_active_sees_bursts_the_snapshot_missed) {
+  // Every request finished before anyone looked, and the peak still says two:
+  // concurrency is counted at the admit, not sampled at the read.
+  StatusModel m;
+  for (const char* sess : {"pOne", "pTwo"}) {
+    m.emit(EvRequestStart{sess, "jaguar", "chat", true, 10});
+  }
+  for (const char* sess : {"pOne", "pTwo"}) {
+    m.emit(EvRequestDone{sess, "jaguar", 200, Duration{10}, Duration{10}, 1, 100.0,
+                         false, false, false, -1, -1.0, -1});
+  }
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  CHECK_EQ(s.backends[0].active, 0);   // nothing in flight at the read...
+  CHECK_EQ(s.backends[0].totals.peak_active, int64_t{2});  // ...was never true
+  CHECK_EQ(s.fleet_totals.peak_active, int64_t{2});
+}
+
+TEST(test_restarts_of_a_session_do_not_inflate_the_peak) {
+  // Start REPLACES a stale live entry rather than growing the map, so the fleet
+  // peak is the peak of live.size() — the very number /stats reports as
+  // requests_in_flight — and not of a request counter.
+  StatusModel m;
+  m.emit(EvRequestStart{"pSame", "a", "chat", true, 10});
+  m.emit(EvRequestStart{"pSame", "a", "chat", true, 10});  // no Done between
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  CHECK_EQ(s.in_flight, 1);
+  CHECK_EQ(s.fleet_totals.peak_active, int64_t{1});
+  // Both sides read 1: the peak counts LIVE REQUESTS (keyed by session), not
+  // admits, so the second Start is the same request arriving again — which is
+  // what makes the per-backend figure comparable with the `slots x/y` the same
+  // card shows, and with requests_in_flight at the root.
+  CHECK_EQ(s.backends[0].totals.peak_active, int64_t{1});
+}
+
+TEST(test_fleet_average_is_the_sum_of_the_backends) {
+  // The relationship test the model level CAN pin exactly: both sides are read
+  // at one instant, and the kernel is linear, so llmp's own fleet numbers and
+  // what a browser gets by adding the backends' agree to the last digit.
+  StatusModel m;
+  for (int i = 0; i < 40; ++i) {
+    m.emit(EvRequestProgress{"pA", "alpha", static_cast<uint64_t>(i + 1)});
+    m.emit(EvRequestProgress{"pB", "beta", static_cast<uint64_t>(2 * (i + 1))});
+  }
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  REQUIRE(s.backends.size() == 2);
+  const auto sum = [](const std::vector<StatusModel::BackendSnap>& bs,
+                      double StatusModel::RateSnap::*f) {
+    double out = 0.0;
+    for (const auto& b : bs) out += b.rate.*f;
+    return out;
+  };
+  CHECK(near(s.fleet_rate.smooth, sum(s.backends, &StatusModel::RateSnap::smooth),
+             1e-9));
+  CHECK(near(s.fleet_rate.m1, sum(s.backends, &StatusModel::RateSnap::m1), 1e-9));
+  CHECK(near(s.fleet_rate.m5, sum(s.backends, &StatusModel::RateSnap::m5), 1e-9));
+  CHECK(near(s.fleet_rate.m15, sum(s.backends, &StatusModel::RateSnap::m15), 1e-9));
+}
+
+TEST(test_idle_fleet_reads_zero_and_the_ledger_does_not_decay) {
+  // An hour from now the load numbers are exactly zero — nobody had to tick for
+  // that. The counters are not a window and must not evaporate with it: money
+  // saved is a claim about work that happened.
+  StatusModel m;
+  m.emit(EvRequestStart{"pA", "a", "chat", true, 10});
+  m.emit(EvRequestProgress{"pA", "a", 100});
+  m.emit(EvRequestDone{"pA", "a", 200, Duration{10}, Duration{1000}, 100, 100.0,
+                       false, false, false, 1000, 10.0, 500});
+  const StatusModel::Snapshot busy = m.snapshot(util::now());
+  CHECK_TRUE(busy.backends[0].rate.m1 > 0.0);
+  // An hour on, each window has decayed by exactly the ratio of its tau: the
+  // 1-minute one by e^-60 (arithmetically gone), the 15-minute one by only
+  // e^-4, which is what an average over fifteen minutes owes a fleet that was
+  // busy an hour ago. Nothing ticked to make this happen — the kernel decays as
+  // a function of the instant read.
+  const StatusModel::Snapshot hour = m.snapshot(at(3600.0));
+  CHECK(near(hour.backends[0].rate.m1, busy.backends[0].rate.m1 * std::exp(-60.0),
+             1e-6));
+  CHECK(near(hour.backends[0].rate.m15,
+             busy.backends[0].rate.m15 * std::exp(-4.0), 1e-6));
+  CHECK_TRUE(hour.backends[0].rate.m1 < 1e-20);
+  // Far enough out and they are EXACTLY zero: an idle fortnight is not a slow
+  // fleet, and the page never has to decide when "very small" means idle.
+  const StatusModel::Snapshot gone = m.snapshot(at(1e6));
+  CHECK_EQ(gone.backends[0].rate.smooth, 0.0);
+  CHECK_EQ(gone.backends[0].rate.m1, 0.0);
+  CHECK_EQ(gone.backends[0].rate.m15, 0.0);
+  CHECK_EQ(gone.fleet_rate.m5, 0.0);
+  // The ledger is not a window: money saved describes work that happened, so it
+  // does not evaporate with the traffic that produced it.
+  CHECK_EQ(gone.backends[0].totals.tokens_out, busy.backends[0].totals.tokens_out);
+  CHECK_EQ(gone.fleet_totals.tokens_in, busy.fleet_totals.tokens_in);
+  // A peak is a high-water mark: idle time does not lower it.
+  CHECK_EQ(gone.backends[0].rate.peak, busy.backends[0].rate.peak);
+  CHECK_TRUE(gone.backends[0].rate.peak > 0.0);
+}
+
+TEST(test_backends_that_never_spoke_are_quiet_not_absent) {
+  // A configured backend with no traffic has no mirror at all. It must still
+  // render zeros rather than missing fields — a fleet of three where two are
+  // idle is a fact the page has to be able to draw.
+  StatusModel m;
+  m.emit(EvRequestStart{"pA", "alpha", "chat", true, 10});
+  m.emit(EvRequestDone{"pA", "alpha", 200, Duration{10}, Duration{10}, 1, 100.0,
+                       false, false, false, 1, 1.0, 0});
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  REQUIRE(s.backends.size() == 1);
+  CHECK_EQ(s.backends[0].name, std::string("alpha"));
+  CHECK_TRUE(s.backends[0].rate.peak > 0.0);
+  // beta exists only as a gauge row, so the merge leaves it at its defaults.
+  StatusModel::Snapshot s2 = m.snapshot(util::now());
+  StatusModel::BackendSnap beta{};
+  beta.name = "beta";
+  s2.backends.push_back(beta);
+  CHECK_EQ(s2.backends.back().totals.requests, uint64_t{0});
+  CHECK_EQ(s2.backends.back().rate.m1, 0.0);
+  CHECK_EQ(s2.backends.back().totals.cache_hit(), -1.0);
+}
+
+TEST(test_cost_is_the_rate_it_claims) {
+  // The number on the page says "at $1.50/M in, $5.00/M out"; this is the other
+  // half of that sentence, and the doc line that prints it has to agree.
+  Totals t;
+  t.tokens_in = 1'000'000;
+  t.tokens_out = 1'000'000;
+  CHECK(near(Cost::usd_saved(t), Cost::kUsdPerMPrompt + Cost::kUsdPerMCompletion,
+             1e-12));
+  CHECK(near(Cost::usd_saved(t), 6.5, 1e-12));
+  CHECK_EQ(Cost::usd_saved(Totals{}), 0.0);
+  CHECK_CONTAINS(std::string(Cost::kBasis), "1.50");
+  CHECK_CONTAINS(std::string(Cost::kBasis), "5.00");
+}
+
+}  // namespace
+
+TEST_MAIN()

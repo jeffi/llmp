@@ -92,6 +92,8 @@ class StatusModel : public StatusSink {          // thread-safe
                        util::TimePoint last_ok, last_down_since /*epoch if up*/;
                        double tps_now;         // sum of live reqs on this backend
                        double tok_per_s_ewma;  // EWMA over completed records
+                       RateSnap rate;          // smoothed + 1/5/15 m tok/s, peak
+                       Totals totals;          // since-start ledger (both §2.5)
                        uint64_t erase_count;   // via gauge pull (C18)
                        double oldest_lease_age_s; };  // longest-held active lease
                        // on this backend, 0 if none — stall observability,
@@ -109,6 +111,12 @@ class StatusModel : public StatusSink {          // thread-safe
                     int queue_depth, bindings_total, in_flight;
                     double queued_oldest_age_s; // head-of-queue waiter age,
                                                 // global (C18 gauge; §5.3)
+                    RateSnap fleet_rate;        // the fleet's own kernel: EQUAL to
+                                                // the sum of backends[].rate for
+                                                // the windows (a kernel is linear)
+                    Totals fleet_totals;        // summed ledgers, except
+                                                // peak_active = max of live.size()
+                                                // seen at any admit (§2.5)
                     std::vector<Record> recent; // ring contents, newest first
                     util::TimePoint t; };
   void emit(const StatusEvent&) override;       // applies event to state
@@ -203,6 +211,48 @@ class ViewThread {   // owns one thread; wakes on model change or tick
 Views render on **their own thread** — console writes (blocking stderr,
 flow-controlled terminals) must never stall request workers or the ticker.
 
+
+### 2.5 `<llmp/status/aggregate.hpp>` (v0.3)
+
+The two value types the snapshot exposes, and the only place either is computed.
+No clock, no thread, no lock: every method takes the instant it describes.
+
+```cpp
+class Throughput {                       // top's load averages, for tokens
+ public:
+  static constexpr double kTauSmooth = 15.0, kTau1 = 60.0, kTau5 = 300.0,
+                        kTau15 = 900.0;  // seconds
+  static constexpr double kPeakBucketS = 1.0;
+  void add(util::TimePoint t, uint64_t tokens);          // ARRIVALS, deduplicated
+  double smooth/m1/m5/m15(util::TimePoint now) const;    // avg(now, tau)
+  double avg(util::TimePoint now, double tau_s) const;   // 0 for an unknown tau
+  double peak() const;                                   // best 1 s since start
+};                                       // avg() is const: a read never mutates
+struct Totals { uint64_t requests, requests_timed, tokens_in, tokens_out,
+                tokens_cached;
+                uint64_t head_n; double head_sum_s;   // mean = sum/n, NOT per-request
+                int64_t peak_active;                  // high-water, not a sum
+                double head_avg_s() const;  // -1 when head_n == 0: NOT measured
+                double cache_hit() const;   // -1 when tokens_in == 0: NOT zero
+                Totals& operator+=(const Totals&); }; // peak_active is max, tokens add
+struct Cost { static constexpr double kUsdPerMPrompt = 1.5, kUsdPerMCompletion = 5.0;
+              static constexpr const char* kBasis;    // printed beside every figure
+              static double usd_saved(const Totals&); // the ONLY rate, on purpose
+};
+```
+
+`head_avg_s` is a mean of `ttft` (time to the upstream response HEAD), because the
+C8 fact set carries no first-token stamp — llmp-spec §5.6. The dashboard labels it
+"first tok" and the ledger names the field that supplies it: `t_head − t_start`.
+
+`Throughput` keeps Σ tokens·e^-(t_last − t_i)/tau per window, so the value is the
+kernel evaluated at the newest arrival and a read at `now > t_last` multiplies in
+the remaining decay. `now <= t_last` returns the undecayed sum, which is what makes
+`avg()` monotone in the read instant and stops a stale snapshot's stamp from
+inflating a rate. `peak()` counts whole `kPeakBucketS` buckets: the divisor is the
+bucket's width, never the elapsed time the tokens took, so a chunk flush is a
+100 tok/s second and not a 10 000 tok/s one.
+
 ## 3. Console format (pinned by golden tests)
 
 ```
@@ -255,6 +305,32 @@ flow-controlled terminals) must never stall request workers or the ticker.
     extension `timings.predicted_per_second` when the response carries it,
     else tokens/dur-after-first-token;
   - `tps_now` per backend = sum of its live requests' est_tps.
+
+- **Load windows and the ledger** (`status/aggregate.hpp`, §2.5; llmp-spec §5.3
+  `tps_*`/`totals`/`fleet`). These are NOT another copy of the estimate above:
+  `tps_now` measures STREAMS (a per-request 2 s estimator that is 0 for a stream's
+  first seconds and dies with it), `Throughput` measures the ARRIVAL PROCESS, which
+  is the only thing a fleet's "tokens/s" has ever meant.
+  - `EvRequestProgress` feeds the DELTA (`tokens` is cumulative; storing the delta
+    is what keeps Progress→Done from feeding a token twice) and `EvRequestDone`
+    feeds whatever Progress had not reached — a one-shot response emits no Progress
+    at all, so without that lump a whole response would be invisible to the meters.
+  - `Totals` is fed ONLY by `EvRequestDone`, exactly one event per request (§7.3:
+    Start is per attempt, Done once), which is what makes the ledger counts.
+    `peak_active` is the exception: sampled at `EvRequestStart` from the live map
+    (keyed by session, so a retry is one request) because a high-water mark that
+    waited for a read would miss every burst that opened and closed between two
+    snapshots. Per backend it counts that backend's live sessions; the fleet counts
+    `live.size()`, which is what `in_flight` reports at the same instant.
+  - The ledger's token figures are the upstream's own (`prompt_n`, `cache_n`), so
+    `requests_timed` is carried as their denominator: prompt counts exist only when
+    the backend sent response timings, and "nothing reported" must not be printable
+    as "zero tokens in" — hence `-1` for `cache_hit`/`head_avg_s`, the same
+    unknown-sentinel `slots_detail.n_cache` uses. `head_avg_s` counts only
+    `ttft > 0` for the same reason in the other direction: `ms_between` returns 0
+    both for "no head was ever received" (`t_head` still epoch-zero) and for "the
+    head arrived within the same millisecond", and the event cannot tell those
+    apart, so the ledger says unknown rather than inventing a fast backend.
 - Model handles out-of-order/late events gracefully (Done without Start →
   create+close ephemeral entry).
 - `snapshot()` is the read path for **converged state** (console, JSONL, /stats,
@@ -298,7 +374,18 @@ flow-controlled terminals) must never stall request workers or the ticker.
   held-set assertion that L4 is never held across a gauge callback.
 - `test_render_stats`: output matches llmp-spec §5.3 field-by-field (pinned
   field list is SHARED across llmp variants — same golden file in both builds;
-  includes `oldest_lease_age_s` and `queued_oldest_age_s`). Byte-exact against a
+  includes `oldest_lease_age_s` and `queued_oldest_age_s`, and the v0.3 load
+  windows (`tps_smooth/1m/5m/15m/peak` per backend, `fleet` at the root), the
+  per-backend and fleet `totals` ledger and `meta.cost`. The five load windows are
+  the ONLY normalised value in the golden: `emit()` stamps arrivals with
+  `util::now()` (the frozen event signature carries no time), so the golden's events
+  land microseconds apart and each window reads Σtokens·e^-ε/tau/tau for an ε the
+  scheduler owns — pinning that byte-exact would pin this machine's thread
+  scheduling. What the windows MEAN is pinned to the last digit instead, at instants
+  a test writes down, in `test_status_load.cpp` (`Throughput` owns no clock, which
+  is what makes that possible). The two EMPTY-document goldens stay byte-exact with
+  no normalisation: with no events there is no arrival instant for a clock to vary.
+  Byte-exact against a
   whole-document golden, so the **v0.3 envelope is pinned too**: `schema`, `t` and
   `wall_t` rendered from the injected time (never a clock read), `meta` from the
   caller's `StatsMeta`, `live`, `events[]` with their delivery `seq`, and an empty

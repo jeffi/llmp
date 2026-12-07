@@ -106,6 +106,21 @@ void StatusModel::emit(const StatusEvent& ev) {
           lr.start = t;
           lr.last_progress = t;
           lr.tps = TpsEstimator{};
+          // Concurrency, counted where it is CREATED and from the LIVE MAP
+          // rather than the mirror's counter: the map is keyed by SESSION, so a
+          // retry (Start per attempt, Done once — pipeline §7.3) is still one
+          // request, and the peak means the same thing as the in_flight the
+          // snapshot reports. Sampled at the transition because a high-water
+          // mark that waited for a read would miss every burst that opened and
+          // closed in between (v0.3 dashboard, §5.3 totals.peak_active).
+          int on_backend = 0;
+          for (const auto& [who, lr_now] : s.live)
+            if (lr_now.backend == e.backend) on_backend += 1;
+          BackendMirror& bm = mirror_for(e.backend);
+          if (static_cast<int64_t>(on_backend) > bm.totals.peak_active)
+            bm.totals.peak_active = on_backend;
+          const int64_t live_now = static_cast<int64_t>(s.live.size());
+          if (live_now > s.fleet_peak_active) s.fleet_peak_active = live_now;
         } else if constexpr (std::is_same_v<E, EvRequestProgress>) {
           auto it = s.live.find(e.session);
           if (it == s.live.end()) {  // out-of-order tolerance (no Start → create)
@@ -116,18 +131,53 @@ void StatusModel::emit(const StatusEvent& ev) {
             lr.last_progress = t;
             it = s.live.find(e.session);
           }
+          // Cumulative in, delta stored: the load meters want ARRIVALS, and a
+          // token must be counted once — Done adds only what Progress had not
+          // reached, so Progress→Done cannot double-feed.
+          const uint64_t had = it->second.tokens;
+          const uint64_t fresh = e.tokens > had ? e.tokens - had : 0;
           it->second.tokens = e.tokens;  // cumulative SSE events
           it->second.last_progress = t;
           it->second.tps.add(t, e.tokens);
+          if (fresh > 0) {
+            mirror_for(e.backend).rate.add(t, fresh);
+            s.fleet_rate.add(t, fresh);
+          }
         } else if constexpr (std::is_same_v<E, EvRequestDone>) {
           auto it = s.live.find(e.session);
           const util::TimePoint start =
               it != s.live.end() ? it->second.start : t - e.dur;  // Done-without-
           const uint64_t req_bytes =
               it != s.live.end() ? it->second.req_bytes : 0;  // Start-carried
+          const uint64_t streamed =
+              it != s.live.end() ? it->second.tokens : 0;
           if (it != s.live.end()) s.live.erase(it);               // Start creates
           auto& b = mirror_for(e.backend);                        // + closes an
           if (b.active > 0) b.active -= 1;                        // ephemeral
+          // The rest of this request's tokens reached the load meters here: a
+          // stream reports every event already (fresh == 0), a one-shot response
+          // emits NO Progress at all and arrives whole.
+          const uint64_t fresh = e.tokens > streamed ? e.tokens - streamed : 0;
+          if (fresh > 0) {
+            b.rate.add(t, fresh);
+            s.fleet_rate.add(t, fresh);
+          }
+          // The ledger. Done is exactly one event per request (pipeline §7.3:
+          // Start is per attempt, Done once), so these are COUNTS, not estimates.
+          Totals& tot = b.totals;
+          tot.requests += 1;
+          tot.tokens_out += e.tokens;  // SSE events while streaming, the
+                                       // backend's own tokens.count otherwise
+          if (e.prompt_n >= 0) {       // -1 = the backend sent no timings, and a
+            tot.requests_timed += 1;   // prompt count that was never reported is
+            tot.tokens_in += static_cast<uint64_t>(e.prompt_n);  // not a zero
+            if (e.cache_n > 0)
+              tot.tokens_cached += static_cast<uint64_t>(e.cache_n);
+          }
+          if (e.ttft > util::Duration{0}) {  // head seen: the same instant the
+            tot.head_n += 1;                 // completed table prints as ttft
+            tot.head_sum_s += std::chrono::duration<double>(e.ttft).count();
+          }
           if (e.tps > 0.0)
             b.tok_ewma =
                 b.tok_ewma == 0.0 ? e.tps : b.tok_ewma + 0.3 * (e.tps - b.tok_ewma);
@@ -242,7 +292,23 @@ StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
     bs->last_ok = m.last_ok;
     bs->last_down_since = m.last_down_since;
     bs->tok_per_s_ewma = m.tok_ewma;
+    // Load and ledger (v0.3 dashboard). The windows are READ at `now`, which is
+    // what makes them decay without a timer: a backend that stopped producing
+    // an hour ago reads 0.001, not its last busy value (aggregate.hpp).
+    bs->rate = RateSnap{m.rate.smooth(now), m.rate.m1(now), m.rate.m5(now),
+                        m.rate.m15(now), m.rate.peak()};
+    bs->totals = m.totals;
+    s.fleet_totals += m.totals;
   }
+  // The fleet's own meter, not a sum of the backends'. The AVERAGES would be
+  // identical either way (an exponential kernel is linear — test_throughput
+  // pins it); the PEAK is not, because the busiest second of the fleet is not
+  // the busiest second of each backend at once.
+  if (static_cast<int64_t>(st.fleet_peak_active) > s.fleet_totals.peak_active)
+    s.fleet_totals.peak_active = st.fleet_peak_active;
+  s.fleet_rate = RateSnap{st.fleet_rate.smooth(now), st.fleet_rate.m1(now),
+                          st.fleet_rate.m5(now), st.fleet_rate.m15(now),
+                          st.fleet_rate.peak()};
   std::sort(s.backends.begin(), s.backends.end(),
             [](const BackendSnap& a, const BackendSnap& b) { return a.name < b.name; });
 

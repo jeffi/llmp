@@ -28,6 +28,26 @@ void sink_flush() { std::fflush(stderr); }
 
 namespace {
 
+// The since-start ledger (§5.3, v0.3 dashboard): exact counts, because Done is
+// exactly one event per request (pipeline §7.3) and the prompt/cache numbers are
+// the upstream's own timings rather than anything llmp estimated. The two
+// derived figures carry -1 when there is nothing to derive them from, so a
+// backend that never reported a timing renders as UNKNOWN, never as 0% cached
+// or 0s to first byte.
+json::Value totals_json(const Totals& t) {
+  json::Value v = json::Value::object();
+  v["requests"] = json::Value(static_cast<int64_t>(t.requests));
+  v["requests_timed"] = json::Value(static_cast<int64_t>(t.requests_timed));
+  v["tokens_in"] = json::Value(static_cast<int64_t>(t.tokens_in));
+  v["tokens_out"] = json::Value(static_cast<int64_t>(t.tokens_out));
+  v["tokens_cached"] = json::Value(static_cast<int64_t>(t.tokens_cached));
+  v["cache_hit"] = json::Value(t.cache_hit());
+  v["head_avg_s"] = json::Value(t.head_avg_s());
+  v["usd_saved"] = json::Value(Cost::usd_saved(t));
+  v["peak_active"] = json::Value(t.peak_active);
+  return v;
+}
+
 const char* level_name(util::LogLevel l) {  // same spelling as util/log.cpp
   switch (l) {
     case util::LogLevel::Error: return "error";
@@ -381,6 +401,14 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     meta["ui_slots"] = json::Value(req.meta.ui_slots);
     meta["ui_interval_s"] = json::Value(req.meta.ui_interval_s);
     meta["ui_slots_interval_s"] = json::Value(req.meta.ui_slots_interval_s);
+    // Every usd_saved in this document is those two numbers and nothing else
+    // (aggregate.hpp). Sent with the identity because a dollar figure without
+    // its rate is not a fact anyone can check.
+    json::Value cost = json::Value::object();
+    cost["usd_per_m_prompt"] = json::Value(Cost::kUsdPerMPrompt);
+    cost["usd_per_m_completion"] = json::Value(Cost::kUsdPerMCompletion);
+    cost["basis"] = json::Value(std::string(Cost::kBasis));
+    meta["cost"] = std::move(cost);
     root["meta"] = std::move(meta);
   }
 
@@ -401,6 +429,16 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     e["down_since"] = seconds_value(b.last_down_since);
     e["tps_now"] = json::Value(b.tps_now);
     e["tok_per_s_ewma"] = json::Value(b.tok_per_s_ewma);
+    // Load (§5.3, v0.3). tps_now is a SUM OF PER-REQUEST ESTIMATES, so it steps
+    // every time a request starts or finishes — that is the spikiness a reader
+    // sees. These are the backend's own arrival rate through exponential windows
+    // (status/aggregate.hpp): the 1-minute number cannot be moved by one
+    // request, and tps_peak counts whole one-second buckets, not samples.
+    e["tps_smooth"] = json::Value(b.rate.smooth);
+    e["tps_1m"] = json::Value(b.rate.m1);
+    e["tps_5m"] = json::Value(b.rate.m5);
+    e["tps_15m"] = json::Value(b.rate.m15);
+    e["tps_peak"] = json::Value(b.rate.peak);
     e["erase_count"] = json::Value(static_cast<int64_t>(b.erase_count));
     e["oldest_lease_age_s"] = json::Value(b.oldest_lease_age_s);
     // KV slot detail (§5.3, v0.3). `slots_state` is ALWAYS a string from the
@@ -419,10 +457,10 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
         r["state"] = json::Value(sl.state);
         r["n_ctx"] = json::Value(sl.n_ctx);
         r["n_prompt"] = json::Value(sl.n_prompt);
-        // -1 is the "backend did not say" sentinel from Adapter — kept as a
-        // NUMBER rather than dropped so the panel draws an unknown bar instead
-        // of a zero-filled one (a full cache and an unreported one are not the
-        // same news).
+        // -1 is the "backend did not say" sentinel from Adapter (n_prompt
+        // carries the same one) — kept as a NUMBER rather than dropped so the
+        // panel draws an unknown bar instead of a zero-filled one (a full cache
+        // and an unreported one are not the same news).
         r["n_cache"] = json::Value(sl.n_cache);
         r["n_predict"] = json::Value(sl.n_predict);
         r["cache_prompt"] = json::Value(sl.cache_prompt);
@@ -430,6 +468,7 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
       }
       e["slots_detail"] = array_of(rows);
     }
+    e["totals"] = totals_json(b.totals);
     backends.push_back(std::move(e));
   }
   root["backends"] = array_of(backends);
@@ -441,6 +480,25 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
   root["requests_in_flight"] = json::Value(static_cast<int64_t>(s.in_flight));
   root["clients_active"] = json::Value(static_cast<int64_t>(s.clients_active));
   root["queued_oldest_age_s"] = json::Value(s.queued_oldest_age_s);
+
+  // Fleet-wide load and ledger (§5.3, v0.3), deliberately above the ?view=core
+  // cut: an SSE tick frame re-sends exactly what moves, and these move every
+  // second. tps_now is the sum of the backends' (that is what it means); the
+  // windows come from the fleet's own meter, so tps_peak is the fleet's busiest
+  // SECOND rather than a sum of per-backend peaks (model.cpp).
+  {
+    json::Value f = json::Value::object();
+    double sum_now = 0.0;
+    for (const auto& b : s.backends) sum_now += b.tps_now;
+    f["tps_now"] = json::Value(sum_now);
+    f["tps_smooth"] = json::Value(s.fleet_rate.smooth);
+    f["tps_1m"] = json::Value(s.fleet_rate.m1);
+    f["tps_5m"] = json::Value(s.fleet_rate.m5);
+    f["tps_15m"] = json::Value(s.fleet_rate.m15);
+    f["tps_peak"] = json::Value(s.fleet_rate.peak);
+    f["totals"] = totals_json(s.fleet_totals);
+    root["fleet"] = std::move(f);
+  }
 
   // ---- the live rows: the in-flight list the console always had and /stats
   // never did. Full session ids (§3: only the console truncates), ordered by

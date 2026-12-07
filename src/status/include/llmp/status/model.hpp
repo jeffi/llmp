@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <llmp/status/aggregate.hpp>
 #include <llmp/status/events.hpp>
 #include <llmp/util/ring.hpp>
 #include <llmp/util/time.hpp>
@@ -16,6 +17,10 @@ namespace llmp::status {
 
 class StatusModel : public StatusSink {          // thread-safe
  public:
+  // Tokens/s as the dashboard reads it: the smoothed value it puts on the
+  // headline, the three load averages, and the best one-second bucket since
+  // start. All five are one Throughput read at the snapshot instant (§5.3).
+  struct RateSnap { double smooth = 0, m1 = 0, m5 = 0, m15 = 0, peak = 0; };
   struct LiveReq { std::string session, backend; uint64_t tokens;
                    double est_tps; util::TimePoint start, last_progress;
                    // v0.3 dashboard: the in-flight row needs what the console
@@ -62,6 +67,11 @@ class StatusModel : public StatusSink {          // thread-safe
                        double slots_age_s = -1.0;
                        std::string slots_note;
                        std::vector<SlotSnap> slots_detail;
+                       // ---- load and the ledger (v0.3 dashboard). Event-fed,
+                       // unlike the polled KV rows: every number below came from
+                       // an arrival this model was told about. ----
+                       RateSnap rate;         // smoothed tokens/s (aggregate.hpp)
+                       Totals totals;         // since start, exact
                      };
   struct Snapshot { std::vector<BackendSnap> backends;
                     std::vector<LiveReq> live;
@@ -72,6 +82,13 @@ class StatusModel : public StatusSink {          // thread-safe
                     double queued_oldest_age_s; // head-of-queue waiter age,
                                                 // global (C18 gauge; §5.3)
                     std::vector<Record> recent; // ring contents, newest first
+                    // ---- fleet-wide load and ledger (v0.3 dashboard). The
+                    // rates come from the fleet's OWN meter (so its peak is a
+                    // peak of the fleet, not a sum of per-backend peaks), and
+                    // the averages are the exact sum of the backends' kernels —
+                    // linearity makes those two statements agree (aggregate.hpp).
+                    RateSnap fleet_rate;
+                    Totals fleet_totals;
                     util::TimePoint t; };
   void emit(const StatusEvent&) override;       // applies event to state
   Snapshot snapshot(util::TimePoint now) const;
@@ -115,6 +132,10 @@ class StatusModel : public StatusSink {          // thread-safe
     util::TimePoint last_ok{};
     util::TimePoint last_down_since{};  // epoch while up (contract above)
     double tok_ewma = 0.0;            // EWMA (α=0.3) over done-record tps
+    // ---- v0.3 dashboard: load and the ledger, fed by the same events ----
+    Throughput rate;                  // tokens/s, load-average windows
+    Totals totals;                    // since start; .peak_active is this
+                                      // mirror's high-water active count
   };
   struct Sample { util::TimePoint t; uint64_t tokens; };
   struct TpsEstimator {               // status.md §4: 2 s sliding window,
@@ -149,6 +170,12 @@ class StatusModel : public StatusSink {          // thread-safe
     uint64_t seq_dropped = 0;             // events dropped from ring front
     int global_queue = 0;                 // EvQueue backend == ""
     bool have_global_queue = false;
+    // v0.3 dashboard: the fleet's OWN throughput meter. Its averages are the
+    // same numbers you get by adding the backends' (kernels are linear — the
+    // test pins it), but its peak is the peak of the whole fleet in one second,
+    // which no sum of per-backend peaks can give.
+    Throughput fleet_rate;
+    int64_t fleet_peak_active = 0;    // high-water of live.size() == in_flight
   };
   std::function<void(Snapshot&)> pull_gauges_;  // M0 placeholder state
   mutable Impl impl_;                  // L4-guarded; const snapshot()/
