@@ -115,6 +115,13 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .backend-metrics b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
 .backend-err { color: var(--err); }
 
+/* One backend's since-start ledger: counts, not rates, so it is quieter than the
+   metrics above it — those change every second, this only changes when a request
+   finishes. */
+.ledger { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-faint);
+  font-size: 11px; margin-top: 4px; }
+.ledger b { color: var(--fg-dim); font-weight: 500; font-variant-numeric: tabular-nums; }
+
 .backend-body { display: flex; gap: 14px; align-items: flex-end; margin-top: 6px; }
 .slots { display: flex; gap: 2px; flex: 0 1 auto; }
 .slot {

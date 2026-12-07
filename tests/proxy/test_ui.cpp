@@ -368,6 +368,14 @@ TEST(stream_frames_the_document_then_the_events) {
   CHECK_TRUE(snap.has("schema") && snap.has("meta") && snap.has("backends"));
   CHECK_TRUE(snap.has("live") && snap.has("recent") && snap.has("events"));
   CHECK_TRUE(snap.has("bindings_view") && snap.has("capabilities"));
+  // v0.3 aggregate stats (llmp-spec §5.3): the load windows and the ledger are on
+  // the document a reader renders first, and the document says WHICH rate made its
+  // usd_saved.
+  CHECK_TRUE(snap.has("fleet") && snap.at("fleet").has("totals"));
+  CHECK_TRUE(snap.at("meta").has("cost"));
+  CHECK_TRUE(snap.at("meta").at("cost").has("usd_per_m_completion"));
+  CHECK_TRUE(snap.at("backends").at(size_t{0}).has("tps_smooth") &&
+             snap.at("backends").at(size_t{0}).has("totals"));
   // The snapshot carries an id, and it is the reader's resume cursor.
   CHECK_FALSE(id_before(s.body(), "snapshot").empty());
 
@@ -389,6 +397,23 @@ TEST(stream_frames_the_document_then_the_events) {
   CHECK_TRUE(t.has("backends") && t.has("live") && t.has("requests_in_flight"));
   CHECK_FALSE(t.has("meta") || t.has("recent") || t.has("events") ||
               t.has("bindings_view"));
+
+  // `fleet` is INSIDE that cut, and this is the assertion that proves it: the
+  // header's tok/s tile, its load averages and the "since start" panel read this
+  // block, so a tick that omitted it would leave a streaming page showing the
+  // snapshot's rate and ledger until the reader reloaded. The request above has
+  // already returned 200, so the ledger is not merely present — it is notched,
+  // which is what distinguishes a live fleet figure from a stale copy.
+  REQUIRE_MSG(t.has("fleet"), "tick frame carries no fleet block: " + tick);
+  const json::Value& f = t.at("fleet");
+  CHECK_TRUE(f.at("tps_now").is_number() && f.at("tps_smooth").is_number() &&
+             f.at("tps_1m").is_number() && f.at("tps_peak").is_number());
+  CHECK_TRUE(f.at("totals").at("requests").as_int() >= 1);
+  CHECK_TRUE(f.at("totals").at("tokens_out").as_int() >= 1);
+  // The same on the backend's own card: it shows its line, not the fleet's.
+  const json::Value& bt = t.at("backends").at(size_t{0}).at("totals");
+  CHECK_TRUE(bt.at("requests").as_int() >= 1);
+  CHECK_TRUE(t.at("backends").at(size_t{0}).has("tps_15m"));
 
   // The event frames are the JSONL record shape plus seq/t (status.md §3), so
   // one event type lands in both contracts at once.

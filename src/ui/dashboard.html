@@ -41,9 +41,16 @@
       </div>
       <div class="graph">
         <canvas id="graph-rate" width="800" height="110"></canvas>
-        <div class="graph-label">tok/s across fleet · <span id="graph-rate-max"></span></div>
+        <div class="graph-label">tok/s across fleet, smoothed over 15 s ·
+          <span id="graph-rate-max"></span></div>
       </div>
     </div>
+  </section>
+
+  <section id="since" class="panel">
+    <h2>since start <span class="hint">exact counts over completed requests, not a
+      window · dollars at <span id="cost-basis">a rate this llmp did not state</span></span></h2>
+    <dl class="kv" id="fleet-kv"></dl>
   </section>
 
   <section id="live" class="panel">

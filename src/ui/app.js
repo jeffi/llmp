@@ -28,9 +28,10 @@
     if (text !== undefined && text !== null) n.textContent = text;
     return n;
   };
-  const row = (pairs) => {
+  const row = (pairs, tip) => {
     const d = document.createElement('div');
     d.append(el('dt', null, pairs[0]), el('dd', null, pairs[1]));
+    if (tip) d.title = tip;
     return d;
   };
 
@@ -45,6 +46,11 @@
     if (s < 86400 * 2) return (s / 3600).toFixed(1) + 'h';
     return Math.round(s / 86400) + 'd';
   }
+  // A response head arrives in tens of milliseconds, and age() rounds anything
+  // under 10 s to one decimal of SECONDS: "0.0s" cannot tell a 40 ms backend from a
+  // 400 ms one, which is the entire story a time-to-head figure exists to tell.
+  const dur = (v) => (typeof v !== 'number' || !isFinite(v) || v < 0 ? '—'
+    : v < 0.001 ? '<1ms' : v < 0.1 ? Math.round(v * 1000) + 'ms' : age(v));
   function bytes(n) {
     if (typeof n !== 'number' || !isFinite(n)) return '—';
     if (n < 1000) return n + 'B';
@@ -52,6 +58,20 @@
     return (n / 1048576).toFixed(1) + 'M';
   }
   const rate = (v) => (typeof v === 'number' && isFinite(v) ? (v >= 100 ? Math.round(v) : v.toFixed(1)) : '—');
+  // A COUNT of things (tokens, requests), compact. No unit letter: the label beside
+  // it already says what is being counted.
+  const kcount = (n) => (typeof n !== 'number' || !isFinite(n) ? '—'
+    : n >= 100000000 ? Math.round(n / 1000000) + 'M'
+    : n >= 1000000 ? (n / 1000000).toFixed(1) + 'M'
+    : n >= 10000 ? (n / 1000).toFixed(1) + 'k' : String(n));
+  // Dollars, at the precision the figure deserves: a fleet that has saved 4 cents
+  // is not doing "$0.0", and one that has saved $2 300 is not doing "$2341.617".
+  const usd = (v) => (typeof v !== 'number' || !isFinite(v) ? '—'
+    : v <= 0 ? '$0'
+    : v >= 100 ? '$' + Math.round(v).toLocaleString()
+    : v >= 1 ? '$' + v.toFixed(2) : v >= 0.001 ? '$' + v.toFixed(3) : '<$0.001');
+  const pct = (v) => (typeof v === 'number' && isFinite(v) && v >= 0
+    ? Math.round(100 * v) + '%' : '?');
   const status_class = (c) => (c >= 500 ? 'code-5' : c >= 400 ? 'code-4' : 'code-2');
 
   // ------------------------------------------------------------------ clock --
@@ -105,13 +125,20 @@
   function render_header(doc) {
     const b = doc.backends || [];
     const up = b.filter((x) => x.healthy).length;
-    const tps = b.reduce((a, x) => a + (typeof x.tps_now === 'number' ? x.tps_now : 0), 0);
+    const f = doc.fleet || {};
     const totals = $('totals');
     totals.replaceChildren(
       kv_total('in flight', doc.requests_in_flight, doc.requests_in_flight > 0),
       kv_total('queued', doc.queue_depth, doc.queue_depth > 0),
       kv_total('backends', up + '/' + b.length, up < b.length),
-      kv_total('tok/s', rate(tps), false),
+      tok_tile(f, b),
+      kv_total('load 1 5 15', load_line(f), false,
+        'tokens/s averaged over 1, 5 and 15 minutes\n' +
+        'a two-second dip never shows up here; a burst that passed stays visible ' +
+        'for a while'),
+      kv_total('peak tok/s', rate(f.tps_peak), false,
+        'the most tokens relayed in any one second since llmp started\n' +
+        'counted in whole seconds: a chunk flushed in 10 ms is not 10 000 tok/s'),
       kv_total('clients', doc.clients_active, false),
       kv_total('bound', doc.bindings, false),
     );
@@ -124,10 +151,61 @@
       el('span', null, ' · up ' + age(m.uptime_s)),
     );
   }
-  function kv_total(label, value, hot) {
+  // The headline tokens/s is the SMOOTHED fleet rate (fleet.tps_smooth: a 15-second
+  // exponential window over the token arrivals — src/status/include/llmp/status/
+  // aggregate.hpp). tps_now is a SUM OF PER-REQUEST ESTIMATES: it is 0 for the first
+  // seconds of a stream, steps when a request starts and falls to whatever the
+  // survivors say when one finishes, which is the picket fence this tile used to
+  // draw. The instant figure is demoted to the tooltip, not hidden — "what is it
+  // doing right now" is a real and different question, it just makes a bad headline.
+  function tok_tile(f, b) {
+    const now = typeof f.tps_now === 'number'
+      ? f.tps_now : b.reduce((a, x) => a + (x.tps_now || 0), 0);
+    const smooth = typeof f.tps_smooth === 'number' ? f.tps_smooth : now;
+    const d = kv_total('tok/s', rate(smooth), false);
+    d.title = 'tokens/s smoothed over 15 s · ' + rate(now) + ' tok/s right now\n' +
+      '1/5/15-minute averages: ' + load_line(f) + ' · peak second since start ' +
+      rate(f.tps_peak);
+    return d;
+  }
+  // top's load averages, for tokens: the same exponential windows over the same
+  // arrivals, so a burst that has already passed stays visible for a while and a
+  // dip that lasted two seconds never appears at all.
+  const load_line = (o) => [o.tps_1m, o.tps_5m, o.tps_15m].map(rate).join(' ');
+
+  // A dollar figure is only as good as the rate behind it, so llmp states the rate in
+  // the document (meta.cost) and every figure built from it says which one. Tick
+  // frames carry no meta, so the basis from the last full snapshot is kept: the
+  // assumption cannot change while the page is open.
+  let cost = null;
+  // meta.uptime_s from the last full snapshot: tick frames carry no meta, and the
+  // ledger's window does not stop existing between snapshots.
+  let uptime = null;
+  function note_cost(doc) {
+    const c = (doc.meta || {}).cost;
+    if (c && typeof c.usd_per_m_prompt === 'number') {
+      cost = {
+        short: '$' + c.usd_per_m_prompt + '/M prompt · $' + c.usd_per_m_completion +
+          '/M completion',
+        full: c.basis || '',
+      };
+    }
+    return cost || {short: 'a rate this llmp did not state',
+                    full: 'a rate this llmp did not state'};
+  }
+  // The honest asterisk on tokens-in: llama.cpp reports prompt and cache counts in
+  // its response timings, and only when it sends timings at all. "$0.04 saved" on a
+  // fleet that reported no prompt counts is a coverage gap, not a cheap fleet.
+  const coverage = (t) => (t && t.requests > 0 && t.requests_timed < t.requests
+    ? '\nprompt tokens reported for ' + t.requests_timed + ' of ' + t.requests +
+      ' requests — the rest could not be priced'
+    : '');
+
+  function kv_total(label, value, hot, tip) {
     const d = document.createElement('div');
     const dd = el('dd', hot ? 'hot' : null, value === undefined ? '—' : String(value));
     d.append(el('dt', null, label), dd);
+    if (tip) d.title = tip;
     return d;
   }
 
@@ -155,8 +233,15 @@
       const metrics = el('span', 'backend-metrics');
       metric(metrics, 'slots', (b.active ?? '—') + '/' + (b.slots ?? '—'));
       if (b.queued) metric(metrics, 'queued', String(b.queued));
-      metric(metrics, 'tok/s', rate(b.tps_now));
-      metric(metrics, 'ewma', rate(b.tok_per_s_ewma));
+      metric(metrics, 'tok/s', rate(typeof b.tps_smooth === 'number'
+        ? b.tps_smooth : b.tps_now));
+      // Three windows where there was one number: 1m answers "is it busy", 15m
+      // answers "is it busy for a REASON". tok_per_s_ewma stays because it is not a
+      // fleet rate at all — it is the speed of ONE request on this backend, and the
+      // only figure here that says how fast the hardware decodes.
+      metric(metrics, 'load 1 5 15', load_line(b));
+      metric(metrics, 'peak', rate(b.tps_peak));
+      metric(metrics, 'per-req', rate(b.tok_per_s_ewma));
       if (b.erase_count) metric(metrics, 'erases', String(b.erase_count));
       if (b.oldest_lease_age_s > 1) metric(metrics, 'oldest lease', age(b.oldest_lease_age_s));
       if (!b.healthy && b.down_since > 1) metric(metrics, 'down', age(b.down_since));
@@ -182,11 +267,39 @@
       // "3/8 busy" cannot say. A polled value, so it carries its age, and it
       // says why when there is nothing to show instead of leaving a blank the
       // operator has to interpret.
+      box.append(ledger_line(b.totals, doc));
       box.append(kv_panel(b));
       frag.append(box);
     }
     host.replaceChildren(frag);
   }
+  // One backend's since-start ledger. These are COUNTS over completed requests, not
+  // estimates: Done is exactly one event per request (pipeline §7.3) and the prompt
+  // and cache numbers are the upstream's own. The rates above answer "now"; this line
+  // answers "the run", and it is the line worth quoting.
+  function ledger_line(t, doc) {
+    const host = el('div', 'ledger');
+    if (!t || !t.requests) return host;      // nothing has finished yet: say nothing
+    const c = note_cost(doc);
+    metric(host, 'req', kcount(t.requests));
+    metric(host, 'in', kcount(t.tokens_in));
+    metric(host, 'out', kcount(t.tokens_out));
+    metric(host, 'cache', pct(t.cache_hit));
+    metric(host, 'first tok', t.head_avg_s >= 0 ? dur(t.head_avg_s) : '?');
+    metric(host, 'peak concur', String(t.peak_active));
+    metric(host, 'saved', usd(t.usd_saved));
+    host.title = t.requests + ' completed requests since llmp started\n' +
+      kcount(t.tokens_in) + ' prompt tokens in, ' + kcount(t.tokens_out) +
+      ' completion tokens out\n' + kcount(t.tokens_cached) +
+      ' of those prompt tokens came from this backend\'s cache (' +
+      pct(t.cache_hit) + ')\nmean time to the response head ' +
+      (t.head_avg_s >= 0 ? dur(t.head_avg_s) :
+        'unknown (a head inside the same millisecond is not measurable)') + ' · up to ' +
+      t.peak_active + ' requests held at once\n' + usd(t.usd_saved) +
+      ' at ' + c.full + coverage(t);
+    return host;
+  }
+
   function metric(host, label, value) {
     const s = document.createElement('span');
     s.append(el('span', null, label + ' '), el('b', null, value));
@@ -370,6 +483,58 @@
     body.replaceChildren(frag);
   }
 
+  // The fleet's since-start ledger: every backend's summed, plus the load figures
+  // that only mean something fleet-wide. Everything here is a count over COMPLETED
+  // requests and nothing decays — the tokens and the money survive however long the
+  // page has been open, and reset only when llmp does.
+  function render_since(doc) {
+    const f = doc.fleet || {};
+    const t = f.totals;
+    const c = note_cost(doc);
+    const m = doc.meta || {};
+    if (typeof m.uptime_s === 'number') uptime = m.uptime_s;
+    $('cost-basis').textContent = c.short;
+    const kv = $('fleet-kv');
+    if (!t) { kv.replaceChildren(row(['aggregate', 'not in this document'])); return; }
+    // Short values: this panel's columns are narrow, and an ellipsis would hide the
+    // one number the reader came for. What each figure MEANS — its denominator, its
+    // coverage, what it would have cost — goes in the tooltip beside it, where it
+    // does not compete with the number for width.
+    kv.replaceChildren(
+      row(['requests', kcount(t.requests)],
+        t.requests + ' completed requests since llmp started\nDone is exactly one event per ' +
+        'request, so this is a count and not a rate' + coverage(t)),
+      row(['prompt tokens', kcount(t.tokens_in)],
+        kcount(t.tokens_in) + ' prompt tokens over ' + kcount(t.requests_timed) + ' of ' +
+        kcount(t.requests) + ' requests\nthe rest sent no response timings, so they were never ' +
+        'counted and never priced'),
+      row(['completion tokens', kcount(t.tokens_out)],
+        kcount(t.tokens_out) + ' completion tokens relayed, counted from the stream: known for ' +
+        'every request, timings or not'),
+      row(['cache hit', t.cache_hit >= 0 ? pct(t.cache_hit) : '—'],
+        t.cache_hit >= 0
+          ? kcount(t.tokens_cached) + ' of ' + kcount(t.tokens_in) + ' prompt tokens came from a ' +
+            'backend cache and were not recomputed'
+          : 'no backend reported a prompt count yet — unknown, which is not the same as 0%'),
+      row(['money saved', usd(t.usd_saved)],
+        'what the tokens above would have cost rented at ' + c.full + coverage(t)),
+      row(['peak concurrent', String(t.peak_active)],
+        t.peak_active + ' requests held at once, at the busiest instant since start\ncounted ' +
+        'where concurrency is created, so a burst between two snapshots cannot hide'),
+      row(['first token', t.head_avg_s >= 0 ? dur(t.head_avg_s) : '—'],
+        t.head_avg_s >= 0
+          ? 'mean time to the upstream response head over ' + kcount(t.requests_timed) +
+            ' requests\nllmp sees the head and not the first token: this is the same instant ' +
+            'the completed table prints as ttft'
+          : 'no measurable head time yet: llmp sees the head to the millisecond, and a ' +
+            'backend that answers inside the same millisecond as the request arrives is ' +
+            'indistinguishable from one that never sent a head — so an instant backend ' +
+            'reads unknown here, not 0ms'),
+      row(['llmp running', age(uptime)],
+        'the window these counts cover — the ledger resets when llmp restarts'),
+    );
+  }
+
   function render_meta(doc) {
     const m = doc.meta || {};
     const kv = $('meta-kv');
@@ -549,7 +714,12 @@
     g.fillStyle = cssvar('--fg-dim');
     g.font = (11 * dpr) + 'px ' + cssvar('--mono');
     g.fillText(opts.label + ' ' + rate(pts[pts.length - 1][1]), 6 * dpr, 13 * dpr);
-    $(opts.maxEl).textContent = 'peak ' + rate(peak) + ' · window ' + age(WINDOW_S[state.window]);
+    // Two peaks: the busiest thing inside the window shown, and llmp's own high-water
+    // mark since start (counted in whole one-second buckets, so a chunk flush cannot
+    // invent a rate the backend never held).
+    $(opts.maxEl).textContent = 'peak ' + rate(peak) + ' · window ' +
+      age(WINDOW_S[state.window]) +
+      (typeof opts.since === 'number' ? ' · since start ' + rate(opts.since) : '');
   }
 
   function draw_all() {
@@ -559,9 +729,11 @@
       label: 'in flight', stroke: busy, fill: busy + '33',
       maxEl: 'graph-active-max', floor: 1,
     });
+    const f = (state.doc || {}).fleet || {};
     draw_graph($('graph-rate'), rate_ring, {
-      label: 'tok/s', stroke: ok, fill: ok + '33',
+      label: 'tok/s (15 s)', stroke: ok, fill: ok + '33',
       maxEl: 'graph-rate-max', floor: 10,
+      since: typeof f.tps_peak === 'number' ? f.tps_peak : null,
     });
   }
 
@@ -577,7 +749,9 @@
       const d = state.doc;
       d.t = doc.t; d.wall_t = doc.wall_t;
       d.backends = doc.backends; d.live = doc.live;
-      for (const k of ['bindings', 'queue_depth', 'requests_in_flight', 'clients_active', 'queued_oldest_age_s'])
+      // 'fleet' is the aggregate load + ledger: it moves every second, and the
+      // server puts it on tick frames precisely so this list can stay short.
+      for (const k of ['bindings', 'queue_depth', 'requests_in_flight', 'clients_active', 'queued_oldest_age_s', 'fleet'])
         d[k] = doc[k];
     } else {
       state.doc = doc;
@@ -589,8 +763,12 @@
   function sample(doc) {
     const t = clock.now();
     load_ring.push(t, doc.requests_in_flight || 0);
-    const tps = (doc.backends || []).reduce((a, b) => a + (b.tps_now || 0), 0);
-    rate_ring.push(t, tps);
+    // The smoothed fleet rate. Plotting the sum of tps_now is what made this graph a
+    // picket fence: those are per-request estimates that are 0 until a stream's
+    // second sample and vanish when a stream ends.
+    const f = doc.fleet || {};
+    rate_ring.push(t, typeof f.tps_smooth === 'number' ? f.tps_smooth
+      : (doc.backends || []).reduce((a, b) => a + (b.tps_now || 0), 0));
   }
 
   function render_all(doc) {
@@ -600,6 +778,7 @@
     if (doc.recent) render_recent(doc);
     if (doc.bindings_view) render_bindings(doc);
     if (doc.meta) render_meta(doc);
+    render_since(doc);
     render_events();
     if (!document.body.classList.contains('no-graphs')) draw_all();
     const conn = $('conn');
