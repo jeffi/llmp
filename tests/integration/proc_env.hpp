@@ -406,7 +406,7 @@ class RawConn {
     chunked_ = false;
     content_length_ = -1;
     head_done_ = false;
-    chunk_len_ = -1;
+    chunk_len_ = kNeedSizeLine;
     // Any bytes buffered past the previous response stay in buf_ for parsing.
   }
 
@@ -477,8 +477,18 @@ class RawConn {
       pos = end + 4;
     }
     for (;;) {
+      const size_t pos_before = pos;      // progress is checked at the bottom
+      const long need_before = chunk_len_;
       if (chunked_) {
-        if (chunk_len_ < 0) {
+        if (chunk_len_ == kNeedTrailer) {
+          // A finished chunk's trailing CRLF, split across reads: those two bytes
+          // are owed before any size line can be read, so there is nothing here
+          // to act on yet.
+          if (buf_.size() - pos < 2) break;
+          pos += 2;
+          chunk_len_ = kNeedSizeLine;
+        }
+        if (chunk_len_ == kNeedSizeLine) {
           const size_t nl = buf_.find("\r\n", pos);
           if (nl == std::string::npos) break;  // need the size line
           std::string line = buf_.substr(pos, nl - pos);
@@ -497,6 +507,7 @@ class RawConn {
         }
         if (chunk_len_ > 0) {
           const size_t avail = buf_.size() - pos;
+          if (avail == 0) break;  // size known, payload not here yet
           const size_t take = avail < static_cast<size_t>(chunk_len_)
                                   ? avail
                                   : static_cast<size_t>(chunk_len_);
@@ -504,13 +515,15 @@ class RawConn {
           pos += take;
           chunk_len_ -= static_cast<long>(take);
           if (chunk_len_ == 0) {
-            // skip the trailing CRLF (wait for it to arrive)
-            if (buf_.size() - pos >= 2) {
-              pos += 2;
-              chunk_len_ = -1;
-            } else {
+            // Chunk done: consume its trailing CRLF, or remember that it is owed.
+            // Carrying that state as 0 made the next call fall between the two
+            // branches above — the second way this loop could spin.
+            if (buf_.size() - pos < 2) {
+              chunk_len_ = kNeedTrailer;
               break;
             }
+            pos += 2;
+            chunk_len_ = kNeedSizeLine;
           }
         }
       } else {
@@ -522,9 +535,23 @@ class RawConn {
           framing_done_ = true;
         break;
       }
+      // Every branch above already leaves the loop when it cannot act; this makes
+      // the promise STRUCTURAL instead of a property of each branch being
+      // remembered in turn. "Need more bytes" — a size line whose CRLF has not
+      // arrived, a payload that has not arrived, a chunk CRLF split down the
+      // middle — has to reach the CALLER, because parse() runs inside
+      // read_slice(): a loop that re-examines an unchanged cursor never returns,
+      // so await_complete()'s absolute deadline is unreachable and the only thing
+      // that stops the test is ctest's flat --timeout. That was #12:
+      // test_tune_load killed at 240 s on macOS and on Linux, backtrace in
+      // parse() over std::string::append, on every branch of the tree.
+      if (pos == pos_before && chunk_len_ == need_before) break;
     }
     if (pos > 0) buf_.erase(0, pos);
   }
+
+  static constexpr long kNeedSizeLine = -1;  // next thing to read is a chunk size
+  static constexpr long kNeedTrailer = -2;   // chunk done, its CRLF not yet here
 
   int fd_ = -1;
   std::string buf_;          // raw, not yet parsed
@@ -538,7 +565,10 @@ class RawConn {
   bool chunked_ = false;
   int status_ = 0;
   long long content_length_ = -1;
-  long chunk_len_ = -1;      // remaining bytes of the current chunk (-1 = need size line)
+  // Chunked framing: >= 0 is the payload still owed by the current chunk, the
+  // negatives are the states between chunks. Named because overloading one of
+  // them is exactly how parse() found two ways to spin (see the loop's guard).
+  long chunk_len_ = kNeedSizeLine;
 };
 
 // ---------------------------------------------------------------- /stats -----
