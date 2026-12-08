@@ -432,6 +432,19 @@
     metric(foot, anyKnown ? (allCache ? 'cache' : 'resident') : 'cache',
            anyKnown ? kfmt(held) + ' tok' : 'unknown');
     if (cap) metric(foot, 'of', kfmt(cap) + ' tok');
+    // Two truths that only look like one: the busy/idle bar ABOVE counts llmp's
+    // own leases — requests it is holding on this backend right now — while the
+    // strip's per-slot state is what the backend CLAIMS about its slots. Only
+    // the backend knows per-slot truth, only llmp knows per-request truth, and
+    // a server can simply have a dead flag: a live Strata fleet answered
+    // is_processing=false in 200/200 /slots samples across 5.5 s of active
+    // decoding (mockllama --slots-shape strata replays that). So when llmp
+    // holds requests and NOT ONE slot admits to working, the page prints the
+    // disagreement rather than letting a vestigial field testify to idleness.
+    const anyBusy = rows.some((r) => KV_STATE[r.state] === 'busy');
+    if ((b.active || 0) > 0 && rows.length && !anyBusy) {
+      metric(foot, 'llmp holds', b.active + ' busy · strip says idle', true);
+    }
     // A polled value's age is a fact about llmp's POLLER, not about the fleet. One
     // pass reads every backend, so the ages agree to a tenth while everything is
     // healthy, and the pass happens every --ui-slots-interval — an age the cadence

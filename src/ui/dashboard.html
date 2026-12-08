@@ -227,6 +227,17 @@
       they came from — <i>cache</i> (the backend’s n_cache), <i>resident</i>
       (only n_prompt exists on older llama-server) or <i>unknown</i> (neither:
       not the same claim as 0 tokens).</dd>
+    <dt>when the bar and the strip disagree</dt><dd>the busy/idle bars above the
+      strip count llmp’s own <i>leases</i> — requests it is holding on this
+      backend right now. The strip’s per-slot state is what the backend
+      <i>claims</i> about its slots. A server can ship a busy flag that never
+      flips (a live Strata fleet answered <code>is_processing: false</code> in
+      every sample across seconds of real decoding), which would otherwise make
+      a busy box’s strip testify to idleness slot by slot. When llmp holds
+      requests and no slot admits to working, the strip carries an amber
+      <i>llmp holds N · strip says idle</i>: both sources printed, neither
+      promoted, because only the backend knows its slots and only llmp knows
+      its requests.</dd>
     <dt>a stale KV read</dt><dd>a KV strip older than two poll passes
       (<code>--ui-slots-interval</code>, server panel) is labelled amber —
       usually this backend went down or its <code>/slots</code> started failing,

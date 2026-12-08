@@ -21,6 +21,14 @@ knowledge of llama beyond its documented REST surface.
   nor any cache counter. `id` is an ARRAY of the grouped slot ids where the
   server groups slots (`-np N`), not a number. llmp reads both (§3);
   mockllama answers the older one with `--slots-shape alt` so it stays testable.
+  And the flag can be VESTIGIAL: a live Strata fleet answered the alt shape with
+  `is_processing: false` in 200/200 `/slots` samples across 5.5 s of real
+  decoding, its `n_prompt_tokens` equally frozen — a server that stopped
+  updating the endpoint but not answering it. `--slots-shape strata` replays the
+  dead flag; the dashboard must then NOT let a derived "all idle" stand as the
+  only truth while llmp itself holds leases on that backend (it prints both,
+  amber, src/ui/app.js), because only the backend knows its slots and only
+  llmp knows its requests.
 - `POST /slots/{id}?action=erase` clears that slot's cache; `action=save|restore`
   require `--slot-save-path` (we never use them). `--slots` disabled → 501.
 - `GET /v1/models` → `{"object":"list","data":[{"id":...,"object":"model",...}]}`.
