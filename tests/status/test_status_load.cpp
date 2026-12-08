@@ -354,10 +354,13 @@ TEST(test_ledger_counts_the_upstreams_own_numbers) {
   CHECK(near(t.cache_hit(), 120.0 / 320.0, 1e-12));
   CHECK_TRUE(t.cache_hit() <= 1.0);  // a hit rate that cannot exceed 1 by shape
   CHECK(near(t.head_avg_s(), 0.5, 1e-12));  // 500 ms in seconds
-  // $1.50/M prompt + $5.00/M completion, priced on the WHOLE prompt: 320·1.5e-6 +
-  // 80·5e-6. Cached tokens are not discounted (Cost), so the cache figure changes
-  // what was recomputed and never what was asked for.
-  CHECK(near(Cost::usd_saved(t), 320.0 * 1.5e-6 + 80.0 * 5e-6, 1e-12));
+  // The whole prompt is priced, but SPLIT BY RATE: the 200 tokens that were
+  // evaluated at $1.50/M, the 120 served from cache at the $0.15/M cache-read
+  // rate, completions at $5.00/M. The quote is what an API that bills cache
+  // actually charges; a cache figure that changed nothing in the dollars was
+  // not a quote, it was the cold price wearing a warm label.
+  CHECK(near(Cost::usd_priced(t),
+             200.0 * 1.5e-6 + 120.0 * 0.15e-6 + 80.0 * 5e-6, 1e-12));
   CHECK_EQ(t.peak_active, int64_t{1});
 }
 
@@ -402,7 +405,10 @@ TEST(test_ledger_a_warm_prompt_is_a_full_prompt) {
   CHECK_EQ(t.tokens_in, uint64_t{4000});
   CHECK_EQ(t.tokens_cached, uint64_t{4000});
   CHECK(near(t.cache_hit(), 1.0, 1e-12));
-  CHECK(near(Cost::usd_saved(t), 4000.0 * 1.5e-6 + 20.0 * 5e-6, 1e-12));
+  // The fully warm prompt: every token at the cache-read rate, so the quote is
+  // a tenth of the cold price — exactly the discount this figure used to refuse
+  // to make while claiming to be comparable to a hosted invoice.
+  CHECK(near(Cost::usd_priced(t), 4000.0 * 0.15e-6 + 20.0 * 5e-6, 1e-12));
   // And a cache miss on the same backend reads 0%, not unknown: `cache_hit = -1`
   // is reserved for a backend that never reported timings at all.
   m.emit(EvRequestStart{"pCold", "jaguar", "chat", true, 10});
@@ -559,8 +565,8 @@ TEST(test_idle_fleet_reads_zero_and_the_ledger_does_not_decay) {
   CHECK_EQ(gone.backends[0].rate.m1, 0.0);
   CHECK_EQ(gone.backends[0].rate.m15, 0.0);
   CHECK_EQ(gone.fleet_rate.m5, 0.0);
-  // The ledger is not a window: money saved describes work that happened, so it
-  // does not evaporate with the traffic that produced it.
+  // The ledger is not a window: the priced quote describes work that happened,
+  // so it does not evaporate with the traffic that produced it.
   CHECK_EQ(gone.backends[0].totals.tokens_out, busy.backends[0].totals.tokens_out);
   CHECK_EQ(gone.fleet_totals.tokens_in, busy.fleet_totals.tokens_in);
   // A peak is a high-water mark: idle time does not lower it.
@@ -596,12 +602,29 @@ TEST(test_cost_is_the_rate_it_claims) {
   Totals t;
   t.tokens_in = 1'000'000;
   t.tokens_out = 1'000'000;
-  CHECK(near(Cost::usd_saved(t), Cost::kUsdPerMPrompt + Cost::kUsdPerMCompletion,
+  CHECK(near(Cost::usd_priced(t), Cost::kUsdPerMPrompt + Cost::kUsdPerMCompletion,
              1e-12));
-  CHECK(near(Cost::usd_saved(t), 6.5, 1e-12));
-  CHECK_EQ(Cost::usd_saved(Totals{}), 0.0);
+  CHECK(near(Cost::usd_priced(t), 6.5, 1e-12));
+  CHECK_EQ(Cost::usd_priced(Totals{}), 0.0);
+  // The cache-read rate is a fixed RATIO of the prompt rate (one assumption,
+  // not two that can drift), and a fully warm million reads as its tenth.
+  CHECK(near(Cost::kUsdPerMCacheRead, Cost::kUsdPerMPrompt * 0.10, 1e-12));
+  Totals warm;
+  warm.tokens_in = 1'000'000;
+  warm.tokens_cached = 1'000'000;
+  CHECK(near(Cost::usd_priced(warm), Cost::kUsdPerMCacheRead, 1e-12));
+  // And the clamp: `cached` is a subset of `tokens_in` by the ledger's own
+  // construction (cache_n is always inside its own prompt), so this input is
+  // unreachable from honest counters — the clamp exists only so a lying or
+  // corrupt upstream cannot push the quote negative, which is the one failure
+  // direction arithmetic alone cannot see.
+  Totals lie;
+  lie.tokens_in = 100;
+  lie.tokens_cached = 500;
+  CHECK(near(Cost::usd_priced(lie), 100.0 * 0.15e-6, 1e-12));
   CHECK_CONTAINS(std::string(Cost::kBasis), "1.50");
   CHECK_CONTAINS(std::string(Cost::kBasis), "5.00");
+  CHECK_CONTAINS(std::string(Cost::kBasis), "0.15/M cache read");
 }
 
 }  // namespace

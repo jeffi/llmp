@@ -686,8 +686,9 @@ TEST(test_render_stats) {
       "\"build\":\"Debug\",\"listen\":\"127.0.0.1:8108\",\"tune\":\"observe\","
       "\"uptime_s\":1000,\"ui\":true,\"ui_slots\":false,\"ui_interval_s\":1,"
       "\"ui_slots_interval_s\":2,\"cost\":{\"usd_per_m_prompt\":1.5,"
-      "\"usd_per_m_completion\":5,"
-      "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, $5.00/M completion)\"}},"
+      "\"usd_per_m_completion\":5,\"usd_per_m_cache_read\":0.15,"
+      "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, "
+      "$0.15/M cache read, $5.00/M completion)\"}},"
       "\"backends\":[{\"name\":\"jaguar\",\"url\":\"http://127.0.0.1:18001\",\"slots\":2,"
       "\"active\":0,\"queued\":1,\"healthy\":true,\"warm_holder\":\"pA1b2C3dX\","
       "\"last_error\":\"\",\"down_since\":0,\"tps_now\":0,\"tok_per_s_ewma\":25,"
@@ -699,7 +700,7 @@ TEST(test_render_stats) {
       "\"state\":\"idle\",\"n_ctx\":4096,\"n_prompt\":0,\"n_cache\":-1,\"n_predict\":0,"
       "\"cache_prompt\":false}],\"totals\":{\"requests\":1,\"requests_timed\":0,"
       "\"tokens_in\":0,\"tokens_out\":80,\"tokens_cached\":0,\"cache_hit\":-1,"
-      "\"head_avg_s\":0.5,\"usd_saved\":0.0004,\"peak_active\":1}},{\"name\":\"taddy-2\","
+      "\"head_avg_s\":0.5,\"usd_priced\":0.0004,\"peak_active\":1}},{\"name\":\"taddy-2\","
       "\"url\":\"http://127.0.0.1:18002\",\"slots\":1,\"active\":0,\"queued\":0,"
       "\"healthy\":false,\"warm_holder\":\"\",\"last_error\":\"connect refused\","
       "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
@@ -707,12 +708,12 @@ TEST(test_render_stats) {
       "\"erase_count\":0,\"oldest_lease_age_s\":0,\"slots_state\":\"off\","
       "\"slots_age_s\":-1,\"slots_note\":\"\",\"totals\":{\"requests\":0,"
       "\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,\"tokens_cached\":0,"
-      "\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_saved\":0,\"peak_active\":0}}],"
+      "\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_priced\":0,\"peak_active\":0}}],"
       "\"bindings\":1,\"queue_depth\":3,\"requests_in_flight\":1,\"clients_active\":4,"
       "\"queued_oldest_age_s\":2.5,\"fleet\":{\"tps_now\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
       "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
       "\"totals\":{\"requests\":1,\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":80,"
-      "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":0.5,\"usd_saved\":0.0004,"
+      "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":0.5,\"usd_priced\":0.0004,"
       "\"peak_active\":1}},\"live\":[{\"session\":\"pFeedBeef9\",\"backend\":\"jaguar\","
       "\"kind\":\"chat\",\"stream\":true,\"t_start\":TIME,\"t_last\":TIME,\"tokens\":12,"
       "\"req_bytes\":512,\"est_tps\":0}],\"bindings_view\":[{\"session\":\"s1short\","
@@ -750,13 +751,14 @@ TEST(test_render_stats) {
              std::string("{\"schema\":1,\"t\":0,\"wall_t\":0,\"meta\":{\"version\":\"\",\"build\":\"\",\"listen\":\"\","
                          "\"tune\":\"\",\"uptime_s\":0,\"ui\":false,\"ui_slots\":false,\"ui_interval_s\":0,"
                          "\"ui_slots_interval_s\":0,\"cost\":{\"usd_per_m_prompt\":1.5,"
-                         "\"usd_per_m_completion\":5,"
-                         "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, $5.00/M completion)\"}},"
+                         "\"usd_per_m_completion\":5,\"usd_per_m_cache_read\":0.15,"
+                         "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, "
+                         "$0.15/M cache read, $5.00/M completion)\"}},"
                          "\"backends\":[],\"bindings\":0,\"queue_depth\":0,\"requests_in_flight\":0,"
                          "\"clients_active\":0,\"queued_oldest_age_s\":0,\"fleet\":{\"tps_now\":0,"
                          "\"tps_smooth\":0,\"tps_15s\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,\"tps_peak\":0,"
                          "\"totals\":{\"requests\":0,\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,"
-                         "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_saved\":0,"
+                         "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_priced\":0,"
                          "\"peak_active\":0}},\"live\":[],\"bindings_view\":[],\"recent\":[],\"events\":[],"
                          "\"capabilities\":[]}"));
   }
@@ -776,7 +778,7 @@ TEST(test_render_stats) {
                          "\"fleet\":{\"tps_now\":0,\"tps_smooth\":0,\"tps_15s\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,"
                          "\"tps_peak\":0,\"totals\":{\"requests\":0,\"requests_timed\":0,\"tokens_in\":0,"
                          "\"tokens_out\":0,\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,"
-                         "\"usd_saved\":0,\"peak_active\":0}},\"live\":[],\"capabilities\":[]}"));
+                         "\"usd_priced\":0,\"peak_active\":0}},\"live\":[],\"capabilities\":[]}"));
     // …and on a busy one, the same omissions with the volatile sections present.
     status::StatsRequest core;
     core.full = false;
@@ -801,7 +803,7 @@ TEST(test_render_stats) {
     // The v0.3 aggregate stats (§5.3): the load windows and the ledger, at the
     // root AND on every backend, both above the ?view=core cut so a tick frame
     // carries them (asserted below). And the document says WHICH rate made
-    // usd_saved, so the figure is checkable by whoever reads it.
+    // usd_priced, so the figure is checkable by whoever reads it.
     CHECK_TRUE(v.has("fleet") && v.at("fleet").has("totals"));
     CHECK_TRUE(v.at("meta").has("cost"));
     {

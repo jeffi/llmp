@@ -43,7 +43,7 @@ json::Value totals_json(const Totals& t) {
   v["tokens_cached"] = json::Value(static_cast<int64_t>(t.tokens_cached));
   v["cache_hit"] = json::Value(t.cache_hit());
   v["head_avg_s"] = json::Value(t.head_avg_s());
-  v["usd_saved"] = json::Value(Cost::usd_saved(t));
+  v["usd_priced"] = json::Value(Cost::usd_priced(t));
   v["peak_active"] = json::Value(t.peak_active);
   return v;
 }
@@ -401,12 +401,13 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     meta["ui_slots"] = json::Value(req.meta.ui_slots);
     meta["ui_interval_s"] = json::Value(req.meta.ui_interval_s);
     meta["ui_slots_interval_s"] = json::Value(req.meta.ui_slots_interval_s);
-    // Every usd_saved in this document is those two numbers and nothing else
-    // (aggregate.hpp). Sent with the identity because a dollar figure without
-    // its rate is not a fact anyone can check.
+    // Every usd_priced in this document is those three numbers and nothing
+    // else (aggregate.hpp). Sent with the identity because a dollar figure
+    // without its rates is not a fact anyone can check.
     json::Value cost = json::Value::object();
     cost["usd_per_m_prompt"] = json::Value(Cost::kUsdPerMPrompt);
     cost["usd_per_m_completion"] = json::Value(Cost::kUsdPerMCompletion);
+    cost["usd_per_m_cache_read"] = json::Value(Cost::kUsdPerMCacheRead);
     cost["basis"] = json::Value(std::string(Cost::kBasis));
     meta["cost"] = std::move(cost);
     root["meta"] = std::move(meta);

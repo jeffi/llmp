@@ -217,7 +217,7 @@
     <dt>the error line</dt><dd>the last failure llmp saw from this backend,
       verbatim from the health poll or the request that hit it.</dd>
     <dt>the ledger line</dt><dd>this backend’s since-start counts — req, in,
-      out, cache, first tok, peak concur, saved — the same definitions as the
+      out, cache, first tok, peak concur, priced — the same definitions as the
       <i>since start</i> panel, for one backend.</dd>
     <dt>the KV strip</dt><dd>what each slot is <i>holding</i>, read from its own
       <code>GET /slots</code>: the busy/idle bar above says how many slots are
@@ -284,10 +284,14 @@
       its KV cache and did not recompute. Bounded by 100% by construction: the
       denominator is the whole prompt, not just the part re-evaluated. An em
       dash means no backend reported prompt counts yet — unknown, not 0%.</dd>
-    <dt>money saved</dt><dd>what the tokens above would have cost rented at the
-      stated rate (see the panel’s hint line). Cached tokens are deliberately
-      <i>not</i> discounted — this is "what would the whole exchange have cost",
-      not a cache-adjusted bill.</dd>
+    <dt>priced</dt><dd>what the tokens above <i>would</i> have cost rented from
+      a caching API at the stated rates (the panel’s hint line): the prompt split
+      by rate — the part a backend re-evaluated at full price, the part it served
+      from its cache at the cache-read rate, a tenth of full — plus completions.
+      A quote, not a saving: no invoice actually went down, and that is why the
+      label is <i>priced</i> and not <i>saved</i>. It answers the one question a
+      local fleet gets asked — "what would this have cost at an API" — and it can
+      only ever be as good as its published rates.</dd>
     <dt>peak concurrent</dt><dd>the most requests held at once since start,
       counted where concurrency is created, so a burst between two snapshots
       cannot hide.</dd>

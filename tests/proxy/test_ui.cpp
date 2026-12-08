@@ -370,10 +370,11 @@ TEST(stream_frames_the_document_then_the_events) {
   CHECK_TRUE(snap.has("bindings_view") && snap.has("capabilities"));
   // v0.3 aggregate stats (llmp-spec §5.3): the load windows and the ledger are on
   // the document a reader renders first, and the document says WHICH rate made its
-  // usd_saved.
+  // usd_priced.
   CHECK_TRUE(snap.has("fleet") && snap.at("fleet").has("totals"));
   CHECK_TRUE(snap.at("meta").has("cost"));
-  CHECK_TRUE(snap.at("meta").at("cost").has("usd_per_m_completion"));
+  CHECK_TRUE(snap.at("meta").at("cost").has("usd_per_m_completion") &&
+             snap.at("meta").at("cost").has("usd_per_m_cache_read"));
   CHECK_TRUE(snap.at("backends").at(size_t{0}).has("tps_smooth") &&
              snap.at("backends").at(size_t{0}).has("totals"));
   // The snapshot carries an id, and it is the reader's resume cursor.

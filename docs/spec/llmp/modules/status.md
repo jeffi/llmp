@@ -242,8 +242,10 @@ struct Totals { uint64_t requests, requests_timed,
                                             // ≤ 1 by construction, see §2.5
                 Totals& operator+=(const Totals&); }; // peak_active is max, tokens add
 struct Cost { static constexpr double kUsdPerMPrompt = 1.5, kUsdPerMCompletion = 5.0;
+              static constexpr double kCacheReadRatio = 0.10;  // pinned to the
+              static constexpr double kUsdPerMCacheRead = 0.15; // literals: see .hpp
               static constexpr const char* kBasis;    // printed beside every figure
-              static double usd_saved(const Totals&); // the ONLY rate, on purpose
+              static double usd_priced(const Totals&); // the ONLY rate, on purpose
 };
 ```
 
@@ -299,10 +301,20 @@ reports `prompt_n` (tokens EVALUATED this turn) and `cache_n` (tokens served fro
 its KV cache) as SIBLINGS, so a warm turn reports `prompt_n = 0` and
 `modules/perf.md` §5 already defines `cache_hit_ratio = cache_n / (prompt_n +
 cache_n)`. Dividing `tokens_cached` by the evaluated count instead printed 3243% on
-a warm real fleet, and `usd_saved` — which prices `tokens_in` and deliberately does
-NOT discount cached tokens — priced that same prompt as nearly free. Hence
-`tokens_in` is the prompt the client SENT, the two counters summed, and
-`tokens_cached` a subset of it.
+a warm real fleet. The dollars were wrong for the same reason in the other
+direction: the ledger priced `prompt_n`, which a warm turn reports as 0, so a
+4 000-token prompt came out nearly free. Fixing the denominator raised the next
+question — what SHOULD a warm prompt cost? — and the answer is a split: the
+whole prompt is billed, but the part the backend evaluated at the prompt rate
+and the part it served from its cache at a cache-READ rate. 0.1x, because every
+API that bills cache at all discounts it (OpenAI automatic ~0.5x, Anthropic
+explicit reads 0.1x, the DeepSeek/Kimi/Qwen-style hosts of the open-weight
+models a llama.cpp fleet mirrors at ~0.1x or less — and that last family is
+both the nearest mechanism, transparent prefix reuse with no cache-writes to
+bill, and the nearest catalog), and the rate is published in `meta.cost` rather
+than implied. The figure is a QUOTE of rented cost, and the field and the
+dashboard label now say `usd_priced` because that is what it is: the older
+`usd_saved` promised a saving its own arithmetic never made.
 
 ## 3. Console format (pinned by golden tests)
 

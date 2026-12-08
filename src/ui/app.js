@@ -226,9 +226,14 @@
   function note_cost(doc) {
     const c = (doc.meta || {}).cost;
     if (c && typeof c.usd_per_m_prompt === 'number') {
+      // The cache-read rate beside the others: a quote that splits prompts by
+      // rate has to SHOW the split, or the hint line undercounts what makes the
+      // number. Absent on an older llmp whose quote did not split.
+      const cache = typeof c.usd_per_m_cache_read === 'number'
+        ? '$' + c.usd_per_m_cache_read + '/M cache read · ' : '';
       cost = {
-        short: '$' + c.usd_per_m_prompt + '/M prompt · $' + c.usd_per_m_completion +
-          '/M completion',
+        short: '$' + c.usd_per_m_prompt + '/M prompt · ' + cache +
+          '$' + c.usd_per_m_completion + '/M completion',
         full: c.basis || '',
       };
     }
@@ -319,7 +324,7 @@
     metric(host, 'cache', pct(t.cache_hit));
     metric(host, 'first tok', t.head_avg_s >= 0 ? dur(t.head_avg_s) : '?');
     metric(host, 'peak concur', String(t.peak_active));
-    metric(host, 'saved', usd(t.usd_saved));
+    metric(host, 'priced', usd(t.usd_priced));
     return host;
   }
 
@@ -547,7 +552,7 @@
       row(['prompt tokens', kcount(t.tokens_in)]),
       row(['completion tokens', kcount(t.tokens_out)]),
       row(['cache hit', t.cache_hit >= 0 ? pct(t.cache_hit) : '—']),
-      row(['money saved', usd(t.usd_saved)]),
+      row(['priced', usd(t.usd_priced)]),
       row(['peak concurrent', String(t.peak_active)]),
       row(['first token', t.head_avg_s >= 0 ? dur(t.head_avg_s) : '—']),
       row(['llmp running', age(uptime)]),

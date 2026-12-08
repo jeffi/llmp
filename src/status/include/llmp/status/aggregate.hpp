@@ -209,36 +209,56 @@ struct Totals {
 };
 
 // ---------------------------------------------------------------------------
-// The "money saved" basis. One pair of numbers, printed beside every figure
-// that uses it, and deliberately NOT a command line flag: two operators
-// comparing two dashboards have to be comparing the same assumption, and a flag
-// is how two boxes silently start printing different dollars. When a --cost
-// override is actually wanted, this is the one place that has to learn about it.
+// The "priced" basis — what this traffic WOULD have cost rented from a caching
+// API. One set of numbers, printed beside every figure that uses it, and
+// deliberately NOT a command line flag: two operators comparing two dashboards
+// have to be comparing the same assumption, and a flag is how two boxes
+// silently start printing different dollars. When a --cost override is actually
+// wanted, this is the one place that has to learn about it.
 //
 // $1.50 per million prompt tokens and $5.00 per million completion tokens is the
 // middle of the December 2026 band for a generally-available hosted API (the
 // tracked medians across the major providers sit near $1.38 in / $5 out) — not
-// the cheapest small-model tier and not a flagship. It says "what this would
-// have cost rented at a mid-tier API", which is the comparison a local fleet is
-// actually making, and it is a rate, not a vendor claim.
+// the cheapest small-model tier and not a flagship.
+//
+// CACHED prompt tokens are billed at 0.1x — the cache-READ rate — because every
+// API that bills cache at all discounts it: OpenAI's automatic prefix cache
+// ~0.5x, Anthropic's explicit cache reads 0.1x, and the DeepSeek/Kimi/Qwen-
+// style hosts of the open-weight models a llama.cpp fleet runs at ~0.1x or
+// less. That last family is both the closest mechanism (transparent prefix
+// reuse, no explicit cache-control to bill writes for) and the closest catalog,
+// so 0.1x is the honest middle of the band and the number stays a multiple of
+// one constant if the assumption ever needs moving. It is a QUOTE and the label
+// says so: no real invoice went down, and an earlier name ("saved") promised a
+// saving the cache split was not in the number to make.
 // ---------------------------------------------------------------------------
 struct Cost {
   static constexpr double kUsdPerMPrompt = 1.50;
   static constexpr double kUsdPerMCompletion = 5.00;
+  // Stated as a literal, not computed: 1.50 * 0.10 is 0.15000000000000002 in
+  // IEEE, and this number ships verbatim in meta.cost where a golden pins every
+  // digit. The ratio it embodies is still named, and test_status_load pins the
+  // two to 1e-12 so they cannot drift apart silently.
+  static constexpr double kCacheReadRatio = 0.10;
+  static constexpr double kUsdPerMCacheRead = 0.15;
   static constexpr const char* kBasis =
-      "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $5.00/M completion)";
+      "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $0.15/M cache read, "
+      "$5.00/M completion)";
 
-  // Prompt tokens already served from the backend's cache are NOT discounted:
-  // rented APIs bill cached input at a fraction of the rate, but the saving this
-  // figure makes is local-vs-rented, and billing a cache hit at full price is
-  // the conservative side of a number that can only ever be an estimate. That is
-  // also why the price is charged on `tokens_in` — the WHOLE prompt, cached part
-  // included (aggregate.hpp, Totals) — and not on what the backend had to
-  // recompute: a warm fleet asked for the same prompt and would otherwise be
-  // priced as though it had asked for almost nothing.
-  static double usd_saved(const Totals& t) {
-    return static_cast<double>(t.tokens_in) * kUsdPerMPrompt / 1e6 +
-           static_cast<double>(t.tokens_out) * kUsdPerMCompletion / 1e6;
+  // The whole prompt is still what gets priced — `tokens_in` is the prompt the
+  // client SENT (prompt_n + cache_n, Totals above) — but now SPLIT BY RATE:
+  // tokens the backend evaluated at the prompt rate, tokens it served from its
+  // KV cache at the cache-read rate. Cheaper than full price on a warm fleet,
+  // which is the point: a quote that ignored the cache read was not what the
+  // same traffic would cost at an API. `cached` is clamped into `tokens_in`
+  // because the two counters arrive from upstream timings independently; a
+  // quote may not go negative if one of them ever lies.
+  static double usd_priced(const Totals& t) {
+    const uint64_t cached = t.tokens_cached < t.tokens_in ? t.tokens_cached : t.tokens_in;
+    return (static_cast<double>(t.tokens_in - cached) * kUsdPerMPrompt +
+            static_cast<double>(cached) * kUsdPerMCacheRead +
+            static_cast<double>(t.tokens_out) * kUsdPerMCompletion) /
+           1e6;
   }
 };
 

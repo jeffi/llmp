@@ -288,7 +288,8 @@ conversation, one taddy serving, one idle:
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "cost": { "usd_per_m_prompt": 1.5, "usd_per_m_completion": 5.0,
-      "basis": "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $5.00/M completion)" }
+      "usd_per_m_cache_read": 0.15,
+      "basis": "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $0.15/M cache read, $5.00/M completion)" }
   },
   "backends": [
     {
@@ -296,7 +297,7 @@ conversation, one taddy serving, one idle:
       "slots": 2, "active": 1, "queued": 1, "healthy": true,
       "warm_holder": "p3f7d9a1c55e02b8", "last_error": "", "down_since": 0,
       "tps_now": 38.4, "tok_per_s_ewma": 36.1,
-      "tps_smooth": 34.9, "tps_1m": 21.4, "tps_5m": 6.9, "tps_15m": 2.8,
+      "tps_smooth": 34.9, "tps_15s": 36.0, "tps_1m": 21.4, "tps_5m": 6.9, "tps_15m": 2.8,
       "tps_peak": 44, "erase_count": 0, "oldest_lease_age_s": 4.2,
       "slots_state": "ok", "slots_age_s": 0.4, "slots_note": "",
       "slots_detail": [
@@ -307,28 +308,28 @@ conversation, one taddy serving, one idle:
       ],
       "totals": { "requests": 431, "requests_timed": 429, "tokens_in": 1180400,
         "tokens_out": 96120, "tokens_cached": 1092300, "cache_hit": 0.9254,
-        "head_avg_s": 0.34, "usd_saved": 2.2512, "peak_active": 2 }
+        "head_avg_s": 0.34, "usd_priced": 0.7766, "peak_active": 2 }
     },
     {
       "name": "taddy-1", "url": "http://127.0.0.1:18002",
       "slots": 1, "active": 0, "queued": 0, "healthy": true,
       "warm_holder": "p9c02e4a77b1d6f5", "last_error": "", "down_since": 0,
       "tps_now": 0, "tok_per_s_ewma": 17.9,
-      "tps_smooth": 0, "tps_1m": 0, "tps_5m": 0, "tps_15m": 0, "tps_peak": 26,
+      "tps_smooth": 0, "tps_15s": 0, "tps_1m": 0, "tps_5m": 0, "tps_15m": 0, "tps_peak": 26,
       "erase_count": 0, "oldest_lease_age_s": 0,
       "totals": { "requests": 512, "requests_timed": 512, "tokens_in": 2019400,
         "tokens_out": 210380, "tokens_cached": 1888100, "cache_hit": 0.935,
-        "head_avg_s": 0.29, "usd_saved": 4.081, "peak_active": 1 }
+        "head_avg_s": 0.29, "usd_priced": 1.5321, "peak_active": 1 }
     }
   ],
   "bindings": 3, "queue_depth": 1, "requests_in_flight": 1,
   "clients_active": 12, "queued_oldest_age_s": 2.5,
   "fleet": {
-    "tps_now": 38.4, "tps_smooth": 34.9, "tps_1m": 21.4, "tps_5m": 6.9,
-    "tps_15m": 2.8, "tps_peak": 52,
+    "tps_now": 38.4, "tps_smooth": 34.9, "tps_15s": 36.0, "tps_1m": 21.4,
+    "tps_5m": 6.9, "tps_15m": 2.8, "tps_peak": 52,
     "totals": { "requests": 943, "requests_timed": 941, "tokens_in": 3199800,
       "tokens_out": 306500, "tokens_cached": 2980400, "cache_hit": 0.9314,
-      "head_avg_s": 0.313, "usd_saved": 6.3322, "peak_active": 3 }
+      "head_avg_s": 0.313, "usd_priced": 2.3087, "peak_active": 3 }
   },
   "bindings_view": [
     { "session": "p3f7d9a1c55e02b8", "backend": "jaguar",
@@ -456,29 +457,35 @@ and all of it **resets when llmp restarts**: a ledger for this run, not a databa
 | field | meaning | example |
 |---|---|---|
 | `requests` | completed requests since llmp started | `431` |
-| `requests_timed` | of those, the ones whose upstream sent response timings — the denominator that keeps `tokens_in` honest. A fleet that "saved $0" because nothing reported a prompt count has a coverage gap, not a cheap fleet | `429` |
+| `requests_timed` | of those, the ones whose upstream sent response timings — the denominator that keeps `tokens_in` honest. A fleet "priced at $0" because nothing reported a prompt count has a coverage gap, not a cheap fleet | `429` |
 | `tokens_in` | prompt tokens, counted for `requests_timed` only | `1180400` |
 | `tokens_out` | completion tokens, counted from the relayed stream, so known for every request | `96120` |
 | `tokens_cached` | of those prompt tokens, the ones served from the backend's own cache (`timings.cache_n`) — the tokens prefix-caching kept from being recomputed | `1092300` |
 | `cache_hit` | `tokens_cached / tokens_in`; `-1` when nothing reported timings. `-1` is *unknown*, not `0` | `0.9254` |
 | `head_avg_s` | mean seconds to the response head over the requests that were timed; `-1` when none. The same instant the completed table prints as `ttft` — `EvRequestDone` carries no separate first-token stamp (the C8 fact set, llmp-spec §5.6), so this is named after the field that supplies it, not after a precision we do not have. Millisecond resolution has a consequence: a head that arrives in the same millisecond as the request is indistinguishable from no head at all, so an instant backend reads `-1` here rather than `0` | `0.34` |
-| `usd_saved` | what `tokens_in` + `tokens_out` would have cost **rented**, at `meta.cost` | `2.2512` |
+| `usd_priced` | what the traffic would have cost **rented from a caching API** at `meta.cost`: the prompt split by rate — `tokens_in - tokens_cached` at the prompt rate, `tokens_cached` at the cache-read rate — plus `tokens_out`. A quote, not a saving: no invoice went down, and the label says so | `0.7766` |
 | `peak_active` | high-water mark of requests held at once, sampled at admit from the live-session map — so a burst that opens and closes between two snapshots still counts, and a client retry (Start per attempt, Done once) is still one request | `2` |
 
 **The money basis** (`meta.cost` = `{usd_per_m_prompt, usd_per_m_completion,
-basis}`) is **$1.50 per million prompt tokens, $5.00 per million completion
-tokens**: the middle of the December 2026 band for a generally-available hosted
-API, i.e. "what this traffic would have cost rented at a mid-tier API" — the
-comparison a local fleet is actually making. One pair of constants in one place
-(`status/aggregate.hpp`), and deliberately **not** a flag: two operators comparing
-two dashboards have to be comparing the same assumption, and a flag is how two
-boxes silently start printing different dollars. Cached prompt tokens are billed
-at FULL price, because the saving being estimated is local-vs-rented and
-conservative is the side of an estimate that does not oversell the box. The rate
-rides along in every full document, so the figure is checkable by whoever reads it
-and not only by whoever wrote it. What it cannot see is what a rented API would
-have actually cost — a different model, a batch tier, a subscription — so read it
-as "tokens × a stated rate", which is exactly what it is.
+usd_per_m_cache_read, basis}`) is **$1.50 per million prompt tokens, $0.15 per
+million cache reads, $5.00 per million completion tokens**: the middle of the
+December 2026 band for a generally-available hosted API, i.e. "what this traffic
+would have cost rented at a mid-tier API" — the comparison a local fleet is
+actually making. One set of constants in one place (`status/aggregate.hpp`), and
+deliberately **not** a flag: two operators comparing two dashboards have to be
+comparing the same assumption, and a flag is how two boxes silently start
+printing different dollars. Cache reads are billed at **0.1x** because every
+API that bills cache at all discounts it — OpenAI's automatic prefix cache
+~0.5x, Anthropic's explicit cache reads 0.1x, and the DeepSeek/Kimi/Qwen-style
+hosts of the open-weight models a llama.cpp fleet runs at ~0.1x or less, the
+family that matches both the mechanism (transparent prefix reuse, no cache
+writes to bill) and the catalog. The figure is a QUOTE of a rented bill, which
+is why the field and the dashboard say *priced* and never *saved*: no real
+invoice went down. The rates ride along in every full document, so the figure
+is checkable by whoever reads it and not only by whoever wrote it. What it
+cannot see is still what a specific account would actually pay — a different
+model, a batch tier, a subscription — so read it as "tokens × stated rates",
+which is exactly what it is.
 
 **`bindings_view[]`** (capped): `session` (derived id, `p<hex>`), `backend`,
 `depth` (checkpoints indexed for that session — deeper = more cached
