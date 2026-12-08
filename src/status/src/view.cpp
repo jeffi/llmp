@@ -435,6 +435,11 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     // (status/aggregate.hpp): the 1-minute number cannot be moved by one
     // request, and tps_peak counts whole one-second buckets, not samples.
     e["tps_smooth"] = json::Value(b.rate.smooth);
+    // The MEASURED 15 seconds beside the 15-second KERNEL: counted from whole
+    // second buckets, so it is 0 once the fleet has been quiet for a window
+    // instead of asymptotic (§5.3, aggregate.hpp::win). The name says seconds —
+    // tps_15m two lines below is the 15-MINUTE load average.
+    e["tps_15s"] = json::Value(b.rate.win15);
     e["tps_1m"] = json::Value(b.rate.m1);
     e["tps_5m"] = json::Value(b.rate.m5);
     e["tps_15m"] = json::Value(b.rate.m15);
@@ -492,6 +497,7 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     for (const auto& b : s.backends) sum_now += b.tps_now;
     f["tps_now"] = json::Value(sum_now);
     f["tps_smooth"] = json::Value(s.fleet_rate.smooth);
+    f["tps_15s"] = json::Value(s.fleet_rate.win15);  // see backends[] above
     f["tps_1m"] = json::Value(s.fleet_rate.m1);
     f["tps_5m"] = json::Value(s.fleet_rate.m5);
     f["tps_15m"] = json::Value(s.fleet_rate.m15);

@@ -17,10 +17,17 @@ namespace llmp::status {
 
 class StatusModel : public StatusSink {          // thread-safe
  public:
-  // Tokens/s as the dashboard reads it: the smoothed value it puts on the
-  // headline, the three load averages, and the best one-second bucket since
-  // start. All five are one Throughput read at the snapshot instant (§5.3).
-  struct RateSnap { double smooth = 0, m1 = 0, m5 = 0, m15 = 0, peak = 0; };
+  // Tokens/s as the dashboard reads it: the measured 15-second window it puts on
+  // the headline and plots, the smoothed value and three load averages beside it,
+  // and the best one-second bucket since start. All six are one Throughput read
+  // at the snapshot instant (§5.3). The two 15-second figures are different
+  // animals on purpose: `win15` COUNTS the last 15 seconds and reaches exactly 0
+  // when the fleet goes quiet, `smooth` DECAYS them like top's load averages, so
+  // a burst that has passed stays on the screen while it is still 5% of the truth
+  // (aggregate.hpp explains what each buys).
+  struct RateSnap {
+    double smooth = 0, win15 = 0, m1 = 0, m5 = 0, m15 = 0, peak = 0;
+  };
   struct LiveReq { std::string session, backend; uint64_t tokens;
                    double est_tps; util::TimePoint start, last_progress;
                    // v0.3 dashboard: the in-flight row needs what the console

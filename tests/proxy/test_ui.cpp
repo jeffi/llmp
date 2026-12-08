@@ -407,7 +407,8 @@ TEST(stream_frames_the_document_then_the_events) {
   REQUIRE_MSG(t.has("fleet"), "tick frame carries no fleet block: " + tick);
   const json::Value& f = t.at("fleet");
   CHECK_TRUE(f.at("tps_now").is_number() && f.at("tps_smooth").is_number() &&
-             f.at("tps_1m").is_number() && f.at("tps_peak").is_number());
+             f.at("tps_15s").is_number() && f.at("tps_1m").is_number() &&
+             f.at("tps_peak").is_number());
   CHECK_TRUE(f.at("totals").at("requests").as_int() >= 1);
   CHECK_TRUE(f.at("totals").at("tokens_out").as_int() >= 1);
   // The same on the backend's own card: it shows its line, not the fleet's.

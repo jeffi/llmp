@@ -53,8 +53,49 @@ class Throughput {
   // tokens-per-SECOND figure: a peak of whatever happened to be sampled would
   // report a chunk flush as a rate the backend never held.
   static constexpr double kPeakBucketS = 1.0;
+  // The MEASURED window: whole seconds of arrivals, kept so a rate can be
+  // counted rather than decayed. Its width is deliberately the same as
+  // kTauSmooth: the two figures answer the same question by different means, and
+  // two windows would only invite a reader to compare a rate with an estimate.
+  static constexpr int kWinSeconds = 15;
+
 
   void add(util::TimePoint t, uint64_t tokens);
+
+  // Tokens that arrived in the kWinSeconds COMPLETE seconds before `now`, over
+  // kWinSeconds — the second `now` is standing in is left out because it has not
+  // finished, which is what makes the divisor a constant instead of a fraction.
+  // (Dividing the same buckets by "14 seconds plus how far into this one we are"
+  // looks more current and is a trap: llmp's arrivals are one lump per second per
+  // stream, so the open bucket is systematically empty and a flat 20 tok/s fleet
+  // would sawtooth between 20 and 18.7 once a second — a comb on the graph, from
+  // the meter's own bookkeeping.)
+  //
+  //   · EXACT for a steady rate, more exactly than the kernels: 15 whole seconds
+  //     of a flat 10 tok/s reads 10.0000, with no settling time and no lump bias
+  //     (the kernels read ~3% under on their shortest window, aggregate.cpp).
+  //   · EXACTLY 0 once the fleet has been quiet for a window, where the kernels
+  //     asymptote forever — 37% of a stopped fleet at one tau, 5% at three. That
+  //     is what a load average is allowed to do and what a PLOT of "what happened"
+  //     is not, which is the whole reason this figure exists next to them.
+  //   · LINEAR, for a different reason than the kernels are: they are memoryless,
+  //     this one keeps buckets. What saves it is that bucket ids are ABSOLUTE
+  //     whole seconds, so one arrival lands in the same-numbered bucket of every
+  //     meter and the sum of the per-backend windows IS the fleet's window.
+  //     test_throughput pins that for the measured figure separately.
+  //
+  // What it costs is a second and a memory: an arrival becomes visible at the
+  // next second boundary and leaves a window later (so a stopped fleet reads 0
+  // within 16 s, not 15), and the meter remembers THAT MUCH and no more — 17
+  // seconds of buckets, not a history. A kernel answers for any instant ever,
+  // because it is memoryless; this one answers for the current window, which is
+  // every instant llmp reads it at (a snapshot is taken at `now`, model.cpp).
+  // Ask a busy meter for a value 17 seconds back and the buckets are gone, and it
+  // reads 0 rather than the truth: the kernels beside it are the figures to read
+  // history with. The lag is what a page refreshed once a second pays for
+  // exactness; the tail was what it paid for memorylessness, and the tail was a
+  // lie the operator had to know about.
+  double win(util::TimePoint now) const;
 
   double smooth(util::TimePoint now) const { return avg(now, kTauSmooth); }
   double m1(util::TimePoint now) const { return avg(now, kTau1); }
@@ -75,6 +116,7 @@ class Throughput {
 
  private:
   void advance(util::TimePoint t);
+  static int slot_of(long long sec);  // whole_second → index into secs_
 
   // Σ n_i·e^-(t_last - t_i)/tau, the kernel of every arrival so far.
   struct Window {
@@ -82,6 +124,18 @@ class Throughput {
     double w = 0.0;
   };
   Window wins_[4] = {{kTauSmooth, 0.0}, {kTau1, 0.0}, {kTau5, 0.0}, {kTau15, 0.0}};
+  // Whole-second arrival buckets, indexed by absolute second (mod kWinSlots), for
+  // win(). A slot whose stamp is not the second being looked at is empty: no
+  // clearing pass and no timer, a stale bucket is simply never selected, and the
+  // next arrival to that second reuses the slot. The window reads kWinSeconds
+  // seconds and the open second is being written, so the ring holds both plus one
+  // spare: writing the open second then cannot evict a second the window reads.
+  static constexpr int kWinSlots = kWinSeconds + 2;
+  struct WinBucket {
+    long long sec = -1;  // floor(seconds since the clock's epoch), -1 = never used
+    uint64_t tokens = 0;
+  };
+  WinBucket secs_[kWinSlots] = {};
   util::TimePoint last_{};
   bool seen_ = false;
   util::TimePoint bucket_{};
@@ -106,9 +160,16 @@ struct Totals {
   // keeps tokens_in honest: a fleet that "saved $0" because no backend ever
   // reported a prompt count is a coverage gap, not a cheap fleet.
   uint64_t requests_timed = 0;
-  uint64_t tokens_in = 0;       // prompt tokens, requests_timed only
+  // llama.cpp's `timings` prompt counters are SIBLINGS, not a part and a whole:
+  // `prompt_n` is what the backend EVALUATED this turn and `cache_n` what it
+  // served from its own KV cache — modules/perf.md §5, live-fleet validated, and
+  // a warm turn reports `prompt_n = 0` (test_perf_observations pins that). So the
+  // prompt the client SENT is their sum, and that is what `tokens_in` holds.
+  // Dividing the cache by the evaluated count instead — the first version here —
+  // is how a warm fleet printed a 3243% hit rate.
+  uint64_t tokens_in = 0;       // prompt tokens asked for, requests_timed only
   uint64_t tokens_out = 0;      // completion tokens (SSE events while streaming)
-  uint64_t tokens_cached = 0;   // of those prompt tokens, served from cache
+  uint64_t tokens_cached = 0;   // subset of tokens_in: asked for, not recomputed
   // Mean time to the upstream response head, over requests whose head was seen.
   // The C8 fact set (llmp-spec §5.6) is {ttft, dur, tokens, tps} plus the upstream
   // timings — there is no separate first-token stamp in it — so this is the same
@@ -125,8 +186,10 @@ struct Totals {
   double head_avg_s() const {
     return head_n > 0 ? head_sum_s / static_cast<double>(head_n) : -1.0;
   }
-  // Prompt tokens that did not have to be recomputed, as a fraction of the
-  // prompt tokens we were told about. -1 when nothing reported timings.
+  // Prompt tokens that did not have to be recomputed, as a fraction of the prompt
+  // tokens ASKED FOR (see the note on tokens_in: the upstream's two counters are
+  // siblings, so the denominator has to be their sum). Bounded by 1 by
+  // construction. -1 when nothing reported timings.
   double cache_hit() const {
     return tokens_in > 0
                ? static_cast<double>(tokens_cached) / static_cast<double>(tokens_in)
@@ -168,7 +231,11 @@ struct Cost {
   // Prompt tokens already served from the backend's cache are NOT discounted:
   // rented APIs bill cached input at a fraction of the rate, but the saving this
   // figure makes is local-vs-rented, and billing a cache hit at full price is
-  // the conservative side of a number that can only ever be an estimate.
+  // the conservative side of a number that can only ever be an estimate. That is
+  // also why the price is charged on `tokens_in` — the WHOLE prompt, cached part
+  // included (aggregate.hpp, Totals) — and not on what the backend had to
+  // recompute: a warm fleet asked for the same prompt and would otherwise be
+  // priced as though it had asked for almost nothing.
   static double usd_saved(const Totals& t) {
     return static_cast<double>(t.tokens_in) * kUsdPerMPrompt / 1e6 +
            static_cast<double>(t.tokens_out) * kUsdPerMCompletion / 1e6;

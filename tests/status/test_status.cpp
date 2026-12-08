@@ -598,7 +598,8 @@ TEST(test_jsonl_schema) {
 // its backends — is pinned to the last digit against instants a test writes
 // down, in test_status_load.cpp.
 std::string norm_rates(std::string s) {
-  static const char* keys[] = {"\"tps_smooth\":", "\"tps_1m\":", "\"tps_5m\":",
+  static const char* keys[] = {"\"tps_smooth\":", "\"tps_15s\":", "\"tps_1m\":",
+                               "\"tps_5m\":",
                                "\"tps_15m\":", "\"tps_peak\":"};
   for (const char* k : keys) {
     const std::string key{k};
@@ -690,7 +691,7 @@ TEST(test_render_stats) {
       "\"backends\":[{\"name\":\"jaguar\",\"url\":\"http://127.0.0.1:18001\",\"slots\":2,"
       "\"active\":0,\"queued\":1,\"healthy\":true,\"warm_holder\":\"pA1b2C3dX\","
       "\"last_error\":\"\",\"down_since\":0,\"tps_now\":0,\"tok_per_s_ewma\":25,"
-      "\"tps_smooth\":RATE,\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,"
+      "\"tps_smooth\":RATE,\"tps_15s\":RATE,\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,"
       "\"tps_peak\":RATE,\"erase_count\":7,\"oldest_lease_age_s\":0,"
       "\"slots_state\":\"ok\",\"slots_age_s\":0.4,\"slots_note\":\"\","
       "\"slots_detail\":[{\"id\":0,\"state\":\"processing\",\"n_ctx\":4096,\"n_prompt\":512,"
@@ -701,14 +702,14 @@ TEST(test_render_stats) {
       "\"head_avg_s\":0.5,\"usd_saved\":0.0004,\"peak_active\":1}},{\"name\":\"taddy-2\","
       "\"url\":\"http://127.0.0.1:18002\",\"slots\":1,\"active\":0,\"queued\":0,"
       "\"healthy\":false,\"warm_holder\":\"\",\"last_error\":\"connect refused\","
-      "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"tps_smooth\":RATE,"
+      "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
       "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
       "\"erase_count\":0,\"oldest_lease_age_s\":0,\"slots_state\":\"off\","
       "\"slots_age_s\":-1,\"slots_note\":\"\",\"totals\":{\"requests\":0,"
       "\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,\"tokens_cached\":0,"
       "\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_saved\":0,\"peak_active\":0}}],"
       "\"bindings\":1,\"queue_depth\":3,\"requests_in_flight\":1,\"clients_active\":4,"
-      "\"queued_oldest_age_s\":2.5,\"fleet\":{\"tps_now\":0,\"tps_smooth\":RATE,"
+      "\"queued_oldest_age_s\":2.5,\"fleet\":{\"tps_now\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
       "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
       "\"totals\":{\"requests\":1,\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":80,"
       "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":0.5,\"usd_saved\":0.0004,"
@@ -753,7 +754,7 @@ TEST(test_render_stats) {
                          "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, $5.00/M completion)\"}},"
                          "\"backends\":[],\"bindings\":0,\"queue_depth\":0,\"requests_in_flight\":0,"
                          "\"clients_active\":0,\"queued_oldest_age_s\":0,\"fleet\":{\"tps_now\":0,"
-                         "\"tps_smooth\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,\"tps_peak\":0,"
+                         "\"tps_smooth\":0,\"tps_15s\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,\"tps_peak\":0,"
                          "\"totals\":{\"requests\":0,\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,"
                          "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_saved\":0,"
                          "\"peak_active\":0}},\"live\":[],\"bindings_view\":[],\"recent\":[],\"events\":[],"
@@ -772,7 +773,7 @@ TEST(test_render_stats) {
     CHECK_EQ(core_empty,
              std::string("{\"schema\":1,\"t\":0,\"wall_t\":0,\"backends\":[],\"bindings\":0,\"queue_depth\":0,"
                          "\"requests_in_flight\":0,\"clients_active\":0,\"queued_oldest_age_s\":0,"
-                         "\"fleet\":{\"tps_now\":0,\"tps_smooth\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,"
+                         "\"fleet\":{\"tps_now\":0,\"tps_smooth\":0,\"tps_15s\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,"
                          "\"tps_peak\":0,\"totals\":{\"requests\":0,\"requests_timed\":0,\"tokens_in\":0,"
                          "\"tokens_out\":0,\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,"
                          "\"usd_saved\":0,\"peak_active\":0}},\"live\":[],\"capabilities\":[]}"));

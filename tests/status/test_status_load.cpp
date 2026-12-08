@@ -84,6 +84,7 @@ TEST(test_throughput_nothing_arrived_is_zero) {
   CHECK_EQ(m.m5(now), 0.0);
   CHECK_EQ(m.m15(now), 0.0);
   CHECK_EQ(m.smooth(now), 0.0);
+  CHECK_EQ(m.win(now), 0.0);
   CHECK_EQ(m.peak(), 0.0);
   // A tau this meter does not keep is not a window: 0, never the nearest one.
   CHECK_EQ(m.avg(now, 7.0), 0.0);
@@ -125,6 +126,18 @@ TEST(test_throughput_steady_fleet_reads_true) {
   CHECK(near(m.smooth(now), ideal(Throughput::kTauSmooth), 1e-6));
   CHECK(near(m.m1(now), ideal(Throughput::kTau1), 1e-6));
   CHECK(near(m.m15(now), ideal(Throughput::kTau15), 1e-6));
+  // The measured window has the lump bias too, and it is the same arithmetic
+  // stated exactly: buckets are absolute whole seconds, a lump lands every second,
+  // so each bucket inside the window holds EXACTLY one 20-token lump — and the
+  // window's own second holds none, because the read sits one lump past the last
+  // arrival. 14 buckets of 20 over a span of 14 s + however far into the current
+  // second the read is: 20.0 on the nose when the read lands on a boundary, 0.7%
+  // under a moment before the next one. No e^-anything, no settling time — this is
+  // what "counted, not decayed" buys, and why the page's headline reads 20 within
+  // a second of the fleet starting rather than after a few taus.
+  const double w = m.win(now);
+  CHECK_TRUE(w > 280.0 / 15.0 && w <= 280.0 / 14.0 + 1e-9);
+  CHECK(near(w, 20.0, 0.01));
 }
 
 TEST(test_throughput_silence_decays_without_a_timer) {
@@ -214,6 +227,60 @@ TEST(test_throughput_a_zero_arrival_opens_no_bucket) {
   CHECK_EQ(m.m1(at(0.0)), 0.0);
 }
 
+TEST(test_throughput_measured_window_stops_when_the_traffic_does) {
+  // THE reason the page plots this and not the kernel: a kernel still draws a busy
+  // fleet long after it went quiet (37% of it at one tau, 5% at three, never zero),
+  // which is what a load average is for and what a plot of "what happened" is not.
+  // Six hundred seconds of a flat 20 tok/s, then silence: the last lump is 16
+  // seconds before the read, so it has left the window and the window reads EXACTLY
+  // zero — while the smoothed figure beside it still prints a third of a fleet that
+  // stopped. Both ends are the frozen base, so this is arithmetic and not a race
+  // with a wall clock.
+  Throughput m;
+  stream(m, at(-615.0), 600.0, 20);  // lumps from -615 s to -16 s
+  const TimePoint now = at(0.0);
+  CHECK_EQ(m.win(now), 0.0);
+  CHECK_TRUE(m.smooth(now) > 5.0);  // still 6.9: e^-(16/15) of busy, still decaying
+  CHECK(near(m.m1(now), 20.0 * std::exp(-16.0 / 60.0), 0.05));
+  CHECK_EQ(m.peak(), 20.0);         // and the peak never decays: three figures,
+                                    // three different questions (aggregate.hpp)
+  // The edge is an integer, so there is nothing to argue about: the whole second
+  // 15 back is inside the window, the one 16 back is out.
+  Throughput edge;
+  edge.add(at(-15.0), 140);
+  CHECK_EQ(edge.win(now), 140.0 / 15.0);
+  Throughput gone;
+  gone.add(at(-16.0), 140);
+  CHECK_EQ(gone.win(now), 0.0);
+}
+
+TEST(test_throughput_measured_window_spreads_a_burst_and_leaves) {
+  // A burst is not a rate the fleet ever held, and a window says so without
+  // inventing one: 300 tokens in an instant are 20 tok/s for the next 15 seconds
+  // and nothing after that — held flat, then gone, a shape a reader can trace back
+  // to a request. A kernel starting at the same figure is down to 13.5 a tau later
+  // and still counting two minutes on, which is the tail this replaced; `peak`
+  // beside it is where the 300 itself lives.
+  Throughput m;
+  m.add(at(-1.0), 300);
+  CHECK_EQ(m.win(at(0.0)), 20.0);
+  CHECK_EQ(m.win(at(13.0)), 20.0);  // the bucket is inside the window ...
+  CHECK_EQ(m.win(at(14.0)), 20.0);  // ... through its last whole second ...
+  CHECK_EQ(m.win(at(15.0)), 0.0);   // ... then exactly 0, with no tail to threshold
+  CHECK_EQ(m.peak(), 300.0);        // the burst is not lost, it is another field
+  // Reads are pure: nothing here may move the next reader, which is what lets one
+  // snapshot serve an SSE tick, a console line and a curl at the same instant.
+  const TimePoint read = at(3.0);
+  CHECK_EQ(m.win(read), m.win(read));
+  CHECK_EQ(m.win(read), m.win(at(3.0)));
+  CHECK_EQ(m.win(read), 20.0);
+  // And a reader whose clock sits before the newest arrival sees the window it
+  // covers — here, a second before the traffic, nothing — never a sum inflated by
+  // looking early.
+  CHECK_EQ(m.win(at(-2.0)), 0.0);
+}
+
+
 TEST(test_throughput_fleet_is_the_sum_of_the_backends) {
   // Linearity: the kernel of a sum is the sum of the kernels, so a fleet figure
   // computed from the fleet's own arrivals and one computed by adding backends
@@ -229,6 +296,13 @@ TEST(test_throughput_fleet_is_the_sum_of_the_backends) {
     a.add(when, na);
     b.add(when, nb);
     both.add(when, na + nb);
+    // The measured window is linear for a different reason than the kernels are —
+    // they are memoryless, this one keeps buckets — so it is checked here, at the
+    // newest instant, which is where a bounded meter can be read (see its
+    // declaration: 17 seconds of buckets, not a history). Read this way it walks
+    // every bucket boundary, the whole-second 17-slot wrap, and the moment b stops
+    // contributing, 120 times: absolute bucket ids are what make the sums agree.
+    CHECK(near(both.win(when), a.win(when) + b.win(when), 1e-12));
   }
   for (const double tau : {Throughput::kTauSmooth, Throughput::kTau1,
                            Throughput::kTau5, Throughput::kTau15}) {
@@ -236,6 +310,14 @@ TEST(test_throughput_fleet_is_the_sum_of_the_backends) {
       const TimePoint now = at(at_s);
       CHECK(near(both.avg(now, tau), a.avg(now, tau) + b.avg(now, tau), 1e-12));
     }
+  }
+  // And a window past the traffic, on all three meters: the sum of nothing is the
+  // nothing of the sums, and neither the page's `fleet.tps_15s` nor a browser
+  // adding per-backend figures may keep showing load that stopped.
+  for (const double at_s : {20.0, 900.0}) {
+    const TimePoint now = at(at_s);
+    CHECK_EQ(both.win(now), 0.0);
+    CHECK_EQ(a.win(now) + b.win(now), 0.0);
   }
   // The peak is NOT linear: the fleet's busiest second is not each backend's
   // busiest second at once, which is why the model keeps its own meter.
@@ -262,12 +344,20 @@ TEST(test_ledger_counts_the_upstreams_own_numbers) {
   CHECK_EQ(t.requests, uint64_t{1});
   CHECK_EQ(t.requests_timed, uint64_t{1});
   CHECK_EQ(t.tokens_out, uint64_t{80});     // the Done's total, not the delta
-  CHECK_EQ(t.tokens_in, uint64_t{200});     // the upstream's own prompt count
+  // prompt_n = 200 EVALUATED, cache_n = 120 served from cache: the client's
+  // prompt was 320 tokens and 120 of them were not recomputed. Siblings, not a
+  // part and a whole (modules/perf.md §5) — the first version of this ledger
+  // divided 120 by 200 and printed 60%, and on a warm fleet, where prompt_n is 0,
+  // it printed numbers past 100%.
+  CHECK_EQ(t.tokens_in, uint64_t{320});
   CHECK_EQ(t.tokens_cached, uint64_t{120});
-  CHECK(near(t.cache_hit(), 0.6, 1e-12));
+  CHECK(near(t.cache_hit(), 120.0 / 320.0, 1e-12));
+  CHECK_TRUE(t.cache_hit() <= 1.0);  // a hit rate that cannot exceed 1 by shape
   CHECK(near(t.head_avg_s(), 0.5, 1e-12));  // 500 ms in seconds
-  // $1.50/M prompt + $5.00/M completion: 200·1.5e-6 + 80·5e-6.
-  CHECK(near(Cost::usd_saved(t), 200.0 * 1.5e-6 + 80.0 * 5e-6, 1e-12));
+  // $1.50/M prompt + $5.00/M completion, priced on the WHOLE prompt: 320·1.5e-6 +
+  // 80·5e-6. Cached tokens are not discounted (Cost), so the cache figure changes
+  // what was recomputed and never what was asked for.
+  CHECK(near(Cost::usd_saved(t), 320.0 * 1.5e-6 + 80.0 * 5e-6, 1e-12));
   CHECK_EQ(t.peak_active, int64_t{1});
 }
 
@@ -290,6 +380,39 @@ TEST(test_ledger_unknown_is_not_zero) {
   CHECK_EQ(t.cache_hit(), -1.0);   // unknown, and rendered "?"
   CHECK_EQ(t.head_avg_s(), -1.0);  // no head stamp → never measured
   CHECK_EQ(t.tokens_out, uint64_t{5});  // completion tokens are always known
+}
+
+TEST(test_ledger_a_warm_prompt_is_a_full_prompt) {
+  // The case that produced a 3243% hit rate on a real fleet: llama.cpp answers a
+  // warm turn with prompt_n = 0 — it evaluated nothing — and a large cache_n. As a
+  // fraction of the evaluated count that is a division by (nearly) nothing; as a
+  // fraction of the prompt asked for it is what it looks like from the client,
+  // which is 100%. And the ledger still prices the prompt, because the operator
+  // sent it.
+  StatusModel m;
+  m.emit(EvRequestStart{"pWarm", "jaguar", "chat", true, 10});
+  m.emit(EvRequestDone{"pWarm", "jaguar", 200, Duration{10}, Duration{200}, 20,
+                       200.0, false, false, false,
+                       /*prompt_n=*/0, /*prompt_ms=*/0.0, /*cache_n=*/4000});
+  const StatusModel::Snapshot s = m.snapshot(util::now());
+  REQUIRE(s.backends.size() == 1);
+  const Totals& t = s.backends[0].totals;
+  CHECK_EQ(t.requests_timed, uint64_t{1});  // timings arrived: prompt_n = 0 is an
+                                            // answer, not an absence
+  CHECK_EQ(t.tokens_in, uint64_t{4000});
+  CHECK_EQ(t.tokens_cached, uint64_t{4000});
+  CHECK(near(t.cache_hit(), 1.0, 1e-12));
+  CHECK(near(Cost::usd_saved(t), 4000.0 * 1.5e-6 + 20.0 * 5e-6, 1e-12));
+  // And a cache miss on the same backend reads 0%, not unknown: `cache_hit = -1`
+  // is reserved for a backend that never reported timings at all.
+  m.emit(EvRequestStart{"pCold", "jaguar", "chat", true, 10});
+  m.emit(EvRequestDone{"pCold", "jaguar", 200, Duration{10}, Duration{200}, 20,
+                       200.0, false, false, false, 4000, 800.0, 0});
+  const StatusModel::Snapshot s2 = m.snapshot(util::now());
+  const Totals& both = s2.backends[0].totals;
+  CHECK_EQ(both.tokens_in, uint64_t{8000});
+  CHECK_EQ(both.tokens_cached, uint64_t{4000});
+  CHECK(near(both.cache_hit(), 0.5, 1e-12));
 }
 
 TEST(test_ledger_counts_each_request_once) {
@@ -319,8 +442,9 @@ TEST(test_ledger_counts_each_request_once) {
   const Totals& t = s.backends[0].totals;
   CHECK_EQ(t.requests, uint64_t{2});
   CHECK_EQ(t.tokens_out, uint64_t{130});
-  CHECK_EQ(t.tokens_in, uint64_t{150});
-  CHECK_EQ(t.tokens_cached, uint64_t{50});   // a fully cached prompt, exactly once
+  CHECK_EQ(t.tokens_in, uint64_t{200});      // 100 + 0 from the stream, 50 + 50
+                                             // from the one-shot
+  CHECK_EQ(t.tokens_cached, uint64_t{50});   // its cached half, exactly once
   CHECK_EQ(s.fleet_totals.requests, uint64_t{2});
   CHECK_EQ(s.fleet_totals.tokens_out, uint64_t{130});
   CHECK(near(t.head_avg_s(), 0.015, 1e-9));  // (10 ms + 20 ms) / 2

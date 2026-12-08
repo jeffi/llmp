@@ -223,17 +223,23 @@ class Throughput {                       // top's load averages, for tokens
   static constexpr double kTauSmooth = 15.0, kTau1 = 60.0, kTau5 = 300.0,
                         kTau15 = 900.0;  // seconds
   static constexpr double kPeakBucketS = 1.0;
+  static constexpr int kWinSeconds = 15;  // the MEASURED window (win), not a tau
   void add(util::TimePoint t, uint64_t tokens);          // ARRIVALS, deduplicated
   double smooth/m1/m5/m15(util::TimePoint now) const;    // avg(now, tau)
   double avg(util::TimePoint now, double tau_s) const;   // 0 for an unknown tau
-  double peak() const;                                   // best 1 s since start
-};                                       // avg() is const: a read never mutates
-struct Totals { uint64_t requests, requests_timed, tokens_in, tokens_out,
-                tokens_cached;
+  double win(util::TimePoint now) const;  // ∑ tokens / 15 over the last 15
+                                          // COMPLETE seconds: counted, not decayed
+  double peak() const;                    // best 1 s since start
+};     // avg()/win() are const: a read never mutates
+struct Totals { uint64_t requests, requests_timed,
+                tokens_in,      // prompt ASKED FOR: prompt_n + cache_n (§2.5)
+                tokens_out,
+                tokens_cached;  // ⊆ tokens_in: asked for, served from KV cache
                 uint64_t head_n; double head_sum_s;   // mean = sum/n, NOT per-request
                 int64_t peak_active;                  // high-water, not a sum
                 double head_avg_s() const;  // -1 when head_n == 0: NOT measured
-                double cache_hit() const;   // -1 when tokens_in == 0: NOT zero
+                double cache_hit() const;   // -1 when tokens_in == 0: NOT zero;
+                                            // ≤ 1 by construction, see §2.5
                 Totals& operator+=(const Totals&); }; // peak_active is max, tokens add
 struct Cost { static constexpr double kUsdPerMPrompt = 1.5, kUsdPerMCompletion = 5.0;
               static constexpr const char* kBasis;    // printed beside every figure
@@ -252,6 +258,51 @@ the remaining decay. `now <= t_last` returns the undecayed sum, which is what ma
 inflating a rate. `peak()` counts whole `kPeakBucketS` buckets: the divisor is the
 bucket's width, never the elapsed time the tokens took, so a chunk flush is a
 100 tok/s second and not a 10 000 tok/s one.
+
+`win(now)` is the fourth kind of figure, and it exists because the kernels' best
+property is a dashboard's worst one. An exponential kernel never stops counting: a
+fleet that went silent still reads 37% of busy after one τ and 5% after three, on
+the page and in `curl /stats`, for as long as anyone cares to look. For a load
+average that is the point — top does the same, and `tps_1m/5m/15m` are labelled as
+load averages for exactly that reason — but for a PLOT of what the fleet is doing it
+is a line that climbs away from a stopped fleet. `tps_15s` therefore counts instead
+of decaying: `∑ tokens / 15` over the last `kWinSeconds` **complete** seconds, from a
+ring of `kWinSeconds + 2` buckets indexed by absolute second (mod the ring).
+
+ - **Complete seconds, so the divisor is a constant.** Dividing by "14 s plus how
+   far into this second we are" is more current and is a trap: llmp's arrivals are
+   one lump per second per stream (`EvRequestProgress` is throttled), so the open
+   bucket is systematically EMPTY, and a flat 20 tok/s fleet sawtooths between 20.0
+   and 18.7 once a second — a comb drawn by the meter's own bookkeeping. Left out
+   instead, every bucket the window reads covers the same span and the reading is
+   20.0 EXACTLY at any read instant (test_status_load asserts equality, not a
+   tolerance) where the kernels read ~3% under from their lump bias.
+ - **Buckets are stamped, never cleared.** A slot counts when its stamp is the
+   second being read; a stale slot is simply not selected, and the next arrival to
+   that second reuses it. So `win()` keeps the kernels' most important property — no
+   timer, no monitoring thread, nothing has to tick for an idle fleet to read 0 — and
+   reaches exactly 0 within 16 s of the last arrival instead of asymptotically.
+ - **Linear, for a different reason.** The kernels are linear because they are
+   memoryless; `win()` is linear because bucket ids are ABSOLUTE seconds, so one
+   arrival is filed under the same id by a backend's meter and by the fleet's, and
+   one constant divisor is applied to both. `fleet.tps_15s` is still the sum of the
+   backends', which is what lets the page add per-backend figures at all.
+ - **It remembers a window, not a history.** 17 seconds of buckets, so a read of an
+   instant further back than that reads 0 where a kernel would still answer. Every
+   reader in llmp reads at `now` (a snapshot is taken at `now`, §4.4), and the
+   kernels are the fields to read history with. The lag it does pay — an arrival
+   appears at the next second boundary — is cheaper on a page refreshed once a second
+   than a tail the operator has to know about.
+
+`cache_hit()` is bounded by 1 by construction, which it was not at first: llama.cpp
+reports `prompt_n` (tokens EVALUATED this turn) and `cache_n` (tokens served from
+its KV cache) as SIBLINGS, so a warm turn reports `prompt_n = 0` and
+`modules/perf.md` §5 already defines `cache_hit_ratio = cache_n / (prompt_n +
+cache_n)`. Dividing `tokens_cached` by the evaluated count instead printed 3243% on
+a warm real fleet, and `usd_saved` — which prices `tokens_in` and deliberately does
+NOT discount cached tokens — priced that same prompt as nearly free. Hence
+`tokens_in` is the prompt the client SENT, the two counters summed, and
+`tokens_cached` a subset of it.
 
 ## 3. Console format (pinned by golden tests)
 
@@ -322,8 +373,9 @@ bucket's width, never the elapsed time the tokens took, so a chunk flush is a
     waited for a read would miss every burst that opened and closed between two
     snapshots. Per backend it counts that backend's live sessions; the fleet counts
     `live.size()`, which is what `in_flight` reports at the same instant.
-  - The ledger's token figures are the upstream's own (`prompt_n`, `cache_n`), so
-    `requests_timed` is carried as their denominator: prompt counts exist only when
+  - The ledger's token figures are the upstream's own (`prompt_n`, `cache_n`) —
+    summed into `tokens_in`, because they are siblings and not a part and a whole
+    (§2.5) — so `requests_timed` is carried as their denominator: prompt counts exist only when
     the backend sent response timings, and "nothing reported" must not be printable
     as "zero tokens in" — hence `-1` for `cache_hit`/`head_avg_s`, the same
     unknown-sentinel `slots_detail.n_cache` uses. `head_avg_s` counts only
@@ -375,8 +427,8 @@ bucket's width, never the elapsed time the tokens took, so a chunk flush is a
 - `test_render_stats`: output matches llmp-spec §5.3 field-by-field (pinned
   field list is SHARED across llmp variants — same golden file in both builds;
   includes `oldest_lease_age_s` and `queued_oldest_age_s`, and the v0.3 load
-  windows (`tps_smooth/1m/5m/15m/peak` per backend, `fleet` at the root), the
-  per-backend and fleet `totals` ledger and `meta.cost`. The five load windows are
+  windows (`tps_smooth/15s/1m/5m/15m/peak` per backend, `fleet` at the root), the
+  per-backend and fleet `totals` ledger and `meta.cost`. The load windows are
   the ONLY normalised value in the golden: `emit()` stamps arrivals with
   `util::now()` (the frozen event signature carries no time), so the golden's events
   land as far apart as the runner's scheduler lets them and each window reads

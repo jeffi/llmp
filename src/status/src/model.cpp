@@ -170,9 +170,16 @@ void StatusModel::emit(const StatusEvent& ev) {
                                        // backend's own tokens.count otherwise
           if (e.prompt_n >= 0) {       // -1 = the backend sent no timings, and a
             tot.requests_timed += 1;   // prompt count that was never reported is
-            tot.tokens_in += static_cast<uint64_t>(e.prompt_n);  // not a zero
-            if (e.cache_n > 0)
-              tot.tokens_cached += static_cast<uint64_t>(e.cache_n);
+            // The prompt the client SENT. llama.cpp's two counters are siblings,
+            // not a part and a whole: prompt_n is what it EVALUATED this turn and
+            // cache_n what it served from its own KV cache, so a warm turn reports
+            // prompt_n = 0 (modules/perf.md §5, and test_perf_observations pins
+            // that). Counting the prompt as prompt_n alone made a warm fleet
+            // divide a big cache by a near-zero denominator — a 3243% hit rate.
+            const uint64_t cached =
+                e.cache_n > 0 ? static_cast<uint64_t>(e.cache_n) : 0;
+            tot.tokens_in += static_cast<uint64_t>(e.prompt_n) + cached;
+            tot.tokens_cached += cached;
           }
           if (e.ttft > util::Duration{0}) {  // head seen: the same instant the
             tot.head_n += 1;                 // completed table prints as ttft
@@ -294,9 +301,11 @@ StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
     bs->tok_per_s_ewma = m.tok_ewma;
     // Load and ledger (v0.3 dashboard). The windows are READ at `now`, which is
     // what makes them decay without a timer: a backend that stopped producing
-    // an hour ago reads 0.001, not its last busy value (aggregate.hpp).
-    bs->rate = RateSnap{m.rate.smooth(now), m.rate.m1(now), m.rate.m5(now),
-                        m.rate.m15(now), m.rate.peak()};
+    // an hour ago reads 0.001, not its last busy value — which is what a load
+    // average is FOR, and why win15 rides along: it counts the last 15 seconds
+    // and reads 0 on that same backend (aggregate.hpp).
+    bs->rate = RateSnap{m.rate.smooth(now), m.rate.win(now), m.rate.m1(now),
+                        m.rate.m5(now), m.rate.m15(now), m.rate.peak()};
     bs->totals = m.totals;
     s.fleet_totals += m.totals;
   }
@@ -306,9 +315,9 @@ StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
   // the busiest second of each backend at once.
   if (static_cast<int64_t>(st.fleet_peak_active) > s.fleet_totals.peak_active)
     s.fleet_totals.peak_active = st.fleet_peak_active;
-  s.fleet_rate = RateSnap{st.fleet_rate.smooth(now), st.fleet_rate.m1(now),
-                          st.fleet_rate.m5(now), st.fleet_rate.m15(now),
-                          st.fleet_rate.peak()};
+  s.fleet_rate = RateSnap{st.fleet_rate.smooth(now), st.fleet_rate.win(now),
+                          st.fleet_rate.m1(now), st.fleet_rate.m5(now),
+                          st.fleet_rate.m15(now), st.fleet_rate.peak()};
   std::sort(s.backends.begin(), s.backends.end(),
             [](const BackendSnap& a, const BackendSnap& b) { return a.name < b.name; });
 
