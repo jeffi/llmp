@@ -26,73 +26,149 @@
 
 <main>
   <section id="backends" class="panel">
-    <h2>backends <span class="hint">slot bars: <b class="ok">▮</b> idle
-      <b class="busy">▮</b> busy <b class="err">▮</b> down · KV strip: fill =
-      context resident</span></h2>
+    <h2 title="One block per configured backend: its slots, the rates it is
+      relaying, and a since-start ledger under each. Everything here is llmp's view
+      of the connection OUT to a backend — the rates count tokens llmp relayed, not
+      what the backend says about itself.">backends <span class="hint">slot bars:
+      <b class="ok">▮</b> idle <b class="busy">▮</b> busy <b class="err">▮</b> down ·
+      KV strip: fill = context resident</span></h2>
     <div id="backend-rows"></div>
   </section>
 
   <section id="graphs" class="panel">
-    <h2>load <span class="hint">g toggles · 1/2/3/4 window</span></h2>
+    <h2 title="Built in the browser from the documents this page has received: llmp
+      keeps no time series, so the history is only as long as the page has been open
+      (and the window you pick is the part of it drawn). g hides them, 1-4 change the
+      span.">load <span class="hint">g toggles · 1/2/3/4 window · hover a line for
+      what it counts</span></h2>
     <div class="graph-pair">
-      <div class="graph">
+      <div class="graph" title="Requests llmp is holding right now: admitted and
+        still open, plus any that are queued for a slot. Flat at zero with the tok/s
+        line above it means nothing is in flight; a spike that comes down means
+        requests finished, which the completed panel below should show.">
         <canvas id="graph-active" width="800" height="110"></canvas>
         <div class="graph-label">in flight · <span id="graph-active-max"></span></div>
       </div>
-      <div class="graph">
+      <div class="graph" title="Completion tokens per second across the whole fleet,
+        COUNTED over the last 15 complete seconds — not an average that decays, so it
+        is 0 within about 16 s of the fleet going quiet. A burst is spread over the
+        window it fills: 300 tokens in an instant read 20 tok/s for 15 s, which is
+        what a rate over a window means. The tok/s tile in the header is this same
+        figure; the 1/5/15-minute load averages beside it are the decaying kind.">
         <canvas id="graph-rate" width="800" height="110"></canvas>
-        <div class="graph-label">tok/s across fleet, smoothed over 15 s ·
+        <div class="graph-label">tok/s across fleet, counted over the last 15 s ·
           <span id="graph-rate-max"></span></div>
       </div>
     </div>
   </section>
 
   <section id="since" class="panel">
-    <h2>since start <span class="hint">exact counts over completed requests, not a
-      window · dollars at <span id="cost-basis">a rate this llmp did not state</span></span></h2>
+    <h2 title="The fleet's ledger: every number is a count over requests that have
+      COMPLETED, so unlike the rates above it never decays and never estimates. It
+      resets when llmp restarts, not when this page does. Hover any figure for its
+      denominator.">since start <span class="hint">exact counts over completed
+      requests, not a window · dollars at <span id="cost-basis">a rate this llmp did
+      not state</span></span></h2>
     <dl class="kv" id="fleet-kv"></dl>
   </section>
 
   <section id="live" class="panel">
-    <h2>in flight <span class="hint" id="live-count"></span></h2>
+    <h2 title="Requests admitted to a backend and still open at this instant. A
+      request waiting for a slot is in the header's queued figure instead, and one
+      that has finished moves to completed below.">in flight <span class="hint"
+      id="live-count"></span></h2>
     <table class="grid" id="live-table">
       <thead><tr>
-        <th>session</th><th>backend</th><th>kind</th><th>age</th>
-        <th class="num">tok</th><th class="num">tok/s</th><th class="num">req</th>
+        <th title="first 8 characters of the session key llmp binds a conversation to
+          a warm KV slot with">session</th>
+        <th title="the backend holding this request right now">backend</th>
+        <th title="what was asked for, and ⚡ when the client asked for a stream —
+          the token and rate columns only move on a stream, because a one-shot
+          response arrives whole at the end">kind</th>
+        <th title="time since llmp admitted it. Amber past a minute: worth a look
+          when the queue is not empty">age</th>
+        <th class="num" title="completion tokens that have reached the client so
+          far. A stream's are counted as they arrive; a one-shot shows nothing until
+          its response is read">tok</th>
+        <th class="num" title="this request's own tokens/s: llmp's estimate if the
+          stream reported one, otherwise tokens divided by its age — so a stream in
+          its first second reads — rather than a made-up number">tok/s</th>
+        <th class="num" title="request body size in bytes, counted at admit — the
+          prompt's bytes, not its tokens">req</th>
       </tr></thead>
       <tbody></tbody>
     </table>
   </section>
 
   <section id="recent" class="panel">
-    <h2>completed <span class="hint">last <span id="recent-n">0</span></span></h2>
+    <h2 title="The last requests llmp finished, newest first, from a ring of the
+      most recent 256 — a rolling window over llmp's uptime, not this page's. Scrolls;
+      the header stays put.">completed <span class="hint">last
+      <span id="recent-n">0</span> · ring 256</span></h2>
+    <div class="tbl-scroll">
     <table class="grid" id="recent-table">
       <thead><tr>
-        <th>session</th><th>backend</th><th>age</th><th>code</th>
-        <th class="num">tok</th><th class="num">tok/s</th><th class="num">ttft</th>
-        <th class="num">dur</th><th>flags</th>
+        <th title="first 8 characters of the session key">session</th>
+        <th title="the backend that served it — the one this request was bound to,
+          which after a failover is not necessarily the one it started on">backend</th>
+        <th title="time since its last byte">age</th>
+        <th title="the HTTP status llmp returned to the client. Green 2xx, amber 4xx
+          (a client that gave up reads 499 here), red 5xx from an upstream or a
+          queue/timeout failure">code</th>
+        <th class="num" title="completion tokens relayed (the stream's event count,
+          or the upstream's own count for a one-shot response)">tok</th>
+        <th class="num" title="this request's tokens/s as the upstream reported it
+          over its whole life — the decode speed of one request, not a fleet rate">tok/s</th>
+        <th class="num" title="time to the response HEAD: the first byte of the
+          upstream's reply, which is when a stream's tokens could start. Prompt
+          evaluation is inside this number, so a long prompt is a big ttft">ttft</th>
+        <th class="num" title="time from admit to the last byte, queueing included
+          when there was any">dur</th>
+        <th title="what went wrong, if anything: aborted (the client hung up),
+          upstream (the backend failed the request), retried (llmp sent it to another
+          backend and that attempt is what you are seeing)">flags</th>
       </tr></thead>
       <tbody></tbody>
     </table>
+    </div>
   </section>
 
   <section id="events" class="panel">
-    <h2>events <span class="hint">e clears · cursor <span id="event-cursor">0</span></span></h2>
+    <h2 title="llmp's own event stream: backend health transitions, binds, timeouts
+      and alerts, plus a line per completed request — the same sequence llmp's
+      console prints, so this panel and a screenshot of stderr describe the same
+      transitions. Kept in the browser since you opened the page, newest first; the
+      seq is llmp's own event number, so it does not restart when the page
+      reconnects. e clears the list; the cursor keeps advancing, so a cleared log
+      refills with what arrives next rather than replaying the past.">events <span class="hint">e
+      clears · cursor <span id="event-cursor">0</span></span></h2>
     <ul id="event-list" class="events"></ul>
   </section>
 
   <section id="affinity" class="panel">
-    <h2>affinity <span class="hint">sessions bound to a warm KV slot</span></h2>
+    <h2 title="Which session key is stuck to which backend, and why that is worth
+      showing next to the KV strip: a bound session's prompt is already in that
+      backend's cache, so moving it elsewhere costs a full re-evaluation.">affinity
+      <span class="hint">sessions bound to a warm KV slot</span></h2>
     <table class="grid" id="binding-table">
       <thead><tr>
-        <th>session</th><th>backend</th><th class="num">depth</th><th>seen</th>
+        <th title="first 8 characters of the session key">session</th>
+        <th title="the backend it is bound to — where its KV is warm">backend</th>
+        <th class="num" title="how many entries deep the binding table is for this
+          session: a number that only grows if a session keeps coming back">depth</th>
+        <th title="time since a request carrying this session key was seen. A binding
+          nobody has used for a while is what the eviction policy eventually
+          drops">seen</th>
       </tr></thead>
       <tbody></tbody>
     </table>
   </section>
 
   <section id="meta" class="panel">
-    <h2>server</h2>
+    <h2 title="What this llmp was started with and how the page is getting its
+      data. The two polling cadences matter for reading everything else: the tick
+      cadence is how often these numbers are refreshed, and the KV cadence is how
+      old the KV strips can legitimately be.">server</h2>
     <dl class="kv" id="meta-kv"></dl>
   </section>
 </main>
@@ -103,9 +179,20 @@
     <b>1–4</b> window · <b>?</b> help
   </span>
   <span id="help" class="help" hidden>
-    llmp dashboard · data from <code>GET /stats</code> + <code>GET /stats/stream</code>
-    (SSE) · this page and its two assets come from the llmp binary · no third-party
-    script, no cookies, nothing leaves this origin.
+    <b>data</b> one <code>GET /stats</code> snapshot, then a
+    <code>GET /stats/stream</code> (SSE) tick per <code>--ui-interval</code>; it
+    falls back to polling if the stream drops. Every timestamp is llmp's own clock,
+    so ages stay right even if this browser's does not. This page and its two assets
+    come out of the llmp binary at build time — no third-party script, no cookies,
+    nothing leaves this origin, and the read token in the page cannot ask a backend
+    anything at all.<br>
+    <b>what to trust</b> the <i>since start</i> ledger counts completed requests and
+    is exact (within what the backends report); the rates are llmp's measurement of
+    what it relayed, over a window; the KV strips are a poll of what a backend said
+    about itself at some point in the last few seconds. Hover anything for its
+    denominator.<br>
+    <b>keys</b> p pause (the numbers stop, the stream keeps running) · g graphs · e
+    clear events · 1–4 graph window · ? this text.
   </span>
   <span id="paused" class="paused" hidden>PAUSED</span>
 </footer>

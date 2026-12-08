@@ -128,9 +128,19 @@
     const f = doc.fleet || {};
     const totals = $('totals');
     totals.replaceChildren(
-      kv_total('in flight', doc.requests_in_flight, doc.requests_in_flight > 0),
-      kv_total('queued', doc.queue_depth, doc.queue_depth > 0),
-      kv_total('backends', up + '/' + b.length, up < b.length),
+      kv_total('in flight', doc.requests_in_flight, doc.requests_in_flight > 0,
+        'requests admitted to a backend and still open at this instant — the same ' +
+        'count as the in-flight table below\nqueued callers are not in it (they are ' +
+        'the next number), and one that has finished is not in it either'),
+      kv_total('queued', doc.queue_depth, doc.queue_depth > 0,
+        'callers waiting for a slot to free up\nnone are waiting for llmp itself: it ' +
+        'is the slot limits and the per-backend queues that build this' +
+        (typeof doc.queued_oldest_age_s === 'number' && doc.queued_oldest_age_s > 0
+          ? '\nthe oldest has waited ' + age(doc.queued_oldest_age_s)
+          : '')),
+      kv_total('backends', up + '/' + b.length, up < b.length,
+        up + ' of ' + b.length + ' configured backends passing health checks\none ' +
+        'that is down still appears below, with how long it has been down'),
       tok_tile(f, b),
       kv_total('load 1 5 15', load_line(f), false,
         'tokens/s averaged over 1, 5 and 15 minutes\n' +
@@ -139,8 +149,14 @@
       kv_total('peak tok/s', rate(f.tps_peak), false,
         'the most tokens relayed in any one second since llmp started\n' +
         'counted in whole seconds: a chunk flushed in 10 ms is not 10 000 tok/s'),
-      kv_total('clients', doc.clients_active, false),
-      kv_total('bound', doc.bindings, false),
+      kv_total('clients', doc.clients_active, false,
+        'connections open TO llmp right now, kept alive across requests — how many ' +
+        'callers are on me\nconnections from llmp out to its backends are not counted ' +
+        'here: those are the in-flight slots, already shown per backend'),
+      kv_total('bound', doc.bindings, false,
+        'session keys currently bound to a backend so their KV cache stays warm\n' +
+        'the table below lists them; this count is the whole table, not what is ' +
+        'drawn'),
     );
     const m = doc.meta || {};
     const ident = $('identity');
@@ -150,27 +166,46 @@
       el('span', null, ' · ' + (m.listen || '?')),
       el('span', null, ' · up ' + age(m.uptime_s)),
     );
+    ident.title = 'this llmp: version, build, the tuning profile in effect, the address ' +
+      'it serves (the page, /stats and the OpenAI endpoints share it, separated by path ' +
+      'and credential) and how long it has been up\nthe "up" figure is the window every ' +
+      'since-start number covers, so a restart is what resets the ledger';
   }
-  // The headline tokens/s is the SMOOTHED fleet rate (fleet.tps_smooth: a 15-second
-  // exponential window over the token arrivals — src/status/include/llmp/status/
-  // aggregate.hpp). tps_now is a SUM OF PER-REQUEST ESTIMATES: it is 0 for the first
-  // seconds of a stream, steps when a request starts and falls to whatever the
+  // The headline tokens/s is the MEASURED window (fleet.tps_15s: the tokens counted
+  // over the last 15 complete seconds — src/status/include/llmp/status/aggregate.hpp),
+  // because a headline and a graph have to come back to zero when the traffic does.
+  // fleet.tps_smooth is the same 15 seconds DECAYED, and it is the figure that kept
+  // looking like a stuck meter: an exponential kernel is still at a third of a
+  // stopped fleet a tau later and never reaches 0, which is what a load average is
+  // for and what this tile is not. Both are on the wire and both are named in the
+  // tooltip — the difference between them is "is it busy" versus "has it been busy",
+  // and a reader who knows which one they are looking at stops being surprised by a
+  // declining tail. tps_now is a SUM OF PER-REQUEST ESTIMATES: 0 for the first
+  // seconds of a stream, stepping when a request starts and falling to whatever the
   // survivors say when one finishes, which is the picket fence this tile used to
-  // draw. The instant figure is demoted to the tooltip, not hidden — "what is it
-  // doing right now" is a real and different question, it just makes a bad headline.
+  // draw; it is demoted to the tooltip rather than hidden, because "what is it doing
+  // this instant" is a real and different question, it just makes a bad headline.
   function tok_tile(f, b) {
     const now = typeof f.tps_now === 'number'
       ? f.tps_now : b.reduce((a, x) => a + (x.tps_now || 0), 0);
-    const smooth = typeof f.tps_smooth === 'number' ? f.tps_smooth : now;
-    const d = kv_total('tok/s', rate(smooth), false);
-    d.title = 'tokens/s smoothed over 15 s · ' + rate(now) + ' tok/s right now\n' +
-      '1/5/15-minute averages: ' + load_line(f) + ' · peak second since start ' +
-      rate(f.tps_peak);
+    const win = typeof f.tps_15s === 'number' ? f.tps_15s
+      : (typeof f.tps_smooth === 'number' ? f.tps_smooth : now);
+    const d = kv_total('tok/s', rate(win), false);
+    d.title = 'tokens/s counted over the last 15 COMPLETE seconds — the figure the ' +
+      'rate graph plots\nreaches 0 about 16 s after the fleet goes quiet, and a burst ' +
+      'is spread over the window it lands in (300 tokens in one read 20 tok/s)\n' +
+      'smoothed over 15 s (the decaying kind): ' +
+      rate(typeof f.tps_smooth === 'number' ? f.tps_smooth : win) + ' · ' + rate(now) +
+      ' tok/s right now (the sum of per-request estimates)\n1/5/15-minute load ' +
+      'averages: ' + load_line(f) + ' · peak second since start ' + rate(f.tps_peak);
     return d;
   }
   // top's load averages, for tokens: the same exponential windows over the same
   // arrivals, so a burst that has already passed stays visible for a while and a
-  // dip that lasted two seconds never appears at all.
+  // dip that lasted two seconds never appears at all. Deliberately the DECAYING
+  // kind — that is what a load average is — so they sit beside the measured
+  // 15-second figure instead of replacing it: one answers "has this fleet been
+  // busy", the other answers "is it busy".
   const load_line = (o) => [o.tps_1m, o.tps_5m, o.tps_15m].map(rate).join(' ');
 
   // A dollar figure is only as good as the rate behind it, so llmp states the rate in
@@ -231,23 +266,55 @@
       head.append(el('span', 'backend-name', b.name),
         el('span', 'backend-state ' + (b.healthy ? 'up' : 'down'), b.healthy ? 'up' : 'DOWN'));
       const metrics = el('span', 'backend-metrics');
-      metric(metrics, 'slots', (b.active ?? '—') + '/' + (b.slots ?? '—'));
-      if (b.queued) metric(metrics, 'queued', String(b.queued));
-      metric(metrics, 'tok/s', rate(typeof b.tps_smooth === 'number'
-        ? b.tps_smooth : b.tps_now));
+      metric(metrics, 'slots', (b.active ?? '—') + '/' + (b.slots ?? '—'),
+        (b.active ?? 0) + ' of ' + (b.slots ?? '?') + ' slots busy — one slot is one ' +
+        'request this backend runs at once\nmore busy slots than configured means llmp ' +
+        'is relaying more than the backend advertised, which the bar draws too');
+      if (b.queued) metric(metrics, 'queued', String(b.queued),
+        'callers waiting for a slot on THIS backend');
+      metric(metrics, 'tok/s', rate(typeof b.tps_15s === 'number'
+        ? b.tps_15s : (typeof b.tps_smooth === 'number' ? b.tps_smooth : b.tps_now)),
+        'completion tokens/s this backend relayed, counted over the last 15 complete ' +
+        'seconds\nzero with a busy slot means a stream that has sent nothing yet, or a ' +
+        'one-shot response — those arrive whole at the end');
       // Three windows where there was one number: 1m answers "is it busy", 15m
       // answers "is it busy for a REASON". tok_per_s_ewma stays because it is not a
       // fleet rate at all — it is the speed of ONE request on this backend, and the
       // only figure here that says how fast the hardware decodes.
-      metric(metrics, 'load 1 5 15', load_line(b));
-      metric(metrics, 'peak', rate(b.tps_peak));
-      metric(metrics, 'per-req', rate(b.tok_per_s_ewma));
-      if (b.erase_count) metric(metrics, 'erases', String(b.erase_count));
-      if (b.oldest_lease_age_s > 1) metric(metrics, 'oldest lease', age(b.oldest_lease_age_s));
-      if (!b.healthy && b.down_since > 1) metric(metrics, 'down', age(b.down_since));
+      metric(metrics, 'load 1 5 15', load_line(b),
+        'tokens/s averaged over 1, 5 and 15 minutes, exponential like top\u2019s load ' +
+        'averages\na burst that already ended stays visible for a while, and a dip ' +
+        'that lasted two seconds never shows up at all');
+      metric(metrics, 'peak', rate(b.tps_peak),
+        'the most tokens this backend relayed in any one second since llmp started\n' +
+        'counted in whole seconds, so a chunk flushed in 10 ms is not 10 000 tok/s');
+      metric(metrics, 'per-req', rate(b.tok_per_s_ewma),
+        'the decode speed of ONE request at a time here, smoothed over recent ' +
+        'completions\nthe only figure on the page that says how fast the hardware ' +
+        'generates: a fleet can be low on tok/s and high on per-req when the requests ' +
+        'are short');
+      if (b.erase_count) metric(metrics, 'erases', String(b.erase_count),
+        'KV caches dropped on this backend since start (an explicit erase, or a ' +
+        'context filled up)\neach one costs the next request on that slot a full ' +
+        're-evaluation of its prompt');
+      if (b.oldest_lease_age_s > 1) metric(metrics, 'oldest lease', age(b.oldest_lease_age_s),
+        'how long the longest-held slot here has been busy\na queue behind this one is ' +
+        'what a stall looks like from outside');
+      if (!b.healthy && b.down_since > 1) metric(metrics, 'down', age(b.down_since),
+        'unhealthy for this long — nothing is routed here until a health check passes');
       head.append(metrics);
-      if (b.warm_holder) head.append(el('span', 'backend-url', 'warm ' + b.warm_holder));
-      if (b.last_error) head.append(el('span', 'backend-err', b.last_error));
+      if (b.warm_holder) {
+        const warm = el('span', 'backend-url', 'warm ' + b.warm_holder);
+        warm.title = 'the session whose KV is resident on this backend right now — the ' +
+          'reason a bind is worth keeping';
+        head.append(warm);
+      }
+      if (b.last_error) {
+        const err = el('span', 'backend-err', b.last_error);
+        err.title = 'the last failure llmp saw from this backend, verbatim from the ' +
+          'health poll or the request that hit it';
+        head.append(err);
+      }
       box.append(head);
 
       const body = el('div', 'backend-body');
@@ -268,7 +335,7 @@
       // says why when there is nothing to show instead of leaving a blank the
       // operator has to interpret.
       box.append(ledger_line(b.totals, doc));
-      box.append(kv_panel(b));
+      box.append(kv_panel(b, doc));
       frag.append(box);
     }
     host.replaceChildren(frag);
@@ -300,9 +367,16 @@
     return host;
   }
 
-  function metric(host, label, value) {
+  // One `label value` pair in a metric strip. `tip` is the hover help: every figure
+  // that can be read two ways says what it is a count OF, in the tooltip where it
+  // does not compete with the number for width. `warn` marks the pair that means
+  // "this may be stale" (a KV read the poller cannot explain) — colour plus the
+  // label's own words, never colour alone.
+  function metric(host, label, value, tip, warn) {
     const s = document.createElement('span');
-    s.append(el('span', null, label + ' '), el('b', null, value));
+    s.append(el('span', null, label + ' '), el('b', warn ? 'stale' : null, value));
+    if (tip) s.title = tip;
+    if (warn) s.classList.add('stale');
     host.append(s);
   }
 
@@ -367,18 +441,32 @@
   function kfmt(n) { return n >= 1000000 ? (n / 1000000).toFixed(1) + 'M'
     : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
 
-  function kv_panel(b) {
+  function kv_panel(b, doc) {
     const host = el('div', 'kvbox');
     const st = b.slots_state || 'off';
     if (st !== 'ok') {
       // Every non-ok state explains itself in the operator's terms, because the
       // three reasons for an empty panel are unrelated problems and a blank box
-      // cannot tell them apart.
+      // cannot tell them apart. A failed read also says how old the last good one
+      // was, because that is the difference between "never worked" and "worked
+      // until a minute ago" — llmp dates a failed read for exactly this.
       const why = st === 'off' ? 'KV polling off (--no-ui-slots)'
         : st === 'unsupported' ? 'backend has no /slots endpoint'
-        : st === 'unavailable' ? 'KV read failed' + (b.slots_note ? ' — ' + b.slots_note : '')
+        : st === 'unavailable' ? 'KV read failed' + (b.slots_note ? ' — ' + b.slots_note : '') +
+            (b.slots_age_s >= 0 ? ' (last good read ' + age(b.slots_age_s) + ' ago)' : '')
         : 'waiting for first KV poll';
-      host.append(el('div', 'kv-none ' + st, why));
+      const note = el('div', 'kv-none ' + st, why);
+      note.title = st === 'off' ? 'this llmp was started with --no-ui-slots, so it ' +
+        'never asks a backend what its slots hold\neverything else on the page is ' +
+        'unaffected: the busy/idle bar above comes from llmp’s own accounting'
+        : st === 'unsupported' ? 'this llama-server answers GET /slots with 501 (or ' +
+          'has no such endpoint) — nothing to read, and llmp stops asking'
+        : st === 'unavailable' ? 'the read itself failed; the reason is in the line ' +
+          'above. A backend that is DOWN usually lands here, because its /slots can ' +
+          'only fail too'
+        : 'the first poll has not answered yet — this page is not missing anything, ' +
+          'it is early';
+      host.append(note);
       return host;
     }
     const rows = b.slots_detail || [];
@@ -387,6 +475,10 @@
     for (const s of rows) strip.append(kv_slot(s));
     host.append(strip);
     const foot = el('div', 'kv-foot');
+    host.title = 'what each slot of this backend is HOLDING, read from its own ' +
+      'GET /slots — the busy/idle bar above says how many slots are working, this ' +
+      'says how much context is resident in them\nan idle slot with a full bar is a ' +
+      'warm session worth keeping bound; an empty one has to re-evaluate the prompt';
     // Sum the number each bar actually drew. With no counter reported at all the
     // footer has to say so: "cache 0 tok" above a strip of empty bars reads as
     // "nothing resident", which is a different claim from "not reported". And
@@ -397,10 +489,44 @@
     const allCache = rows.every((r) => r.n_cache >= 0);
     const held = useds.reduce((a, u) => a + Math.max(u.n, 0), 0);
     const cap = rows.reduce((a, r) => a + (r.n_ctx || 0), 0);
+    // Three different claims the total can be, spelled out instead of nested: the
+    // reader needs to know whether a small number is "cold fleet" or "this backend
+    // does not report the counter".
+    let heldTip;
+    if (!anyKnown) {
+      heldTip = 'this backend reports neither n_cache nor n_prompt per slot, so ' +
+        'occupancy is unknown — which is not the same claim as 0 tokens';
+    } else if (allCache) {
+      heldTip = 'tokens sitting in this backend’s KV cache across all its slots (its ' +
+        'own n_cache counters)\nthis is what a request would have to re-evaluate if the ' +
+        'cache were dropped — a different figure from the cache_hit in the ledger, which ' +
+        'is a ratio over completed requests';
+    } else {
+      heldTip = 'tokens this backend says are in use across its slots, from its per-slot ' +
+        'prompt counters — it reports no n_cache, which is why the label says resident ' +
+        'and the bars are hatched instead of coloured';
+    }
     metric(foot, anyKnown ? (allCache ? 'cache' : 'resident') : 'cache',
-           anyKnown ? kfmt(held) + ' tok' : 'unknown');
-    if (cap) metric(foot, 'of', kfmt(cap) + ' tok');
-    if (b.slots_age_s >= 0) metric(foot, 'read', age(b.slots_age_s) + ' ago');
+           anyKnown ? kfmt(held) + ' tok' : 'unknown', heldTip);
+    if (cap) metric(foot, 'of', kfmt(cap) + ' tok',
+      'the sum of every slot’s context window: the most this backend could hold at ' +
+      'once');
+    // A polled value's age is a fact about llmp's POLLER, not about the fleet. One
+    // pass reads every backend, so the ages agree to a tenth while everything is
+    // healthy, and the pass happens every --ui-slots-interval — an age the cadence
+    // explains is the poller breathing, which the connection pill in the header
+    // already says louder. So no label in the steady state, and a dated warning
+    // when the cadence cannot explain it: the common reason is that this backend
+    // stopped being polled (a DOWN one is skipped, its /slots can only fail) and the
+    // strip above is then a memory of the last good read, not the current state.
+    const cadence = ((doc || {}).meta || {}).ui_slots_interval_s || 0;
+    if (cadence > 0 && b.slots_age_s > 2 * cadence) {
+      metric(foot, 'read', age(b.slots_age_s) + ' ago',
+        'these rows came from a /slots read ' + age(b.slots_age_s) + ' ago, while llmp ' +
+        're-reads every ' + age(cadence) + ' (--ui-slots-interval)\nmore than two ' +
+        'passes stale: usually this backend went DOWN or its /slots started failing, ' +
+        'so what is drawn is the LAST GOOD READ and not what the slots hold now', true);
+    }
     host.append(foot);
     return host;
   }
@@ -441,7 +567,10 @@
   function render_recent(doc) {
     const body = $('recent-table').tBodies[0];
     const list = doc.recent || [];
-    $('recent-n').textContent = String(list.length);
+    // Rows DRAWN, not rows held: llmp keeps a ring of 256 completed requests and
+    // sends them all, and painting 256 rows once a second is work the page does not
+    // need. The panel scrolls, so the cap is a screen and a half rather than a lie.
+    $('recent-n').textContent = String(Math.min(list.length, 40));
     if (!list.length) { body.replaceChildren(rowline(['—', 'nothing completed yet'])); return; }
     const frag = document.createDocumentFragment();
     for (const r of list.slice(0, 40)) {
@@ -539,15 +668,36 @@
     const m = doc.meta || {};
     const kv = $('meta-kv');
     kv.replaceChildren(
-      row(['schema', String(doc.schema ?? '—')]),
-      row(['listen', m.listen || '—']),
-      row(['uptime', age(m.uptime_s)]),
-      row(['tune', m.tune || '—']),
-      row(['dashboard', m.ui ? 'on' : 'off']),
-      row(['kv polling', m.ui_slots ? 'on · every ' + age(m.ui_slots_interval_s) : 'off']),
-      row(['events', 'seq ' + state.seq]),
-      row(['capabilities', (doc.capabilities || []).join(' ') || 'read-only']),
-      row(['perf', doc.perf ? perf_summary(doc.perf) : 'not wired']),
+      row(['schema', String(doc.schema ?? '—')],
+        'the version of THIS document’s shape. A reader that only depends on fields it ' +
+        'knows survives an additive change, which is all llmp makes'),
+      row(['listen', m.listen || '—'],
+        'the address and port this llmp serves — the page, /stats and the OpenAI ' +
+        'endpoints are the same listener, separated by path and credential'),
+      row(['uptime', age(m.uptime_s)],
+        'how long this llmp has been running, which is the window every since-start ' +
+        'figure covers'),
+      row(['tune', m.tune || '—'],
+        'the tuning profile in effect (queue limits, admission, timeouts). The ' +
+        'observe-only perf model learns from this fleet’s own traffic to place requests'),
+      row(['dashboard', m.ui ? 'on' : 'off'],
+        'whether this llmp serves this page and the stream at all — off is ' +
+        '--no-ui, and the JSON endpoints keep working either way'),
+      row(['kv polling', m.ui_slots ? 'on · every ' + age(m.ui_slots_interval_s) : 'off'],
+        'how often llmp asks every backend GET /slots for the KV strips\nso a strip is ' +
+        'at most this old when the backend answers, and a strip older than twice this ' +
+        'is the panel saying it is on its last good read'),
+      row(['events', 'seq ' + state.seq],
+        'the event cursor this page has applied — the number a reconnect sends back as ' +
+        'Last-Event-ID so the stream resumes instead of replaying'),
+      row(['capabilities', (doc.capabilities || []).join(' ') || 'read-only'],
+        'the MUTATIONS this build accepts, and the reason the list is published: ' +
+        'read-only in v0.3, so there is nothing for an admin UI to be cautious about — ' +
+        'a future page reads this list instead of guessing what it may post'),
+      row(['perf', doc.perf ? perf_summary(doc.perf) : 'not wired'],
+        'the tuning model’s own observations (per-concurrency decode speed, prefill ' +
+        'speed, cache ratio) — observe-only: it feeds placement decisions, and nothing ' +
+        'here is a control'),
     );
   }
   function perf_summary(p) {
@@ -731,7 +881,7 @@
     });
     const f = (state.doc || {}).fleet || {};
     draw_graph($('graph-rate'), rate_ring, {
-      label: 'tok/s (15 s)', stroke: ok, fill: ok + '33',
+      label: 'tok/s (last 15 s)', stroke: ok, fill: ok + '33',
       maxEl: 'graph-rate-max', floor: 10,
       since: typeof f.tps_peak === 'number' ? f.tps_peak : null,
     });
@@ -766,9 +916,15 @@
     // The smoothed fleet rate. Plotting the sum of tps_now is what made this graph a
     // picket fence: those are per-request estimates that are 0 until a stream's
     // second sample and vanish when a stream ends.
+    // The measured 15-second window (fleet.tps_15s): counted, so the line follows
+    // the traffic and comes back to 0 about 16 s after it stops. The decaying
+    // tps_smooth before it would have drawn a fleet that stopped as a long tail —
+    // correct for a load average, and the thing this graph kept being asked about.
+    // tps_now stays as the last resort for an old llmp on the other end.
     const f = doc.fleet || {};
-    rate_ring.push(t, typeof f.tps_smooth === 'number' ? f.tps_smooth
-      : (doc.backends || []).reduce((a, b) => a + (b.tps_now || 0), 0));
+    rate_ring.push(t, typeof f.tps_15s === 'number' ? f.tps_15s
+      : (typeof f.tps_smooth === 'number' ? f.tps_smooth
+        : (doc.backends || []).reduce((a, b) => a + (b.tps_now || 0), 0)));
   }
 
   function render_all(doc) {
@@ -784,6 +940,17 @@
     const conn = $('conn');
     conn.className = 'conn ' + (state.via === null ? 'stale' : 'live');
     conn.textContent = state.via === 'stream' ? 'stream' : state.via === 'poll' ? 'polling' : 'connecting';
+    conn.title = state.paused ? 'paused: this page has stopped repainting, and p starts it ' +
+      'again\nthe numbers below are the last document it painted'
+      : state.via === 'stream' ? 'live SSE stream: a new document every --ui-interval, ' +
+        'and the seq cursor in the events panel resumes after a drop\namber would mean ' +
+        'no bytes for a while — the numbers on screen are then the last ones received'
+        : state.via === 'poll' ? 'no stream, so this page asks GET /stats every ' +
+          'few seconds instead — the same document, a little less fresh'
+          : 'waiting for the first GET /stats';
+    $('clock').title = 'this browser’s time when the last document was painted\nevery ' +
+      'age on the page is measured against llmp’s own clock instead, so a browser with ' +
+      'a wrong clock still ages rows correctly';
     $('clock').textContent = new Date().toLocaleTimeString();
   }
 

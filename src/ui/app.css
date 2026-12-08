@@ -97,6 +97,11 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
   text-transform: uppercase;
   color: var(--fg-dim);
 }
+/* Hover help. Everything that can be misread carries a title, and the cursor says
+   so before the tooltip's own delay. An underline was tried as the affordance and
+   rejected: at this density it put a rule under most of the page and read as
+   spelling errors, while `help` costs nothing and points at nothing. */
+[title] { cursor: help; }
 .panel h2 .hint { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .hint { color: var(--fg-faint); font-size: 11px; }
 .hint b { color: var(--fg-dim); font-weight: 400; }
@@ -186,6 +191,11 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .kv-of { color: var(--fg-faint); }
 .kv-foot { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-dim); margin-top: 5px; }
 .kv-foot b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
+/* A KV age is only worth printing when the polling cadence cannot explain it, and
+   it is a warning when it appears: the strip above it is a memory of the last good
+   read, usually because this backend stopped being polled (down, or its /slots
+   failing). Colour plus the words, never colour alone. */
+.kv-foot .stale b { color: var(--warn); }
 .kv-none { font-size: 11px; color: var(--fg-faint); }
 .kv-none.unavailable { color: var(--warn); }
 
@@ -204,6 +214,22 @@ table.grid th {
   white-space: nowrap;
 }
 table.grid td { padding: 2px 8px 2px 0; border-bottom: 1px solid var(--bg-raise); white-space: nowrap; }
+/* A log whose rows grow with uptime needs a floor and a scroll, and the column
+   names have to stay where the reader can still match a number to one — so the
+   header is pinned inside the scroll box rather than left behind by it. The
+   background is the panel's own: a transparent sticky header lets rows slide
+   visibly under the labels. */
+.tbl-scroll { max-height: 300px; overflow-y: auto; overscroll-behavior: contain; }
+/* border-collapse: SEPARATE, spacing 0: the identical layout, but with `collapse`
+   some engines carry the collapsed header border away with the scrolling rows and
+   the pinned labels end up floating over the first row with no line under them.
+   The shadow is the belt — it belongs to the sticky cell, so it cannot move. */
+.tbl-scroll table.grid { border-collapse: separate; border-spacing: 0; }
+.tbl-scroll thead th {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--bg-panel);
+  box-shadow: inset 0 -1px 0 var(--grid);
+}
 table.grid tr:last-child td { border-bottom: 0; }
 /* A right-aligned column keeps its right-hand gutter on purpose: with none, the
    last glyph of "depth" lands on the first of "seen" one column over and the
@@ -256,5 +282,6 @@ footer {
   padding: 8px 14px 14px; color: var(--fg-faint); font-size: 11px;
 }
 .keys b { color: var(--fg-dim); font-weight: 400; }
-.help { color: var(--fg-dim); }
+.help { color: var(--fg-dim); flex: 1 1 420px; min-width: 0; line-height: 1.55; }
+.help b { color: var(--fg-dim); font-weight: 700; }
 .paused { color: var(--warn); font-weight: 700; letter-spacing: 0.08em; margin-left: auto; }
