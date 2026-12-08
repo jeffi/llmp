@@ -379,13 +379,19 @@ bucket's width, never the elapsed time the tokens took, so a chunk flush is a
   per-backend and fleet `totals` ledger and `meta.cost`. The five load windows are
   the ONLY normalised value in the golden: `emit()` stamps arrivals with
   `util::now()` (the frozen event signature carries no time), so the golden's events
-  land microseconds apart and each window reads Σtokens·e^-ε/tau/tau for an ε the
-  scheduler owns — pinning that byte-exact would pin this machine's thread
-  scheduling. What the windows MEAN is pinned to the last digit instead, at instants
-  a test writes down, in `test_status_load.cpp` (`Throughput` owns no clock, which
-  is what makes that possible). The two EMPTY-document goldens stay byte-exact with
-  no normalisation: with no events there is no arrival instant for a clock to vary.
-  Byte-exact against a
+  land as far apart as the runner's scheduler lets them and each window reads
+  Σtokens·e^-ε/tau/tau for an ε nobody owns — pinning that byte-exact would pin
+  thread scheduling. What the windows MEAN is pinned to the last digit instead,
+  at instants a test writes down, in `test_status_load.cpp` (`Throughput` owns
+  no clock, which is what makes that possible) — and both ends of such an
+  identity must come from ONE clock reading, because an exponential kernel
+  charges a wrong gap at gap/tau: a 1e-6 tolerance there is a 15 µs budget on
+  the 15 s window, which a loaded runner pays without noticing. Claims about
+  what the meter was FED, where the two instants are the EVENTS and no read can
+  align them, belong on `peak` (divided by the bucket's own width) rather than
+  on a window. The two EMPTY-document goldens stay byte-exact with no
+  normalisation: with no events there is no arrival instant for a clock to
+  vary. Byte-exact against a
   whole-document golden, so the **v0.3 envelope is pinned too**: `schema`, `t` and
   `wall_t` rendered from the injected time (never a clock read), `meta` from the
   caller's `StatsMeta`, `live`, `events[]` with their delivery `seq`, and an empty

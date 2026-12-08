@@ -14,10 +14,18 @@
 //     instant. What IS stable at that level is the relationships: the fleet's
 //     average equals the sum of the backends' at any read instant (a kernel is
 //     linear), a long idle reads exactly zero, and the ledger never decays.
+//   · Every instant comes from ONE clock reading per case — at() freezes its
+//     base, and a model case reads at an instant taken before its own traffic.
+//     An identity between two reads holds only while they are exactly as far
+//     apart as the arithmetic says; a fresh util::now() per instant puts the
+//     test's own runtime into the answer, and on an average the kernel charges
+//     for that at gap/tau. A tolerance cannot rescue that: the gap between two
+//     emits is whatever the host happens to give, and the host here occasionally
+//     gives milliseconds.
 //
 // The byte-exact /stats golden in test_status.cpp normalises these five numbers
-// to RATE for the same reason: it emits microseconds apart, so its values are
-// stable only to ~1e-6 and a pinned float there would flicker.
+// to RATE for the same reason: an emitted-then-read value has no stable digits
+// on a runner, so a pinned float there would flicker.
 #include <llmp/test/test.hpp>
 
 #include <llmp/status/aggregate.hpp>
@@ -36,10 +44,22 @@ using llmp::util::TimePoint;
 
 namespace {
 
-// An instant the test owns: an offset from now, never a reading of a clock.
+// An instant the test owns, and the only way this file gets one: an offset from
+// a base read ONCE, never a fresh reading of a clock.
+//
+// Whether the host's speed ends up inside the assertion is decided here. The
+// decay checks below are identities — `avg(t + 60) == avg(t) · e^(-60/tau)` —
+// and an identity needs the two instants to be exactly 60 s apart. A per-call
+// now() makes them 60 s apart plus the wall time between the two calls, and the
+// kernel charges for that gap at gap/tau relative. A 1e-6 tolerance therefore
+// allows 15 µs on the 15 s window and 60 µs on the minute; two adjacent calls
+// cost ~80 ns on a release build and more than 15 µs on an -O0/ASan runner that
+// gets descheduled between them. That is how the silence test failed on the
+// Ubuntu job — shortest window first, the other two still inside tolerance —
+// while passing every macOS run: the assertion was measuring its own runtime.
 TimePoint at(double secs) {
-  return util::now() + std::chrono::duration_cast<Duration>(
-                           std::chrono::duration<double>(secs));
+  static const TimePoint kBase = util::now();
+  return kBase + std::chrono::duration_cast<Duration>(std::chrono::duration<double>(secs));
 }
 // A flat arrival stream: `per_s` tokens every second, starting at t0, for
 // `secs`. One lump per second is the cadence llmp's throttled EvRequestProgress
@@ -86,14 +106,11 @@ TEST(test_throughput_steady_fleet_reads_true) {
   //     events ARE lumps (one per second per stream), which is exactly what this
   //     pins instead of pretending it away.
   Throughput m;
-  // ONE base instant for the whole stream and the read: 20 000 iterations take
-  // milliseconds, and a read taken from a later util::now() would be that much
-  // further from the last lump than the arithmetic below assumes (the loop's own
-  // runtime is not part of the quantity under test).
-  const TimePoint base = util::now();
-  stream(m, base - std::chrono::duration_cast<Duration>(std::chrono::seconds(20000)),
-         20000.0, 20);  // one lump per second, as they arrive
-  const TimePoint now = base;
+  // 20 000 iterations take milliseconds, and the loop's own runtime is not part
+  // of the quantity under test: the stream and the read share the base at()
+  // froze, so the read sits exactly one lump after the last arrival.
+  stream(m, at(-20000.0), 20000.0, 20);  // one lump per second, as they arrive
+  const TimePoint now = at(0.0);
   CHECK(near(m.smooth(now), 20.0, 0.05));
   CHECK(near(m.m1(now), 20.0, 0.02));
   CHECK(near(m.m5(now), 20.0, 0.01));
@@ -281,6 +298,15 @@ TEST(test_ledger_counts_each_request_once) {
   // its own token count — the ledger is the one place the page is allowed to
   // claim an exact number.
   StatusModel m;
+  // ONE read instant, taken BEFORE the traffic. emit() stamps events with the
+  // real clock (the signature carries no time), so a reading taken afterwards
+  // sits that much past the last arrival and has already decayed by whatever the
+  // host's speed was — that, not the arithmetic, is what made a tight expectation
+  // on the window flicker here under load. An instant at or before the newest
+  // arrival reads the undecayed sum instead (the decayed() guard, the same
+  // promise the page leans on when it renders a snapshot older than the newest
+  // event), so nothing below depends on how long the six emits took.
+  const TimePoint read_at = util::now();
   m.emit(EvRequestStart{"pStream", "a", "chat", true, 10});
   m.emit(EvRequestProgress{"pStream", "a", 30});
   m.emit(EvRequestProgress{"pStream", "a", 70});
@@ -289,7 +315,7 @@ TEST(test_ledger_counts_each_request_once) {
   m.emit(EvRequestStart{"pOneshot", "a", "completion", false, 20});
   m.emit(EvRequestDone{"pOneshot", "a", 200, Duration{20}, Duration{400}, 60, 150.0,
                        false, false, false, 50, 5.0, 50});
-  const StatusModel::Snapshot s = m.snapshot(util::now());
+  const StatusModel::Snapshot s = m.snapshot(read_at);
   const Totals& t = s.backends[0].totals;
   CHECK_EQ(t.requests, uint64_t{2});
   CHECK_EQ(t.tokens_out, uint64_t{130});
@@ -298,10 +324,21 @@ TEST(test_ledger_counts_each_request_once) {
   CHECK_EQ(s.fleet_totals.requests, uint64_t{2});
   CHECK_EQ(s.fleet_totals.tokens_out, uint64_t{130});
   CHECK(near(t.head_avg_s(), 0.015, 1e-9));  // (10 ms + 20 ms) / 2
-  // The rate meter saw the same arrivals once each: 130 tokens at one instant
-  // read 130/60 on the 1-minute window (the events are microseconds apart, so
-  // the decay between them and the read is nil).
-  CHECK(near(s.backends[0].rate.m1, 130.0 / 60.0, 1e-3));
+  // The meter was fed each arrival exactly once: 30 + 40 from the stream (its
+  // Done repeats the running total, so it adds nothing) and 60 from the one-shot
+  // that never streamed. The EXACT statement of that is the peak: a bucket is
+  // divided by its own width, not by elapsed time, so 130 tokens arriving inside
+  // one bucket read 130 tok/s however long those six emits took — a wall clock
+  // can only move them into a second bucket, which is the field's own meaning
+  // rather than a tolerance on it. And a miscount is a different number: a Done
+  // counted twice would read 200, a Progress treated as a new total 100.
+  CHECK_EQ(s.backends[0].rate.peak, 130.0);
+  // The window gets the one-sided promise it can always honour: an average never
+  // reads MORE than the tokens that arrived. Its other direction is a function
+  // of how long the six emits took, which is a property of the host, not of the
+  // code under test — exact arithmetic on a window is pinned at the meter level
+  // above, where both ends of every identity are instants the test owns.
+  CHECK_TRUE(s.backends[0].rate.m1 <= 130.0 / 60.0);
 }
 
 TEST(test_peak_active_sees_bursts_the_snapshot_missed) {
@@ -371,14 +408,21 @@ TEST(test_idle_fleet_reads_zero_and_the_ledger_does_not_decay) {
   m.emit(EvRequestProgress{"pA", "a", 100});
   m.emit(EvRequestDone{"pA", "a", 200, Duration{10}, Duration{1000}, 100, 100.0,
                        false, false, false, 1000, 10.0, 500});
-  const StatusModel::Snapshot busy = m.snapshot(util::now());
+  // ONE real-clock instant for all three reads, taken after the emits. emit()
+  // stamps events with util::now() itself — the event signature carries no time —
+  // so a snapshot's distance from the traffic is only knowable relative to a
+  // reading of that same clock, and taking the reading ONCE is what makes the
+  // next two snapshots exactly an hour and exactly eleven days after the traffic
+  // rather than that plus the test's own runtime.
+  const TimePoint busy_at = util::now();
+  const StatusModel::Snapshot busy = m.snapshot(busy_at);
   CHECK_TRUE(busy.backends[0].rate.m1 > 0.0);
   // An hour on, each window has decayed by exactly the ratio of its tau: the
   // 1-minute one by e^-60 (arithmetically gone), the 15-minute one by only
   // e^-4, which is what an average over fifteen minutes owes a fleet that was
   // busy an hour ago. Nothing ticked to make this happen — the kernel decays as
   // a function of the instant read.
-  const StatusModel::Snapshot hour = m.snapshot(at(3600.0));
+  const StatusModel::Snapshot hour = m.snapshot(busy_at + std::chrono::hours(1));
   CHECK(near(hour.backends[0].rate.m1, busy.backends[0].rate.m1 * std::exp(-60.0),
              1e-6));
   CHECK(near(hour.backends[0].rate.m15,
@@ -386,7 +430,7 @@ TEST(test_idle_fleet_reads_zero_and_the_ledger_does_not_decay) {
   CHECK_TRUE(hour.backends[0].rate.m1 < 1e-20);
   // Far enough out and they are EXACTLY zero: an idle fortnight is not a slow
   // fleet, and the page never has to decide when "very small" means idle.
-  const StatusModel::Snapshot gone = m.snapshot(at(1e6));
+  const StatusModel::Snapshot gone = m.snapshot(busy_at + std::chrono::seconds(1000000));
   CHECK_EQ(gone.backends[0].rate.smooth, 0.0);
   CHECK_EQ(gone.backends[0].rate.m1, 0.0);
   CHECK_EQ(gone.backends[0].rate.m15, 0.0);
