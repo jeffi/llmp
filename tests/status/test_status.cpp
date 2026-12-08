@@ -640,9 +640,9 @@ TEST(test_render_stats) {
     j.slots_state = "ok";
     j.slots_age_s = 0.4;
     j.slots_detail.push_back(StatusModel::SlotSnap{
-        0, "processing", 4096, 512, 900, 128, true});
+        0, "processing", 4096, 512, 900, 128, true, false});
     j.slots_detail.push_back(
-        StatusModel::SlotSnap{1, "idle", 4096, 0, -1, 0, false});
+        StatusModel::SlotSnap{1, "idle", 4096, 0, -1, 0, false, false});
     s.backends.push_back(j);
     StatusModel::BackendSnap t{};
     t.name = "taddy-2";

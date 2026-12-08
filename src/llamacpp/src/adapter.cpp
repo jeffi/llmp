@@ -161,10 +161,19 @@ Adapter::SlotsRead Adapter::read_slots(std::vector<SlotInfo>* out,
     // all. Read whichever is present and never answer for the one that is not —
     // an absent n_cache stays -1, so the panel draws an unknown bar rather than
     // an empty cache, and the page says which counter a bar came from.
+    // The two vocabularies also SEE different phases, measured live: modern
+    // `state` stays "processing" through decoding, while `is_processing`
+    // answers true only while the slot is PROMPT-PROCESSING — a live Strata
+    // fleet held it true for the whole 16 s prefill of a 90k-token prompt and
+    // false for an entire 500-token decode. Translating it to
+    // processing|idle therefore invents an "idle" for every decoding slot;
+    // `prefill_only` carries that gap onward so the page can say "sees prefill
+    // only" instead of letting "idle" testify for a busy box.
     if (e.has("state")) {
       s.state = std::string(e.at("state").as_string());
     } else if (e.has("is_processing")) {
       s.state = e.at("is_processing").as_bool(false) ? "processing" : "idle";
+      s.prefill_only = true;
     }
     s.n_ctx = e.at("n_ctx").as_int();
     // n_prompt follows the n_cache rule (§3): absent is UNKNOWN (-1), not zero.

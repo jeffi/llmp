@@ -463,7 +463,9 @@ dashboard label now say `usd_priced` because that is what it is: the older
   backend (including one that is merely `off`, because "polling is disabled" is
   information, not an absence), `slots_age_s` at `-1` when no read is datable,
   and `slots_detail` present only when rows exist and carrying the `-1`
-  "backend did not say" `n_cache` sentinel as a number. Plus the `?view=core`
+  "backend did not say" `n_cache` sentinel as a number, plus `prefill_only`
+  emitted only when `true` (a state word read off the prefill-phase
+  `is_processing` vocabulary — modules/llamacpp.md §2). Plus the `?view=core`
   document, whose golden asserts the volatile sections are present and the ones
   that do not move are ABSENT. `render_event`'s entry is golden-compared against
   the same record inside `events[]`, which is what keeps the two envelopes from

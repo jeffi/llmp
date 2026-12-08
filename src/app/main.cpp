@@ -775,7 +775,7 @@ int main(int argc, char** argv) {
         for (const llamacpp::SlotsCache::Slot& sl : e.rows) {
           row.slots_detail.push_back(status::StatusModel::SlotSnap{
               sl.id, sl.state, sl.n_ctx, sl.n_prompt, sl.n_cache, sl.n_predict,
-              sl.cache_prompt});
+              sl.cache_prompt, sl.prefill_only});
         }
       }
     }

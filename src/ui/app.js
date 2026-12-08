@@ -362,10 +362,16 @@
   // impossible to compare, and the capacity is printed right there.
   function kv_slot(s) {
     const cls = KV_STATE[s.state] || 'unknown';
+    // A prefill-only vocabulary's "processing" means "mid-PROMPT" (it goes
+    // false the moment decoding starts), so the column prints the word the
+    // field actually supports. The bar keeps the busy colour — prefilling IS
+    // working — but the text does not claim more phase than the backend saw.
+    const word = s.prefill_only && s.state === 'processing' ? 'prefill'
+               : s.state || 'unknown';
     const wrap = el('div', 'kvslot ' + cls);
     const head = el('div', 'kv-head');
     head.append(el('span', 'kv-id', '#' + s.id),
-      el('span', 'kv-state ' + cls, s.state || 'unknown'));
+      el('span', 'kv-state ' + cls, word));
     wrap.append(head);
     const used = kv_used(s);
     const bar = el('div', 'kv-bar');
@@ -434,16 +440,22 @@
     if (cap) metric(foot, 'of', kfmt(cap) + ' tok');
     // Two truths that only look like one: the busy/idle bar ABOVE counts llmp's
     // own leases — requests it is holding on this backend right now — while the
-    // strip's per-slot state is what the backend CLAIMS about its slots. Only
-    // the backend knows per-slot truth, only llmp knows per-request truth, and
-    // a server can simply have a dead flag: a live Strata fleet answered
-    // is_processing=false in 200/200 /slots samples across 5.5 s of active
-    // decoding (mockllama --slots-shape strata replays that). So when llmp
-    // holds requests and NOT ONE slot admits to working, the page prints the
-    // disagreement rather than letting a vestigial field testify to idleness.
+    // strip's per-slot state is what the backend CLAIMS about its slots. And
+    // the older vocabulary sees only part of a request: `is_processing` is
+    // true while a slot is PROMPT-PROCESSING and false through the whole
+    // decode — measured on a live Strata fleet, where a 90k-token prompt held
+    // it true for its entire 16 s prefill and a 500-token decode never flipped
+    // it once (mockllama --slots-shape strata + --prefill-ms replays that).
+    // So "all idle" under a held lease is NOT necessarily a disagreement — it
+    // is what decode looks like in that vocabulary — and the page names the
+    // blind spot instead of either word. A modern-shape backend whose slots all
+    // read idle while llmp holds one still gets the plain contradiction.
+    const seesPrefillOnly = rows.every((r) => r.prefill_only);
     const anyBusy = rows.some((r) => KV_STATE[r.state] === 'busy');
     if ((b.active || 0) > 0 && rows.length && !anyBusy) {
-      metric(foot, 'llmp holds', b.active + ' busy · strip says idle', true);
+      metric(foot, 'llmp holds',
+        seesPrefillOnly ? b.active + ' busy · strip sees prefill only'
+                        : b.active + ' busy · strip says idle', true);
     }
     // A polled value's age is a fact about llmp's POLLER, not about the fleet. One
     // pass reads every backend, so the ages agree to a tenth while everything is

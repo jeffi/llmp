@@ -197,6 +197,7 @@ void HealthPoller::poll_slots(util::TimePoint now,
           out.n_cache = s.n_cache;
           out.n_predict = s.n_predict;
           out.cache_prompt = s.cache_prompt;
+          out.prefill_only = s.prefill_only;
           e.rows.push_back(std::move(out));
         }
         break;

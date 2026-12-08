@@ -37,6 +37,9 @@ class SlotsCache {
   struct Slot {
     int64_t id = -1;
     std::string state;   // "idle" | "processing" | backend-specific
+    bool prefill_only = false;  // state came from is_processing: true means
+                                // "prefilling", false means "not prefilling"
+                                // (decoding reads as idle) — see adapter.cpp
     int64_t n_ctx = 0;   // slot capacity in tokens
     int64_t n_prompt = 0;
     int64_t n_cache = 0;  // -1 = not reported

@@ -50,7 +50,7 @@ class StatusModel : public StatusSink {          // thread-safe
   // carry a panel, and a poll that reported fewer fields still renders.
   struct SlotSnap { int64_t id; std::string state;
                     int64_t n_ctx, n_prompt, n_cache, n_predict;
-                    bool cache_prompt; };
+                    bool cache_prompt; bool prefill_only; };
   struct BackendSnap { std::string name, url; int slots, active, queued;
                        bool healthy; std::string warm_holder, last_error;
                        util::TimePoint last_ok, last_down_since /*epoch if up*/;

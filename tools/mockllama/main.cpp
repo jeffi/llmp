@@ -101,7 +101,10 @@ struct Cfg {
   bool no_slots_endpoint = false;
   std::string slots_shape = "modern";  // --slots-shape: "alt" = is_processing +
                                        // n_prompt_tokens, no cache counters;
-                                       // "strata" = alt fields with a DEAD flag
+                                       // "strata" = alt fields whose flag only
+                                       // covers the prefill phase
+  int64_t prefill_ms = 400;         // --prefill-ms: how long --slots-shape
+                                    // strata keeps is_processing true per slot
   bool fail_hang = false;
   int64_t fail_after = 0;         // 0 = disabled
   bool echo_session = false;
@@ -271,6 +274,11 @@ std::string prompt_text(const json::Value& body, bool chat) {
 struct Slot {
   int64_t id = 0;
   bool busy = false;
+  std::chrono::steady_clock::time_point prefill_start{};  // when busy began;
+                                       // --slots-shape strata reports
+                                       // is_processing only for --prefill-ms
+                                       // from here — its vocabulary's "busy"
+                                       // means prefilling, see slots_json()
   std::string prompt;  // last prompt seen by this slot
   int64_t n_prompt = 0;
   int64_t n_cache = 0;
@@ -349,6 +357,7 @@ struct Mock {
     }
     uncached_out = prompt.size() - best_lcp;
     slots[best].busy = true;
+    slots[best].prefill_start = std::chrono::steady_clock::now();
     return best;
   }
 
@@ -550,25 +559,36 @@ void handle_models(Sink& sink) {
 json::Value slots_json() {
   std::lock_guard<std::mutex> lk(g_mock.slots_mtx);
   const bool alt = g_cfg.slots_shape != "modern";
-  // "strata": the alt fields with a VESTIGIAL busy flag. Captured from a live
-  // Strata fleet — 200 /slots samples across 5.5 s of active decoding answered
-  // is_processing true in none, and a fresh prompt moved no slot's
-  // n_prompt_tokens either. A dashboard that renders that flag as truth prints
-  // "idle" for every slot of a busy box, so the shape has to be mockable to be
-  // testable; the honest response is on the dashboard's side (see app.js).
-  const bool frozen = g_cfg.slots_shape == "strata";
+  // "strata": the alt fields with a flag that only covers PART of a request.
+  // Measured on a live Strata fleet: a 90k-token prompt held is_processing
+  // true on its slot for the whole 16 s prefill (106 samples at 10 Hz), and a
+  // 500-token decode left it false for all 6 s — the flag answers "is this
+  // slot PROMPT-PROCESSING", not "is this slot busy". So a decoding slot
+  // reads idle, and a dashboard that renders that word as occupancy prints
+  // "idle" for every slot of a busy box; the honest response is on the
+  // dashboard's side (see app.js). --prefill-ms sets how long the flag holds,
+  // so tests can place the phase inside a poll interval instead of racing it.
+  const bool prefill_shape = g_cfg.slots_shape == "strata";
+  const auto strata_now = std::chrono::steady_clock::now();
   std::vector<json::Value> out;
   for (const Slot& s : g_mock.slots) {
     json::Value e = json::Value::object();
     e["id"] = json::Value(s.id);
     e["n_ctx"] = json::Value(kSlotCtx);
     if (alt) {
-      // --slots-shape alt: the vocabulary llama.cpp answered before it had cache
-      // counters, and the one a wrapper in front of it still answers — a busy
-      // flag instead of a state string, prompt tokens under another name, and no
+      // --slots-shape alt: the FIELD SET llama.cpp answered before it had cache
+      // counters, and the one a wrapper in front of it still answers — a flag
+      // instead of a state string, prompt tokens under another name, and no
       // cache counter at all. Captured from a live fleet, so that shape is
-      // testable end to end instead of only in a parse fixture.
-      e["is_processing"] = json::Value(frozen ? false : s.busy);
+      // testable end to end instead of only in a parse fixture. alt relays the
+      // flag for the WHOLE request (the optimistic reading a wrapper might
+      // take); the measured native semantics — flag only during prompt
+      // processing — is --slots-shape strata.
+      e["is_processing"] =
+          json::Value(prefill_shape
+              ? s.busy && strata_now - s.prefill_start <
+                    std::chrono::milliseconds(g_cfg.prefill_ms)
+              : s.busy);
       e["n_prompt_tokens"] = json::Value(s.n_prompt);
     } else {
       e["state"] = json::Value(std::string(s.busy ? "processing" : "idle"));
@@ -885,7 +905,9 @@ void usage() {
       "                 [--hold] [--control-port P]\n"
       "                 [--fail-connect] [--fail-health] [--no-slots-endpoint]\n"
       "                 [--slots-shape modern|alt|strata]  (alt: is_processing +\n"
-      "                  n_prompt_tokens; strata: same fields, is_processing never true)\n"
+      "                  n_prompt_tokens; strata: same fields, is_processing only\n"
+      "                  true for --prefill-ms per request = prompt-processing)\n"
+      "                 [--prefill-ms MS]  prefill window for --slots-shape strata\n"
       "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
       "                 [--state-file PATH] [--sse-ping-interval MS]\n"
       "                 [--log-level L] [--help]\n");
@@ -1023,6 +1045,15 @@ bool parse_args(int argc, char** argv) {
         return false;
       }
       g_cfg.slots_shape = val;
+    } else if (key == "--prefill-ms") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      char* end = nullptr;
+      const long v = std::strtol(val.c_str(), &end, 10);
+      if (!end || *end != '\0' || v < 0) {
+        std::fprintf(stderr, "mockllama: --prefill-ms needs a non-negative integer\n");
+        return false;
+      }
+      g_cfg.prefill_ms = v;
     } else if (key == "--fail-hang") {
       g_cfg.fail_hang = true;
     } else if (key == "--echo-session") {

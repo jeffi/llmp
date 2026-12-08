@@ -26,7 +26,11 @@ class ModelRegistry;
 
 struct SlotInfo { int64_t id; std::string state;
                   int64_t n_ctx=0, n_prompt=0, n_cache=0, n_predict=0;
-                  bool cache_prompt=false; std::string prompt_id; };
+                  bool cache_prompt=false; std::string prompt_id;
+                  // state derived from `is_processing`, whose vocabulary covers
+                  // ONLY the prefill phase (see adapter.cpp) — a decoding slot
+                  // reads "idle" there, so consumers must know the difference.
+                  bool prefill_only=false; };
 
 class Adapter {                    // per-backend
  public:

@@ -299,6 +299,13 @@ TEST(kv_backend_with_the_other_vocabulary_is_still_honest) {
   const Value& r0 = b.at("slots_detail").elems().at(0);
   CHECK_EQ(r0.at("state").as_string(), std::string("idle"));  // from is_processing
   CHECK_EQ(r0.at("n_cache").as_int(0), int64_t{-1});          // unknown, not 0 (§3)
+  // And the wire must SAY that this state word came from the prefill-phase
+  // vocabulary: is_processing only covers prompt processing (measured live:
+  // false for an entire 500-token decode), so this "idle" is the field's own
+  // word for "not prefilling", and only a reader that knows that can refuse to
+  // render a decoding slot as an idle one.
+  CHECK_TRUE(r0.has("prefill_only"));
+  CHECK_TRUE(r0.at("prefill_only").as_bool(false));
 
   // And the number that used to be discarded: after a turn the slot's prompt
   // count has to reach the document, or the bar draws empty on a warm slot.

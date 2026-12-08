@@ -461,6 +461,12 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
         json::Value r = json::Value::object();
         r["id"] = json::Value(sl.id);
         r["state"] = json::Value(sl.state);
+        // Emitted ONLY when true: "absent" means this state word came from a
+        // vocabulary that sees the whole request (modern `state`), and a
+        // false here would be the same statement wearing a field. When true,
+        // "processing" means PRE-FILLING and "idle" only means "not
+        // prefilling" — decoding slots read idle (§2 llamacpp.md).
+        if (sl.prefill_only) r["prefill_only"] = json::Value(true);
         r["n_ctx"] = json::Value(sl.n_ctx);
         r["n_prompt"] = json::Value(sl.n_prompt);
         // -1 is the "backend did not say" sentinel from Adapter (n_prompt

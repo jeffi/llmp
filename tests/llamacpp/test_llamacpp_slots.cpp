@@ -177,6 +177,15 @@ TEST(test_slots_parse_alt_vocab) {
   REQUIRE(slots->size() == std::size_t{3});
   CHECK_EQ((*slots)[0].state, std::string("idle"));  // derived from is_processing
   CHECK_EQ((*slots)[1].state, std::string("processing"));
+  // ...and the derivation is recorded, because is_processing covers ONLY the
+  // prompt-processing phase: measured live, a 90k-token prompt held it true
+  // through a 16 s prefill and a 500-token decode left it false throughout.
+  // So "idle" here means "not prefilling", not "nothing happening", and a
+  // consumer that cannot see this flag would print an idle row for a slot that
+  // is mid-decode. Absent `state`, present `is_processing` → prefill_only.
+  CHECK((*slots)[0].prefill_only);
+  CHECK((*slots)[1].prefill_only);
+  CHECK((*slots)[2].prefill_only);
   CHECK_EQ((*slots)[0].n_prompt, int64_t{166628});   // read off n_prompt_tokens
   CHECK_EQ((*slots)[1].n_prompt, int64_t{208369});
   CHECK_EQ((*slots)[2].n_prompt, int64_t{0});        // a REPORTED zero stays 0:
@@ -198,6 +207,8 @@ TEST(test_slots_parse_alt_vocab) {
   auto both = env2.ptrs[0]->get_slots(err);
   REQUIRE(both.has_value());
   CHECK_EQ((*both)[0].state, std::string("idle"));  // state beats is_processing
+  CHECK_FALSE((*both)[0].prefill_only);  // the precise vocabulary saw the whole
+                                         // request, so no narrower-wording flag
   CHECK_EQ((*both)[0].n_prompt, int64_t{5});        // n_prompt beats n_prompt_tokens
   CHECK_EQ((*both)[0].n_cache, int64_t{7});
 

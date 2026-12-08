@@ -21,14 +21,23 @@ knowledge of llama beyond its documented REST surface.
   nor any cache counter. `id` is an ARRAY of the grouped slot ids where the
   server groups slots (`-np N`), not a number. llmp reads both (§3);
   mockllama answers the older one with `--slots-shape alt` so it stays testable.
-  And the flag can be VESTIGIAL: a live Strata fleet answered the alt shape with
-  `is_processing: false` in 200/200 `/slots` samples across 5.5 s of real
-  decoding, its `n_prompt_tokens` equally frozen — a server that stopped
-  updating the endpoint but not answering it. `--slots-shape strata` replays the
-  dead flag; the dashboard must then NOT let a derived "all idle" stand as the
-  only truth while llmp itself holds leases on that backend (it prints both,
-  amber, src/ui/app.js), because only the backend knows its slots and only
-  llmp knows its requests.
+  **The two vocabularies do not describe the same phase of a request.** Measured
+  live on a Strata fleet: a fresh 90k-token prompt held `is_processing: true` on
+  its slot for the WHOLE 16 s prefill (106 samples at 10 Hz), and a 500-token
+  decode on a fresh prompt left it `false` for every sample of its 6.4 s. So
+  `is_processing` answers "is this slot PROMPT-PROCESSING", NOT "is this slot
+  busy" — a decoding slot answers `false`, and translating that flag to
+  processing|idle invents an idle for every slot that is mid-generation. The
+  modern `state` field does stay `"processing"` through decoding, which is why
+  the two names cannot share one word: llmp marks rows read off the narrow
+  vocabulary with `prefill_only` (§3, §5.3) so the panel prints `prefill` where
+  it means prefill and refuses to read an all-idle strip as an idle backend
+  while it holds leases there (src/ui/app.js) — only the backend knows its
+  slots, only llmp knows its requests, and neither gets to over-report the
+  other. `--slots-shape strata` replays the narrow flag with a `--prefill-ms`
+  window so tests can place the phase inside a poll interval instead of racing
+  it. (`n_prompt_tokens` on the same fleet counts HELD prompt tokens, not
+  liveness: it dropped by exactly the 90 081 tokens of a finishing request.)
 - `POST /slots/{id}?action=erase` clears that slot's cache; `action=save|restore`
   require `--slot-save-path` (we never use them). `--slots` disabled → 501.
 - `GET /v1/models` → `{"object":"list","data":[{"id":...,"object":"model",...}]}`.
