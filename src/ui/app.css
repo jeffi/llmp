@@ -22,6 +22,11 @@
   --idle: #33507a;
   --accent: #b48ef0;
   --mono: ui-monospace, "SFMono-Regular", "Menlo", "DejaVu Sans Mono", monospace;
+  /* Prose in the help dialog is the one place the page writes sentences; a
+     proportional face is what sentences are measured in. The mono stack stays
+     everywhere the glyphs QUOTE the interface — labels, keys, flags. */
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+          Arial, sans-serif;
 }
 
 @media (prefers-color-scheme: light) {
@@ -308,6 +313,8 @@ footer {
   position: fixed; inset: 0; z-index: 50;
   background: rgba(6, 9, 14, 0.62);
   overflow-y: auto;
+  font-family: var(--sans);   /* sentences; the parts that quote the page
+                                 (dt terms, code, keys) pull --mono back */
 }
 #help-dialog {
   position: relative;
@@ -328,10 +335,14 @@ footer {
 #help-dialog h3 {
   margin: 0 26px 8px 0; font-size: 11px; font-weight: 600;
   letter-spacing: 0.09em; text-transform: uppercase; color: var(--fg-dim);
+  font-family: var(--mono);   /* the heading IS a panel label; speak its voice */
 }
 #help-dialog p { margin: 0 0 10px; color: var(--fg-dim); line-height: 1.55; }
 #help-dialog dl { margin: 0; line-height: 1.55; }
-#help-dialog dt { color: var(--fg); font-weight: 600; margin-top: 9px; }
+/* Each dt names a label the reader can see on the page — mono so the two
+   faces of the same word match. Prose stays proportional. */
+#help-dialog dt { color: var(--fg); font-weight: 600; margin-top: 9px;
+                  font-family: var(--mono); font-size: 12px; }
 #help-dialog dd { margin: 1px 0 0; color: var(--fg-dim); }
-#help-dialog code { color: var(--fg); }
+#help-dialog code { color: var(--fg); font-family: var(--mono); font-size: 12px; }
 .paused { color: var(--warn); font-weight: 700; letter-spacing: 0.08em; margin-left: auto; }
