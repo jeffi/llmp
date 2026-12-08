@@ -79,6 +79,7 @@ body {
 main { padding: 12px 14px 0; display: grid; gap: 12px; }
 
 .panel {
+  position: relative;   /* anchor for the corner ? */
   background: var(--bg-panel);
   border: 1px solid var(--grid);
   border-radius: 4px;
@@ -96,12 +97,26 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--fg-dim);
+  padding-right: 26px;   /* keep hints clear of the corner ? */
 }
-/* Hover help. Everything that can be misread carries a title, and the cursor says
-   so before the tooltip's own delay. An underline was tried as the affordance and
-   rejected: at this density it put a rule under most of the page and read as
-   spelling errors, while `help` costs nothing and points at nothing. */
-[title] { cursor: help; }
+/* Panel help: one circled ? per panel, and the only cursor change on the page
+   — it marks a thing to CLICK, not a thing to explore. (The previous design put
+   cursor:help on every explorable element and made the page a field of question
+   marks; native tooltips then made you wait out the browser's delay to find out
+   you had learned half a sentence.) Anchored to the panel rather than the h2 so
+   a wrapping hint can never push it out of the corner; the h2 keeps a gutter so
+   long hints stop short of it. */
+.help-btn {
+  position: absolute; top: 7px; right: 8px; z-index: 2;
+  width: 19px; height: 19px; padding: 0;
+  border: 1px solid var(--grid); border-radius: 50%;
+  background: none; color: var(--fg-faint);
+  font: inherit; font-size: 12px; line-height: 17px; text-align: center;
+  cursor: pointer;
+}
+.help-btn:hover, .help-btn:focus-visible { color: var(--fg); border-color: var(--fg-dim); }
+/* the header is flex, not a .panel: the ? sits inline at the end of the status */
+#top .help-btn { position: static; align-self: center; flex: none; }
 .panel h2 .hint { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .hint { color: var(--fg-faint); font-size: 11px; }
 .hint b { color: var(--fg-dim); font-weight: 400; }
@@ -282,6 +297,41 @@ footer {
   padding: 8px 14px 14px; color: var(--fg-faint); font-size: 11px;
 }
 .keys b { color: var(--fg-dim); font-weight: 400; }
-.help { color: var(--fg-dim); flex: 1 1 420px; min-width: 0; line-height: 1.55; }
-.help b { color: var(--fg-dim); font-weight: 700; }
+/* ----------------------------------------------------------------- dialog --
+   ONE node, present from the first paint, reused by every ? in turn: opening a
+   help doc clones a <template> into #help-body, closing empties it again. No
+   per-tick cost, no per-hover listener, and the prose is real markup — a dl of
+   terms, not a plain-text tooltip that cannot outlive the pointer. The modal
+   element IS the backdrop, so a mousedown with target === modal necessarily
+   came from outside the dialog: that is the "click anywhere else" dismissal. */
+#help-modal {
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(6, 9, 14, 0.62);
+  overflow-y: auto;
+}
+#help-dialog {
+  position: relative;
+  max-width: 720px; margin: 7vh auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--grid); border-radius: 8px;
+  padding: 14px 18px 16px;
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.45);
+}
+#help-close {
+  position: absolute; top: 6px; right: 10px;
+  border: 0; background: none; padding: 2px 4px;
+  color: var(--fg-faint); font: inherit; font-size: 18px; line-height: 1;
+  cursor: pointer;
+}
+#help-close:hover, #help-close:focus-visible { color: var(--fg); }
+/* the dialog's heading speaks the panels' language: same small caps */
+#help-dialog h3 {
+  margin: 0 26px 8px 0; font-size: 11px; font-weight: 600;
+  letter-spacing: 0.09em; text-transform: uppercase; color: var(--fg-dim);
+}
+#help-dialog p { margin: 0 0 10px; color: var(--fg-dim); line-height: 1.55; }
+#help-dialog dl { margin: 0; line-height: 1.55; }
+#help-dialog dt { color: var(--fg); font-weight: 600; margin-top: 9px; }
+#help-dialog dd { margin: 1px 0 0; color: var(--fg-dim); }
+#help-dialog code { color: var(--fg); }
 .paused { color: var(--warn); font-weight: 700; letter-spacing: 0.08em; margin-left: auto; }
