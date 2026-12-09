@@ -110,6 +110,13 @@ std::string validate(const Options& o) {
            " ms; 'inf' would leave the stream with no tick)";
   if (o.ui_slots_interval.count() < 1 || is_indefinite(o.ui_slots_interval))
     return "--ui-slots-interval must be > 0";
+  // The findings that priced this poll (478 MB/day of loopback bytes and
+  // ~8 640 stdlib connections/day on a 4-backend fleet at 10 s) are also the
+  // reason a fast tier is refused rather than warned about: "never at the
+  // 1-2 s tier" is a decision, and validate() is where decisions bind.
+  if (o.ui_backend_metrics_interval.count() < 5000 ||
+      is_indefinite(o.ui_backend_metrics_interval))
+    return "--ui-backend-metrics-interval must be >= 5 (the /metrics poll is a slow tier by design)";
   // 'inf' is meaningful here: never age a stream out (the browser keeps its
   // connection until it closes).
   if (!is_indefinite(o.ui_stream_max_age) && o.ui_stream_max_age.count() < 1)

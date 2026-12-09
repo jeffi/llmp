@@ -56,6 +56,7 @@ void HealthPoller::tick(util::TimePoint now) {
     const auto trust_snap = router_.snapshot(now);
     if (slots_polling()) poll_slots(now, trust_snap);
     poll_props(now, trust_snap);
+    if (metrics_polling()) poll_metrics(now, trust_snap);
     return;
   }
 
@@ -160,6 +161,7 @@ void HealthPoller::tick(util::TimePoint now) {
   const auto post = router_.snapshot(now);
   if (slots_polling()) poll_slots(now, post);
   poll_props(now, post);
+  if (metrics_polling()) poll_metrics(now, post);
 }
 
 void HealthPoller::poll_slots(util::TimePoint now,
@@ -314,6 +316,63 @@ void HealthPoller::poll_props(
       }
     }
     props_->put(name, std::move(e));
+  }
+}
+
+void HealthPoller::poll_metrics(
+    util::TimePoint now,
+    const std::vector<core::Router::BackendStats>& probed) {
+  // The slots cadence, not the props one: these are instantaneous values, so
+  // freshness IS the value and --ui-backend-metrics-interval is what the
+  // bytes pay for. (Callers with the flag off or no cache handed out are
+  // gated by metrics_polling() before this is ever reached.)
+  for (size_t i = 0; i < adapters_.size(); ++i) {
+    Adapter* a = adapters_[i];
+    if (!a) continue;
+    PerBackend& st = state_[i];
+    if (st.metrics_unsupported) continue;  // "no JSON metrics here": once is enough
+    if (now < st.next_metrics_due) continue;
+
+    // Down backends are DEFERRED, not polled: a stdlib server that is down
+    // fails the connect and costs the serial probe budget for a row the panel
+    // explains away anyway. The last good read stays and ages — the truth —
+    // and polling resumes the interval after the backend is Healthy again.
+    if (i >= probed.size() || !probed[i].healthy) {
+      st.next_metrics_due = now + opts_.ui_backend_metrics_interval;
+      continue;
+    }
+    st.next_metrics_due = now + opts_.ui_backend_metrics_interval;
+
+    const std::string name = i < opts_.backends.size() ? opts_.backends[i].name
+                                                       : std::string();
+    BeMetrics m;
+    std::string err;
+    MetricsCache::Entry e;
+    e.at = now;
+    switch (a->read_metrics(m, err)) {
+      case Adapter::MetricsRead::Ok:
+        e.state = MetricsCache::State::Ok;
+        e.metrics = std::move(m);
+        break;
+      case Adapter::MetricsRead::Unsupported:
+        st.metrics_unsupported = true;
+        e.state = MetricsCache::State::Unsupported;
+        e.note = err.empty() ? "backend has no JSON /metrics endpoint" : err;
+        break;
+      case Adapter::MetricsRead::Failed:
+        // Keep the last good read with its real age (SlotsCache's rule): a
+        // scoreboard that blanks on one timeout reads like the backend
+        // restarted, which is a different and much louder event.
+        e.state = MetricsCache::State::Unavailable;
+        e.note = err;
+        if (const MetricsCache::Entry prev = metrics_->get(name);
+            prev.state == MetricsCache::State::Ok) {
+          e.metrics = prev.metrics;
+          e.at = prev.at;
+        }
+        break;
+    }
+    metrics_->put(name, std::move(e));
   }
 }
 

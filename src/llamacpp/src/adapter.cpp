@@ -356,4 +356,109 @@ Adapter::PropsRead Adapter::read_props(Props& out, std::string& err) {
   return PropsRead::Ok;
 }
 
+Adapter::MetricsRead Adapter::read_metrics(BeMetrics& out, std::string& err) {
+  // A backend that answered "I do not speak JSON metrics" once will not
+  // change its answer between polls (one fetch EVER — the slot/props latch
+  // discipline; here the fleet's cost model makes it more than tidiness: an
+  // unlatched retry is a fresh stdlib connection per interval, forever).
+  if (metrics_unsupported()) {
+    err = "metrics endpoint is not a JSON document";
+    return MetricsRead::Unsupported;
+  }
+  err.clear();
+  const auto res = client_.probe("/metrics", http::Headers{});
+  const auto* resp = std::get_if<http::Response>(&res);
+  if (!resp) {
+    err = client_error_name(std::get<http::Client::Error>(res));
+    return MetricsRead::Failed;
+  }
+  if (resp->status == 404 || resp->status == 501) {
+    err = status_text(resp->status, resp->body);
+    note_metrics_unsupported();
+    return MetricsRead::Unsupported;
+  }
+  if (resp->status != 200) {
+    err = status_text(resp->status, resp->body);
+    return MetricsRead::Failed;
+  }
+  const auto parsed = json::parse(bytes_to_string(resp->body));
+  const json::Value* root = std::get_if<json::Value>(&parsed);
+  if (!root || !root->is_object()) {
+    // The third "will never answer" witness: a stock llama.cpp built
+    // --metrics answers this route in PROMETHEUS TEXT. Two independent
+    // tells (declared text/*, or a '#' comment line — the format's own
+    // first char) latch; plain garbage under a JSON content-type does not,
+    // because garbage describes the last response and not the backend.
+    const bool declared_text =
+        resp->headers.get("Content-Type")
+            .value_or(std::string_view{})
+            .starts_with("text/");
+    std::string_view body(reinterpret_cast<const char*>(resp->body.data()),
+                          resp->body.size());
+    const size_t first = body.find_first_not_of(" \t\r\n");
+    const bool prometheus = first != std::string_view::npos && body[first] == '#';
+    if (declared_text || prometheus) {
+      err = "metrics endpoint answers Prometheus text, not JSON";
+      note_metrics_unsupported();
+      return MetricsRead::Unsupported;
+    }
+    err = "malformed /metrics payload (not an object)";
+    return MetricsRead::Failed;
+  }
+  // The kept ~1.8 KB of a measured ~15 KB body (metrics.hpp states each
+  // field's claim and the case for dropping the rest). Tolerant per field:
+  // Strata sends nulls for the live per-request fields while idle, and a
+  // null is exactly "not said" here — the same -1/"" sentinel a missing
+  // field gets, never a fabricated 0 or "idle".
+  const json::Value& v = *root;
+  const auto grab_i = [](const json::Value& obj, std::string_view key,
+                         int64_t& dst) {
+    if (obj.has(key) && obj.at(key).is_number()) dst = obj.at(key).as_int();
+  };
+  const auto grab_d = [](const json::Value& obj, std::string_view key,
+                         double& dst) {
+    if (obj.has(key) && obj.at(key).is_number()) dst = obj.at(key).as_double();
+  };
+  const json::Value& live = v.at("live");
+  if (live.is_object()) {
+    if (live.has("state") && live.at("state").is_string())
+      out.live_state = std::string(live.at("state").as_string());
+    grab_i(live, "queued", out.live_queued);
+    grab_i(live, "running", out.live_running);
+    grab_i(live, "waiting", out.live_waiting);
+    grab_i(live, "admitting", out.live_admitting);
+    grab_i(live, "outside_slots", out.live_outside_slots);
+    grab_d(live, "tok_s", out.live_tok_s);
+    // live.slots[] is NOT read: the same blind "idle" word /slots was
+    // measured giving mid-decode (docs findings 2026-12-08, third sighting),
+    // and a per-slot heatmap drawn from it would launder that into a
+    // picture. llmp reads the backend's state, never invents a slot's.
+  }
+  const json::Value& totals = v.at("totals");
+  if (totals.is_object()) {
+    grab_i(totals, "requests", out.requests);
+    grab_i(totals, "prompt_tokens", out.prompt_tokens);
+    grab_i(totals, "reused", out.reused);
+    grab_i(totals, "output_tokens", out.output_tokens);
+    grab_d(totals, "prompt_ms", out.prompt_ms);
+    grab_d(totals, "decode_ms", out.decode_ms);
+  }
+  const json::Value& conv = v.at("conversation_cache");
+  if (conv.is_object()) {
+    grab_i(conv, "requests_reused", out.conv_requests_reused);
+    grab_i(conv, "reused_tokens", out.conv_reused_tokens);
+    grab_i(conv, "parks", out.conv_parks);
+    grab_i(conv, "restores", out.conv_restores);
+    grab_i(conv, "evictions", out.conv_evictions);
+    grab_i(conv, "bytes", out.conv_bytes);
+    grab_i(conv, "budget_mib", out.conv_budget_mib);
+  }
+  // requests[] / history / hardware / live.slots[] / phase / per-request
+  // live fields: never even copied, which is the whole point of parsing
+  // instead of proxying — 73% of the body churns per poll, so the wire pays
+  // but nothing above this function does.
+  if (!out.present()) err = "metrics carried no known fields";
+  return MetricsRead::Ok;
+}
+
 }  // namespace llmp::llamacpp

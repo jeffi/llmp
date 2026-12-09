@@ -10,6 +10,7 @@
 #include <llmp/core/backend.hpp>
 #include <llmp/core/router.hpp>
 #include <llmp/http/client.hpp>
+#include <llmp/llamacpp/metrics.hpp>
 #include <llmp/llamacpp/props.hpp>
 #include <llmp/llamacpp/slots.hpp>
 #include <llmp/json/json.hpp>
@@ -46,6 +47,12 @@ class Adapter {                    // per-backend
   // all says 404 (stock llama.cpp). Both latch; reading the wrong one would
   // keep probing a server that has already told us the answer.
   enum class PropsRead { Ok, Unsupported, Failed };
+
+  // The /metrics read's tri-state (v0.4). "Feature absent" here has a third
+  // witness beyond 404/501: a stock llama.cpp built --metrics answers
+  // Prometheus TEXT, and a text/plain body is not the JSON document this
+  // reader reads — a fact about the backend, latched like the rest.
+  enum class MetricsRead { Ok, Unsupported, Failed };
 
   Adapter(BackendId, http::Client&, status::StatusSink* = nullptr,
           util::LogLevel = util::LogLevel::Info);
@@ -85,6 +92,17 @@ class Adapter {                    // per-backend
   // as read_slots). The poller fetches once per healthy epoch — see props.hpp.
   PropsRead read_props(Props& out, std::string& err);
 
+  // Backend scoreboard (v0.4, --ui-backend-metrics, default OFF): GET
+  // /metrics, a TOLERANT read of a NON-standard JSON document (the live fleet
+  // answers it from a rewritten wrapper; measured ~15 KB, of which only
+  // live+totals+conversation_cache are kept — metrics.hpp says what each
+  // kept field is and why the rest is dropped at this boundary). A 404/501,
+  // or a 200 whose body is not a JSON object (a --metrics stock llama.cpp
+  // answers Prometheus text), is PropsRead's Unsupported cousin with a third
+  // witness: this backend will not answer this question, latch it. A
+  // timeout/500/garbage-JSON is Failed and never latches.
+  MetricsRead read_metrics(BeMetrics& out, std::string& err);
+
  private:
   // NOTE(M4): PUBLIC surface byte-identical to the frozen stub except for
   // read_slots()/SlotsRead (v0.3, KV panel); everything below is private state +
@@ -121,6 +139,15 @@ class Adapter {                    // per-backend
     props_unsupported_.store(true, std::memory_order_relaxed);
   }
 
+  // The /metrics "this server will not answer in JSON" latch (v0.4): same
+  // one-way bit, same relaxed reasoning as the two above.
+  bool metrics_unsupported() const {
+    return metrics_unsupported_.load(std::memory_order_relaxed);
+  }
+  void note_metrics_unsupported() {
+    metrics_unsupported_.store(true, std::memory_order_relaxed);
+  }
+
   BackendId id_;
   http::Client& client_;
   status::StatusSink* sink_;
@@ -143,6 +170,10 @@ class Adapter {                    // per-backend
   // a single writer today, made atomic for the same reason the slot latch was
   // (a second owner only has to appear for the bit to be a race).
   std::atomic<bool> props_unsupported_{false};
+  // /metrics "this server does not speak JSON metrics" latch (v0.4). Written
+  // and read by the health poller (T4) today; atomic for the same reason the
+  // other two are.
+  std::atomic<bool> metrics_unsupported_{false};
 
   // NOTE(M4): debounce window = 1 s = the util::Options::tick_interval DEFAULT;
   // the frozen ctor injects no Options, and the app's maintenance ticker calls
@@ -185,6 +216,15 @@ class HealthPoller {               // drives probes for all backends on a ticker
   // the process disagrees with it.
   void set_props_cache(PropsCache* cache) { props_ = cache; }
 
+  // Backend scoreboard (v0.4, --ui-backend-metrics default OFF): polls GET
+  // /metrics per Healthy backend on --ui-backend-metrics-interval into a
+  // caller-owned cache. Slots' contract exactly: NOT WIRED UNLESS SET and
+  // flag-gated (metrics_polling()), so a default build never speaks
+  // /metrics — the fleet's stdlib server costs one fresh connection per
+  // poll and 15 KB of ungzipped bytes, and that is a bill the operator
+  // opts into, never one incurred silently.
+  void set_metrics_cache(MetricsCache* cache) { metrics_ = cache; }
+
  private:
   // One --ui-slots pass. Runs AFTER the health/models work and is deliberately
   // OUTSIDE the probe_iteration_overrun measurement: that latch answers "is a
@@ -200,6 +240,14 @@ class HealthPoller {               // drives probes for all backends on a ticker
   // console fact — it never feeds the Router.
   void poll_props(util::TimePoint now,
                   const std::vector<core::Router::BackendStats>& probed);
+
+  // One /metrics pass (v0.4, --ui-backend-metrics): reads the scoreboard for
+  // every Healthy backend whose interval is due. Same tail-of-tick position
+  // and same overrun-latch exemption as the other two polls — it has its own
+  // cadence, and its bytes must never be able to announce a wedged health
+  // probe.
+  void poll_metrics(util::TimePoint now,
+                    const std::vector<core::Router::BackendStats>& probed);
 
 
   // NOTE(M4): PRIVATE state/helpers only — frozen public surface unchanged.
@@ -223,6 +271,10 @@ class HealthPoller {               // drives probes for all backends on a ticker
     // keeps the alert to one per transition into disagreement.
     bool props_fetched = false;
     bool slot_mismatch_latched = false;
+    // ---- v0.4 /metrics (--ui-backend-metrics): the polled cadence and the
+    // unsupported latch, exactly the slots pair above.
+    util::TimePoint next_metrics_due{};
+    bool metrics_unsupported = false;
   };
   void emit_alert(const char* code, const std::string& detail);
   status::StatusSink* alert_sink() const;  // first adapter carrying a sink
@@ -236,12 +288,19 @@ class HealthPoller {               // drives probes for all backends on a ticker
   bool overrun_latched_ = false;         // one alert per down→overrun cycle
   SlotsCache* slots_ = nullptr;          // --ui-slots KV panel cache (caller owns)
   PropsCache* props_ = nullptr;          // v0.4 backend identity cache (caller owns)
+  MetricsCache* metrics_ = nullptr;      // --ui-backend-metrics cache (caller owns)
 
   // --ui-slots with somewhere to put the answer. validate() already forces
   // --ui-slots-interval > 0 and non-inf, so the flag is the whole decision; a
   // cache-free caller (every pre-v0.3 test, and --no-ui) never sees /slots
   // traffic at all.
   bool slots_polling() const { return slots_ != nullptr && opts_.ui_slots; }
+
+  // The /metrics gate (v0.4), same two-key lock as above: a cache handed out
+  // AND the flag on. Default off means a default build never speaks /metrics.
+  bool metrics_polling() const {
+    return metrics_ != nullptr && opts_.ui_backend_metrics;
+  }
 };
 
 // Model registry for /v1/models aggregation (union of backends' model ids with
