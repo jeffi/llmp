@@ -240,7 +240,13 @@
       prefill only</i> (or <i>strip says idle</i> on a backend whose state does
       cover decoding, where all-idle under a lease is a real contradiction):
       both sources printed, neither promoted, because only the backend knows
-      its slots and only llmp knows its requests.</dd>
+      its slots and only llmp knows its requests. With the scoreboard on
+      (<code>--ui-backend-metrics</code>) a third source can settle it: the
+      backend’s own word about itself says <i>generating</i> while its slots all
+      say <i>idle</i>, so the line reads <i>llmp holds N · backend says
+      generating</i> — not amber, because that gap is the decode phase neither
+      side can see in a slot, now named by the only source that can name
+      it.</dd>
     <dt>a stale KV read</dt><dd>a KV strip older than two poll passes
       (<code>--ui-slots-interval</code>, server panel) is labelled amber —
       usually this backend went down or its <code>/slots</code> started failing,
@@ -268,6 +274,23 @@
       endpoint</i> is stock llama.cpp answering 404: nothing failed, it just
       never said. Amber after a fingerprint means the last read failed and the
       line on screen is the previous answer, dated.</dd>
+    <dt>the scoreboard line</dt><dd>what the backend says it <i>is doing</i> —
+      its own liveness word, its own queue, its own decode rate — read from
+      <code>GET /metrics</code> at <code>--ui-backend-metrics-interval</code>.
+      <b>Off unless you start llmp with <code>--ui-backend-metrics</code></b>:
+      the document is a vendor extension rather than a llama.cpp one (stock
+      builds have no route, or answer Prometheus text — either way llmp notes it
+      once and stops asking), and every poll costs that backend a fresh
+      connection and ~15 KB. What it buys is the one thing no slot endpoint
+      says: <i>backend says generating</i> on a box whose every slot claims to
+      be idle, plus <i>N queued</i> counted by the box rather than by llmp.
+      <i>backend reuses 92.7% of prompt</i> is the backend’s own KV reuse since
+      it started, measured over everything it has seen from every client; the
+      <i>cache</i> figure on the ledger line above it is llmp’s per-request view
+      of what the upstream reported reusing. They are different quantities and
+      the page never combines them. The line shows the <b>backend’s</b> rate,
+      labelled <i>(backend)</i>, because llmp’s tok/s counts token arrivals at
+      the gateway — a different measure of the same work.</dd>
   </dl>
 </template>
 

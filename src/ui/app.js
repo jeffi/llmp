@@ -292,6 +292,11 @@
       // an answer — the steady state is facts, the transitions explain.
       const ident = props_line(b);
       if (ident) box.append(ident);
+      // What the backend says it is DOING (v0.4, GET /metrics, opt-in): the
+      // identity line's quieter sibling. It is absent in a default build, which
+      // is the honest rendering of a poll nobody asked for.
+      const says = says_line(b, doc);
+      if (says) box.append(says);
       const body = el('div', 'backend-body');
       const bar = el('div', 'slots');
       const n = Math.max(b.slots || 0, b.active || 0);
@@ -389,8 +394,83 @@
     return host;
   }
 
+  // ---- backend scoreboard (/metrics, v0.4, --ui-backend-metrics) ----------
+  // What the backend says it is DOING, beside the identity line's what it IS —
+  // and this one moves, so it is polled (opt-in) rather than fetched once. The
+  // line exists for one fact above the others: `live.state` is the backend's
+  // word about ITSELF at backend granularity, measured 2026-12-08 answering
+  // "generating" on boxes whose entire /slots vocabulary says "idle". A
+  // default build has no line here at all — `off` is a decision nobody made,
+  // not an absence to explain — which is what the help panel's entry is for.
+  function says_line(b, doc) {
+    const st = b.metrics_state || 'off';
+    if (st === 'off' || st === 'pending') return null;  // not asked / not yet
+    const m = b.metrics;
+    const hasFacts = !!m && (m.live_state || m.live_queued >= 0 || m.live_running >= 0 ||
+      m.live_waiting >= 0 || m.live_admitting >= 0 || m.live_outside_slots >= 0 ||
+      m.live_tok_s >= 0 || m.requests >= 0 || m.reused >= 0 || m.conv_parks >= 0);
+    const host = el('div', 'props says');
+    if (st === 'unsupported') {
+      // Two realities say this: no /metrics route at all (stock llama.cpp), and
+      // a stock llama.cpp built --metrics answering PROMETHEUS TEXT. The note
+      // tells them apart, and neither is a failure — the box simply will never
+      // answer in JSON, so llmp stopped asking.
+      host.append('no JSON scoreboard' + (b.metrics_note ? ' — ' + b.metrics_note : ''));
+      return host;
+    }
+    if (!hasFacts) {
+      if (st === 'unavailable') {
+        host.append(el('span', 'props-warn', 'scoreboard read failed' +
+          (b.metrics_note ? ' — ' + b.metrics_note : '')));
+        return host;
+      }
+      return null;
+    }
+    const parts = [];
+    if (m.live_state) parts.push('backend says ' + m.live_state);
+    if (m.live_running > 0) parts.push(m.live_running + ' running');
+    if (m.live_queued > 0) parts.push(m.live_queued + ' queued');
+    if (m.live_waiting > 0) parts.push(m.live_waiting + ' waiting');
+    if (m.live_admitting > 0) parts.push(m.live_admitting + ' admitting');
+    if (m.live_outside_slots > 0) parts.push(m.live_outside_slots + ' outside slots');
+    if (m.live_tok_s >= 0) parts.push(rate(m.live_tok_s) + ' tok/s (backend)');
+    // The box's OWN KV reuse — a different quantity from the `cache` on the
+    // ledger line, which is llmp's per-request view of what the upstream said it
+    // reused. Both are printed, both keep their source's word, and nothing
+    // averages them (the help panel says so in as many words).
+    if (m.reused >= 0 && m.prompt_tokens > 0) {
+      parts.push('backend reuses ' + (100 * m.reused / m.prompt_tokens).toFixed(1) +
+        '% of prompt');
+    }
+    // The park/restore KV store under the slots: how full the parking lot is
+    // against the budget the backend was given, and how often it evicted.
+    // GiB, not kfmt's k/M: these are bytes against a MiB budget, and "7199.7M
+    // of 8192M" makes the reader do arithmetic.
+    const gib = (n) => (n / 1073741824).toFixed(1) + ' GiB';
+    if (m.conv_bytes >= 0) {
+      parts.push('KV parked ' + gib(m.conv_bytes) +
+        (m.conv_budget_mib > 0 ? ' of ' + gib(m.conv_budget_mib * 1048576) : '') +
+        (m.conv_evictions > 0 ? ' · ' + m.conv_evictions + ' evictions' : ''));
+    }
+    host.append(parts.join(' · '));
+    // The age, but only when the cadence cannot explain it — the KV strip's
+    // rule, same reason: one poll pass stamps every backend, and an age the
+    // interval accounts for describes the poller, not this box.
+    const cadence = ((doc || {}).meta || {}).ui_backend_metrics_interval_s || 0;
+    if (st === 'unavailable') {
+      host.append(' ', el('span', 'props-warn', 'read failed' +
+        (b.metrics_note ? ' — ' + b.metrics_note : '') +
+        (b.metrics_age_s >= 0 ? ' · last good ' + age(b.metrics_age_s) + ' ago' : '')));
+    } else if (cadence > 0 && b.metrics_age_s > 2 * cadence) {
+      host.append(' ', el('span', 'props-warn',
+        'stale read ' + age(b.metrics_age_s) + ' ago'));
+    }
+    return host;
+  }
+
   // One `label value` pair in a metric strip. `warn` marks the pair that means
-  // "this may be stale" — colour plus the label's own words, never colour alone.  // What a figure counts is the PANEL's ? to say, not this element's: an inline
+  // "this may be stale" — colour plus the label's own words, never colour alone.
+  // What a figure counts is the PANEL's ? to say, not this element's: an inline
   // explanation would need a hover target on every number, and the hover layer
   // is the thing this page just retired.
   function metric(host, label, value, warn) {
@@ -512,10 +592,28 @@
     // read idle while llmp holds one still gets the plain contradiction.
     const seesPrefillOnly = rows.every((r) => r.prefill_only);
     const anyBusy = rows.some((r) => KV_STATE[r.state] === 'busy');
+    // The blind spot, witnessed (v0.4, --ui-backend-metrics): the box's own
+    // `live.state` is the one liveness word that covers the whole backend
+    // instead of one slot, measured to answer "generating" on boxes whose
+    // entire slot vocabulary says "idle". So when llmp holds a request, every
+    // column says idle, AND the backend itself says it is generating, this is
+    // not a contradiction to go amber about — it is the decode phase neither
+    // side can see in a slot, now named by the only source that can name it.
+    // A FRESH scoreboard only (the same two-pass bound as the age below): a
+    // minute-old "generating" would excuse a strip that has since gone quiet.
+    const cadence_s = ((doc || {}).meta || {}).ui_backend_metrics_interval_s || 0;
+    const says = (b.metrics_state === 'ok' && (b.metrics_age_s >= 0) &&
+                  (cadence_s <= 0 || b.metrics_age_s <= 2 * cadence_s))
+               ? ((b.metrics || {}).live_state || '') : '';
     if ((b.active || 0) > 0 && rows.length && !anyBusy) {
-      metric(foot, 'llmp holds',
-        seesPrefillOnly ? b.active + ' busy · strip sees prefill only'
-                        : b.active + ' busy · strip says idle', true);
+      if (says === 'generating') {
+        metric(foot, 'llmp holds', b.active + ' busy · backend says generating');
+      } else {
+        metric(foot, 'llmp holds',
+          seesPrefillOnly ? b.active + ' busy · strip sees prefill only'
+            : says === 'idle' ? b.active + ' busy · strip and backend both say idle'
+                              : b.active + ' busy · strip says idle', true);
+      }
     }
     // A polled value's age is a fact about llmp's POLLER, not about the fleet. One
     // pass reads every backend, so the ages agree to a tenth while everything is

@@ -147,6 +147,12 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .props { color: var(--fg-faint); font-size: 11px; }
 .props .props-warn { color: var(--warn); }
 
+/* The scoreboard line (/metrics, v0.4, --ui-backend-metrics): same quiet tier
+   as the identity line, a shade up because unlike identity it moves — and it
+   is absent entirely unless the operator asked for the poll, which is the
+   difference between "off" and "nothing to say". */
+.props.says { color: var(--fg-dim); }
+
 /* One backend's since-start ledger: counts, not rates, so it is quieter than the
    metrics above it — those change every second, this only changes when a request
    finishes. */
