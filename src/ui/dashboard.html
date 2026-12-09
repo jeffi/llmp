@@ -1,0 +1,476 @@
+<!doctype html>
+<!-- llmp dashboard — one HTML file, one stylesheet, one script, no build step.
+     Served by llmp itself from bytes embedded at build time
+     (src/ui/* → cmake/embed_assets.cmake). Nothing here is fetched from a third
+     party, so CSP can be default-deny: script-src 'self'; style-src 'self'.
+
+     Help design: every panel has a ? icon that opens a dialog written in real
+     markup (the <template> blocks at the foot of this file, cloned on demand).
+     No title attributes anywhere: a native tooltip is the browser's delay and
+     the browser's font, it cannot hold a paragraph, and marking every number
+     with cursor:help turns the page into a field of question marks. One click
+     per panel reads the whole panel instead. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="llmp-ui-token" content="__LLMP_UI_TOKEN__">
+<title>llmp</title>
+<link rel="stylesheet" href="/ui/app.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+
+<header id="top">
+  <div class="brand">llmp</div>
+  <div class="identity" id="identity">connecting…</div>
+  <dl class="totals" id="totals"></dl>
+  <div class="status">
+    <span id="conn" class="conn">…</span>
+    <span id="clock" class="clock"></span>
+    <button class="help-btn" data-help="header" aria-label="help: the header">?</button>
+  </div>
+</header>
+
+<main>
+  <section id="backends" class="panel">
+    <h2>backends <span class="hint">slot bars: <b class="ok">▮</b> idle
+      <b class="busy">▮</b> busy <b class="err">▮</b> down · KV strip: fill =
+      context resident</span></h2>
+    <button class="help-btn" data-help="backends" aria-label="help: backends">?</button>
+    <div id="backend-rows"></div>
+  </section>
+
+  <section id="graphs" class="panel">
+    <h2>load <span class="hint">g toggles · 1/2/3/4 window</span></h2>
+    <button class="help-btn" data-help="graphs" aria-label="help: load graphs">?</button>
+    <div class="graph-pair">
+      <div class="graph">
+        <canvas id="graph-active" width="800" height="110"></canvas>
+        <div class="graph-label">in flight · <span id="graph-active-max"></span></div>
+      </div>
+      <div class="graph">
+        <canvas id="graph-rate" width="800" height="110"></canvas>
+        <div class="graph-label">tok/s across fleet, counted over the last 15 s ·
+          <span id="graph-rate-max"></span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="since" class="panel">
+    <h2>since start <span class="hint">exact counts over completed requests, not a
+      window · dollars at <span id="cost-basis">a rate this llmp did not state</span></span></h2>
+    <button class="help-btn" data-help="since" aria-label="help: since start">?</button>
+    <dl class="kv" id="fleet-kv"></dl>
+  </section>
+
+  <section id="live" class="panel">
+    <h2>in flight <span class="hint" id="live-count"></span></h2>
+    <button class="help-btn" data-help="live" aria-label="help: in flight">?</button>
+    <table class="grid" id="live-table">
+      <thead><tr>
+        <th>session</th><th>backend</th><th>kind</th><th>age</th>
+        <th class="num">tok</th><th class="num">tok/s</th><th class="num">req</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="recent" class="panel">
+    <h2>completed <span class="hint">last <span id="recent-n">0</span> ·
+      ring 256</span></h2>
+    <button class="help-btn" data-help="recent" aria-label="help: completed">?</button>
+    <div class="tbl-scroll">
+    <table class="grid" id="recent-table">
+      <thead><tr>
+        <th>session</th><th>backend</th><th>age</th><th>code</th>
+        <th class="num">tok</th><th class="num">tok/s</th><th class="num">ttft</th>
+        <th class="num">dur</th><th>flags</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    </div>
+  </section>
+
+  <section id="events" class="panel">
+    <h2>events <span class="hint">e clears · cursor <span id="event-cursor">0</span></span></h2>
+    <button class="help-btn" data-help="events" aria-label="help: events">?</button>
+    <ul id="event-list" class="events"></ul>
+  </section>
+
+  <section id="affinity" class="panel">
+    <h2>affinity <span class="hint">sessions bound to a warm KV slot</span></h2>
+    <button class="help-btn" data-help="affinity" aria-label="help: affinity">?</button>
+    <table class="grid" id="binding-table">
+      <thead><tr>
+        <th>session</th><th>backend</th><th class="num">depth</th><th>seen</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="meta" class="panel">
+    <h2>server</h2>
+    <button class="help-btn" data-help="meta" aria-label="help: server">?</button>
+    <dl class="kv" id="meta-kv"></dl>
+  </section>
+</main>
+
+<footer>
+  <span class="keys">
+    <b>p</b> pause · <b>g</b> graphs · <b>e</b> clear events ·
+    <b>1–4</b> window · <b>?</b> help · <b>esc</b> close
+  </span>
+  <span id="paused" class="paused" hidden>PAUSED</span>
+</footer>
+
+<!-- ------------------------------------------------------------ help docs --
+     One <dl> of prose per panel, cloned into the dialog when its ? is clicked
+     and thrown away when the dialog closes. Inert until then: templates are
+     parsed at load and cost nothing per tick — no hover listener, no per-row
+     bookkeeping, and the numbers that need no sentence never get one. -->
+<template id="help-header">
+  <h3>the header</h3>
+  <p>One tile per fleet-wide figure, refreshed with every tick; <code>p</code>
+    pauses repainting (the stream keeps running — the numbers just stop).</p>
+  <dl>
+    <dt>in flight</dt><dd>requests admitted to a backend and still open at this
+      instant — the same count as the <i>in flight</i> table. Queued callers are
+      not in it (that is the next number), and one that has finished is not in it
+      either.</dd>
+    <dt>queued</dt><dd>callers waiting for a slot to free up. None are waiting
+      for llmp itself: it is the slot limits and the per-backend queues that
+      build this up. A queue that stays non-zero while some backend shows idle
+      slots is a binding or health problem, not a capacity one — the per-backend
+      <i>queued</i> figures say which backend is holding them.</dd>
+    <dt>backends</dt><dd>how many configured backends are passing health checks.
+      One that is down still appears below, with how long it has been down.</dd>
+    <dt>tok/s</dt><dd>completion tokens per second across the whole fleet,
+      <i>counted</i> over the last 15 complete seconds — the same figure the load
+      graph plots. It reaches 0 about 16 s after the fleet goes quiet, and a
+      burst is spread over the window it lands in: 300 tokens in one instant
+      read 20 tok/s for 15 s. That is what a rate over a window means; the
+      decaying kind is the next tile.</dd>
+    <dt>load 1 5 15</dt><dd>tokens/s averaged over 1, 5 and 15 minutes,
+      exponential like top’s load averages: a burst that already ended stays
+      visible for a while, and a dip that lasted two seconds never shows up. One
+      answers <i>has this fleet been busy</i>; tok/s answers <i>is it
+      busy</i>.</dd>
+    <dt>peak tok/s</dt><dd>the most tokens relayed in any one second since llmp
+      started, counted in whole seconds — a chunk flushed in 10 ms is not
+      10 000 tok/s.</dd>
+    <dt>clients</dt><dd>connections open <i>to</i> llmp right now, kept alive
+      across requests. Connections from llmp out to its backends are not counted
+      here — those are the in-flight slots, shown per backend.</dd>
+    <dt>bound</dt><dd>session keys currently bound to a backend so their KV
+      cache stays warm; the <i>affinity</i> table lists them.</dd>
+    <dt>the identity line</dt><dd>this llmp’s version, build, tuning profile,
+      the address it serves (the page, <code>/stats</code> and the OpenAI
+      endpoints share one listener, separated by path and credential) and how
+      long it has been up — the window every <i>since start</i> number covers,
+      so a restart is what resets the ledger.</dd>
+    <dt>the connection pill</dt><dd><i>stream</i>: live SSE, a document every
+      <code>--ui-interval</code>. <i>polling</i>: no stream, the page asks
+      <code>GET /stats</code> every few seconds instead. Amber: no bytes for a
+      while — what is on screen is then the last document received, and llmp may
+      not be the one at fault. <i>paused</i>: <code>p</code> stopped the
+      repainting.</dd>
+    <dt>the clock</dt><dd>this browser’s time when the last document was
+      painted. Every age on the page is measured against llmp’s own clock
+      instead, so a browser with a wrong clock still ages rows correctly.</dd>
+  </dl>
+</template>
+
+<template id="help-backends">
+  <h3>backends</h3>
+  <p>One block per configured backend: its slots, the rates it is relaying, a
+    since-start ledger, and — when llmp polls <code>/slots</code> — what each
+    slot is holding. Everything here is llmp’s view of the connection <i>out</i>
+    to a backend: the rates count tokens llmp relayed, not what the backend says
+    about itself.</p>
+  <dl>
+    <dt>slots</dt><dd>busy slots over configured slots — one slot is one request
+      this backend runs at once. More busy than configured means llmp is
+      relaying more than the backend advertised, which the bar draws too.</dd>
+    <dt>queued</dt><dd>callers waiting for a slot on this backend.</dd>
+    <dt>tok/s</dt><dd>completion tokens/s this backend relayed, counted over the
+      last 15 complete seconds. Zero with a busy slot means a stream that has
+      sent nothing yet, or a one-shot response — those arrive whole at the
+      end.</dd>
+    <dt>load 1 5 15</dt><dd>1-, 5- and 15-minute exponential averages of the
+      same arrivals, top-style: decaying on purpose.</dd>
+    <dt>peak</dt><dd>the most tokens this backend relayed in any one second
+      since start.</dd>
+    <dt>per-req</dt><dd>the decode speed of <i>one</i> request at a time here,
+      smoothed over recent completions — the only figure on the page that says
+      how fast the hardware generates. A fleet can be low on tok/s and high on
+      per-req when the requests are short.</dd>
+    <dt>erases</dt><dd>KV caches dropped here since start (an explicit erase, or
+      a context that filled up); each one costs the next request on that slot a
+      full re-evaluation of its prompt.</dd>
+    <dt>oldest lease</dt><dd>how long the longest-held slot here has been busy —
+      a queue behind this one is what a stall looks like from outside.</dd>
+    <dt>down</dt><dd>unhealthy for this long; nothing is routed here until a
+      health check passes.</dd>
+    <dt>warm</dt><dd>the session whose KV is resident on this backend right now
+      — the reason a bind is worth keeping.</dd>
+    <dt>the error line</dt><dd>the last failure llmp saw from this backend,
+      verbatim from the health poll or the request that hit it.</dd>
+    <dt>the ledger line</dt><dd>this backend’s since-start counts — req, in,
+      out, cache, first tok, peak concur, priced — the same definitions as the
+      <i>since start</i> panel, for one backend.</dd>
+    <dt>the KV strip</dt><dd>what each slot is <i>holding</i>, read from its own
+      <code>GET /slots</code>: the busy/idle bar above says how many slots are
+      working, this says how much context is resident in them. An idle slot with
+      a full bar is a warm session worth keeping bound; an empty one has to
+      re-evaluate the prompt. The footer totals the bars and says which counter
+      they came from — <i>cache</i> (the backend’s n_cache), <i>resident</i>
+      (only n_prompt exists on older llama-server) or <i>unknown</i> (neither:
+      not the same claim as 0 tokens).</dd>
+    <dt>when the bar and the strip disagree</dt><dd>the busy/idle bars above the
+      strip count llmp’s own <i>leases</i> — requests it is holding on this
+      backend right now. The strip’s per-slot state is what the backend
+      <i>claims</i> about its slots, and some backends claim less than they
+      seem to: on the older <code>is_processing</code> vocabulary the flag only
+      covers <i>prompt processing</i> — measured live, it held a slot through a
+      16-second prefill and stayed off for an entire 6-second decode — so those
+      slots print <i>prefill</i> rather than <i>busy</i>, and a decoding slot
+      honestly reads <i>idle</i>. When llmp holds requests and no slot admits
+      to working, the strip carries an amber <i>llmp holds N · strip sees
+      prefill only</i> (or <i>strip says idle</i> on a backend whose state does
+      cover decoding, where all-idle under a lease is a real contradiction):
+      both sources printed, neither promoted, because only the backend knows
+      its slots and only llmp knows its requests.</dd>
+    <dt>a stale KV read</dt><dd>a KV strip older than two poll passes
+      (<code>--ui-slots-interval</code>, server panel) is labelled amber —
+      usually this backend went down or its <code>/slots</code> started failing,
+      so what is drawn is the last good read, not what the slots hold now. While
+      the poller is current no age is printed at all: one poll pass stamps every
+      backend, so a per-row "read 0.4s ago" describes the poller, not the
+      fleet.</dd>
+    <dt>empty KV states</dt><dd><i>KV polling off</i> — started with
+      <code>--no-ui-slots</code>; everything else is unaffected. <i>no
+      /slots endpoint</i> — that llama-server answers 501 and llmp stops asking.
+      <i>KV read failed</i> — the reason follows, plus the age of the last good
+      read: the difference between "never worked" and "worked until a minute
+      ago". <i>waiting for first KV poll</i> — nothing is missing, it is
+      early.</dd>
+  </dl>
+</template>
+
+<template id="help-graphs">
+  <h3>load</h3>
+  <p>Built in the browser from the documents this page has received: llmp keeps
+    no time series, so the history is only as long as the page has been open,
+    and the window you pick (1–4) is the part of it drawn. <code>g</code> hides
+    the graphs.</p>
+  <dl>
+    <dt>in flight</dt><dd>requests llmp is holding right now: admitted and still
+      open, plus any queued for a slot. Flat at zero together with the tok/s
+      line means nothing is happening; a spike that comes down means requests
+      finished, which the <i>completed</i> panel should show.</dd>
+    <dt>tok/s</dt><dd>completion tokens per second across the whole fleet,
+      <i>counted</i> over the last 15 complete seconds — not an average that
+      decays, so the line follows the traffic and is back at 0 about 16 s after
+      it stops. A burst is spread over the window it fills: 300 tokens in an
+      instant read 20 tok/s for 15 s, which is what a rate over a window means.
+      The tok/s tile in the header is this same figure; the 1/5/15-minute load
+      averages beside it are the decaying kind.</dd>
+  </dl>
+</template>
+
+<template id="help-since">
+  <h3>since start</h3>
+  <p>The fleet’s ledger: every number is a count over requests that have
+    <i>completed</i>, so unlike the rates above it never decays and never
+    estimates. It resets when llmp restarts, not when this page does.</p>
+  <dl>
+    <dt>requests</dt><dd>completed requests since llmp started. One event per
+      request exactly, so this is a count and not a rate.</dd>
+    <dt>prompt tokens</dt><dd>the whole prompt each request sent — what the
+      backend evaluated <i>plus</i> what it served from its own cache. Backends
+      report these in their response timings, and only when they send timings:
+      the help each figure carries says how many of the requests reported at
+      all, and "not reported" is never printed as zero.</dd>
+    <dt>completion tokens</dt><dd>tokens relayed, counted from the stream —
+      known for every request, timings or not.</dd>
+    <dt>cache hit</dt><dd>the share of prompt tokens a backend already had in
+      its KV cache and did not recompute. Bounded by 100% by construction: the
+      denominator is the whole prompt, not just the part re-evaluated. An em
+      dash means no backend reported prompt counts yet — unknown, not 0%.</dd>
+    <dt>priced</dt><dd>what the tokens above <i>would</i> have cost rented from
+      a caching API at the stated rates (the panel’s hint line): the prompt split
+      by rate — the part a backend re-evaluated at full price, the part it served
+      from its cache at the cache-read rate, a tenth of full — plus completions.
+      A quote, not a saving: no invoice actually went down, and that is why the
+      label is <i>priced</i> and not <i>saved</i>. It answers the one question a
+      local fleet gets asked — "what would this have cost at an API" — and it can
+      only ever be as good as its published rates.</dd>
+    <dt>peak concurrent</dt><dd>the most requests held at once since start,
+      counted where concurrency is created, so a burst between two snapshots
+      cannot hide.</dd>
+    <dt>first token</dt><dd>mean time to the upstream response <i>head</i> over
+      the requests that reported one — the same instant the completed table
+      prints as ttft. llmp sees the head to the millisecond, so a backend that
+      answers inside the same millisecond reads unknown, not 0 ms.</dd>
+    <dt>llmp running</dt><dd>the window these counts cover.</dd>
+  </dl>
+</template>
+
+<template id="help-live">
+  <h3>in flight</h3>
+  <p>Requests admitted to a backend and still open at this instant. One waiting
+    for a slot is in the header’s <i>queued</i> figure instead, and one that has
+    finished moves to <i>completed</i> below.</p>
+  <dl>
+    <dt>session</dt><dd>first 8 characters of the session key llmp binds a
+      conversation to a warm KV slot with.</dd>
+    <dt>backend</dt><dd>the backend holding this request right now.</dd>
+    <dt>kind</dt><dd>what was asked for, and ⚡ when the client asked for a
+      stream — the token and rate columns only move on a stream, because a
+      one-shot response arrives whole at the end.</dd>
+    <dt>age</dt><dd>time since llmp admitted it. Amber past a minute: worth a
+      look when the queue is not empty.</dd>
+    <dt>tok</dt><dd>completion tokens that have reached the client so far — a
+      stream’s are counted as they arrive; a one-shot shows nothing until its
+      response is read.</dd>
+    <dt>tok/s</dt><dd>this request’s own tokens/s: llmp’s estimate if the stream
+      reported one, otherwise tokens divided by its age — so a stream in its
+      first second reads an em dash rather than a made-up number.</dd>
+    <dt>req</dt><dd>request body size in bytes, counted at admit — the prompt’s
+      bytes, not its tokens.</dd>
+  </dl>
+</template>
+
+<template id="help-recent">
+  <h3>completed</h3>
+  <p>The last requests llmp finished, newest first, from a ring of the most
+    recent 256 — a rolling window over llmp’s uptime, not this page’s. The hint
+    counts the rows drawn, which stop at 40 so a second of repainting stays
+    cheap; the panel scrolls and the column names stay pinned.</p>
+  <dl>
+    <dt>session</dt><dd>first 8 characters of the session key.</dd>
+    <dt>backend</dt><dd>the backend that served it — after a failover, not
+      necessarily the one the request started on.</dd>
+    <dt>age</dt><dd>time since its last byte.</dd>
+    <dt>code</dt><dd>the HTTP status llmp returned to the client. Green 2xx,
+      amber 4xx (a client that gave up reads 499), red 5xx from an upstream or a
+      queue/timeout failure.</dd>
+    <dt>tok</dt><dd>completion tokens relayed — the stream’s event count, or the
+      upstream’s own count for a one-shot response.</dd>
+    <dt>tok/s</dt><dd>this request’s tokens/s as the upstream reported it over
+      its whole life: the decode speed of one request, not a fleet rate.</dd>
+    <dt>ttft</dt><dd>time to the response head — the first byte of the
+      upstream’s reply, which is when a stream’s tokens could start. Prompt
+      evaluation is inside this number, so a long prompt is a big ttft.</dd>
+    <dt>dur</dt><dd>time from admit to the last byte, queueing included when
+      there was any.</dd>
+    <dt>flags</dt><dd>what went wrong, if anything: <i>aborted</i> (the client
+      hung up), <i>upstream</i> (the backend failed it), <i>retried</i> (llmp
+      sent it to another backend and that attempt is what you are seeing).</dd>
+  </dl>
+</template>
+
+<template id="help-events">
+  <h3>events</h3>
+  <p>llmp’s own event stream: backend health transitions, binds, timeouts and
+    alerts, plus a line per completed request — the same sequence llmp’s console
+    prints, so this panel and a screenshot of stderr describe the same
+    transitions. Kept in the browser since you opened the page, newest first;
+    the seq is llmp’s own event number, so it does not restart when the page
+    reconnects. <code>e</code> clears the list; the cursor keeps advancing, so a
+    cleared log refills with what arrives next rather than replaying the
+    past.</p>
+</template>
+
+<template id="help-affinity">
+  <h3>affinity</h3>
+  <p>Which session key is stuck to which backend — worth showing next to the KV
+    strip because a bound session’s prompt is already in that backend’s cache,
+    and moving it elsewhere costs a full re-evaluation.</p>
+  <dl>
+    <dt>session</dt><dd>first 8 characters of the session key.</dd>
+    <dt>backend</dt><dd>the backend it is bound to — where its KV is warm.</dd>
+    <dt>depth</dt><dd>how many entries deep the binding table is for this
+      session; a number that only grows if a session keeps coming back.</dd>
+    <dt>seen</dt><dd>time since a request carrying this session key was seen. A
+      binding nobody has used for a while is what the eviction policy eventually
+      drops.</dd>
+  </dl>
+</template>
+
+<template id="help-meta">
+  <h3>server</h3>
+  <p>What this llmp was started with and how the page gets its data. The two
+    cadences matter for reading everything else: the tick cadence is how often
+    these numbers refresh, the KV cadence is how old the KV strips can
+    legitimately be.</p>
+  <dl>
+    <dt>schema</dt><dd>the version of this document’s shape. A reader that only
+      depends on fields it knows survives an additive change, which is all llmp
+      makes.</dd>
+    <dt>listen</dt><dd>the address and port this llmp serves — the page,
+      <code>/stats</code> and the OpenAI endpoints are the same listener,
+      separated by path and credential.</dd>
+    <dt>uptime</dt><dd>how long this llmp has been running: the window every
+      <i>since start</i> figure covers.</dd>
+    <dt>tune</dt><dd>the tuning profile in effect (queue limits, admission,
+      timeouts). The observe-only perf model learns from this fleet’s own
+      traffic to place requests.</dd>
+    <dt>dashboard</dt><dd>whether this llmp serves this page and the stream at
+      all — off is <code>--no-ui</code>, and the JSON endpoints keep working
+      either way.</dd>
+    <dt>kv polling</dt><dd>how often llmp asks every backend
+      <code>GET /slots</code> for the KV strips. A strip is at most this old
+      when the backend answers; a strip older than twice this is the panel
+      saying it is on its last good read.</dd>
+    <dt>events</dt><dd>the event cursor this page has applied — the number a
+      reconnect sends back as <code>Last-Event-ID</code> so the stream resumes
+      instead of replaying.</dd>
+    <dt>capabilities</dt><dd>the <i>mutations</i> this build accepts, and the
+      reason the list is published: read-only in v0.3, so there is nothing for
+      an admin UI to be cautious about — a future page reads this list instead
+      of guessing what it may post.</dd>
+    <dt>perf</dt><dd>the tuning model’s own observations (per-concurrency decode
+      speed, prefill speed, cache ratio) — observe-only: it feeds placement
+      decisions, and nothing here is a control.</dd>
+  </dl>
+</template>
+
+<template id="help-about">
+  <h3>this dashboard</h3>
+  <dl>
+    <dt>data</dt><dd>one <code>GET /stats</code> snapshot, then a
+      <code>GET /stats/stream</code> (SSE) tick per <code>--ui-interval</code>;
+      it falls back to polling if the stream drops. Every timestamp is llmp’s
+      own clock, so ages stay right even if this browser’s does not. This page
+      and its two assets come out of the llmp binary at build time — no
+      third-party script, no cookies, nothing leaves this origin, and the read
+      token in the page cannot ask a backend anything at all.</dd>
+    <dt>what to trust</dt><dd>the <i>since start</i> ledger counts completed
+      requests and is exact (within what the backends report); the rates are
+      llmp’s measurement of what it relayed, over a window; the KV strips are a
+      poll of what a backend said about itself at some point in the last few
+      seconds. Every panel’s ? says what each of its numbers is a count
+      of.</dd>
+    <dt>keys</dt><dd><code>p</code> pause (the numbers stop, the stream keeps
+      running) · <code>g</code> graphs · <code>e</code> clear events ·
+      <code>1–4</code> graph window · <code>?</code> this text ·
+      <code>esc</code> close this.</dd>
+  </dl>
+</template>
+
+<!-- One dialog for all of them, built once from this markup and reused:
+     opening a help doc clones a template into #help-body, closing empties it.
+     role=dialog + aria-modal: the page behind is not reachable while a doc is
+     up, and that is what this is. -->
+<div id="help-modal" role="dialog" aria-modal="true" aria-label="help" hidden>
+  <div id="help-dialog">
+    <button id="help-close" aria-label="close help">×</button>
+    <div id="help-body"></div>
+  </div>
+</div>
+
+<script src="/ui/app.js"></script>
+</body>
+</html>

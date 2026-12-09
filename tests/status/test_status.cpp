@@ -101,10 +101,11 @@ std::string norm_ts(const std::string& in) {
 }
 
 // Normalize platform-varying steady-clock epoch values (t_start/t_head/
-// t_first_token/t_end/down_since/last_seen) in stats JSON to TIME.
+// t_first_token/t_end/down_since/last_seen/t/t_last) in stats JSON to TIME.
 std::string norm_times(std::string s) {
   static const char* keys[] = {"\"t_start\":", "\"t_head\":", "\"t_first_token\":",
-                               "\"t_end\":", "\"down_since\":", "\"last_seen\":"};
+                               "\"t_end\":", "\"down_since\":", "\"last_seen\":",
+                               "\"t\":", "\"t_last\":"};
   for (const char* k : keys) {
     size_t pos = 0;
     const std::string key{k};
@@ -586,6 +587,34 @@ TEST(test_jsonl_schema) {
   CHECK_EQ(v2.at("code").as_string(), std::string("x"));
 }
 
+// The five load windows are the only values in this document whose number
+// depends on WHEN the events arrived: emit() stamps arrivals with util::now()
+// (the frozen event signature carries no time), so every event here lands a few
+// microseconds from its neighbour and each window reads Σtokens·e^-ε/tau/tau for
+// an ε the scheduler owns. Pinning that byte-exact would pin this machine's
+// thread scheduling. What IS pinned is that they are present, in place, in order
+// and numeric; what they MEAN — a steady fleet reading true, silence decaying
+// with no timer, a peak counted in whole seconds, the fleet equal to the sum of
+// its backends — is pinned to the last digit against instants a test writes
+// down, in test_status_load.cpp.
+std::string norm_rates(std::string s) {
+  static const char* keys[] = {"\"tps_smooth\":", "\"tps_15s\":", "\"tps_1m\":",
+                               "\"tps_5m\":",
+                               "\"tps_15m\":", "\"tps_peak\":"};
+  for (const char* k : keys) {
+    const std::string key{k};
+    size_t pos = 0;
+    while ((pos = s.find(key, pos)) != std::string::npos) {
+      size_t v = pos + key.size();
+      size_t e = v;
+      while (e < s.size() && s[e] != ',' && s[e] != '}' && s[e] != ']') ++e;
+      s.replace(v, e - v, "RATE");
+      pos = v + 4;
+    }
+  }
+  return s;
+}
+
 // ---------------------------------------------------------------------------
 // /stats pinned field list (llmp-spec §5.3, shared golden across llmp
 // variants — doctrine #6 "pinned lists, not prose"). Byte-exact after
@@ -604,6 +633,16 @@ TEST(test_render_stats) {
     j.warm_holder = "pA1b2C3dX";
     j.erase_count = 7;
     j.oldest_lease_age_s = 0.0;
+    // KV detail on ONE backend, off on the other: the golden then pins both the
+    // row shape and the explanation-only shape, and the -1 sentinel that means
+    // "the backend did not report n_cache" (a full cache and an unreported one
+    // must not render the same).
+    j.slots_state = "ok";
+    j.slots_age_s = 0.4;
+    j.slots_detail.push_back(StatusModel::SlotSnap{
+        0, "processing", 4096, 512, 900, 128, true, false});
+    j.slots_detail.push_back(
+        StatusModel::SlotSnap{1, "idle", 4096, 0, -1, 0, false, false});
     s.backends.push_back(j);
     StatusModel::BackendSnap t{};
     t.name = "taddy-2";
@@ -621,49 +660,172 @@ TEST(test_render_stats) {
   m.emit(EvRequestProgress{"pA1b2C3dX", "jaguar", 40});
   m.emit(done_ev("pA1b2C3dX", "jaguar", 200, Duration{500}, Duration{4000}, 80, 25.0));
   m.emit(EvSessionBound{"s1short", "jaguar", "prefix"});
+  // A request still in flight at snapshot time: the live row is the dashboard's
+  // core panel, so the golden must carry one (and it keeps `t_last` exercised).
+  m.emit(start_ev("pFeedBeef9", "jaguar", 512));
+  m.emit(EvRequestProgress{"pFeedBeef9", "jaguar", 12});
 
   const auto snap = m.snapshot(util::now());
-  const std::string body = norm_times(json::dump(render_stats(snap)));
+  status::StatsRequest req;  // the renderer reads no clock (00-infra §1.1), so
+  req.now = util::TimePoint{Duration{1234567}};  // the envelope is pinnable
+  req.wall_now = 1700000000.25;
+  req.meta.version = "9.9.9";
+  req.meta.build = "Debug";
+  req.meta.listen = "127.0.0.1:8108";
+  req.meta.tune = "observe";
+  req.meta.started = util::TimePoint{Duration{234567}};  // uptime 1000s
+  req.meta.ui = true;
+  req.meta.ui_slots = false;
+  req.meta.ui_interval_s = 1.0;
+  req.meta.ui_slots_interval_s = 2.0;
+  req.events = m.events_since(0);  // the whole delivery ring, as ?since=0 asks
+  const std::string body =
+        norm_rates(norm_times(json::dump(render_stats(snap, req))));
   const std::string want =
-      "{\"backends\":["
-      "{\"name\":\"jaguar\",\"url\":\"http://127.0.0.1:18001\",\"slots\":2,"
+      "{\"schema\":1,\"t\":TIME,\"wall_t\":1700000000.25,\"meta\":{\"version\":\"9.9.9\","
+      "\"build\":\"Debug\",\"listen\":\"127.0.0.1:8108\",\"tune\":\"observe\","
+      "\"uptime_s\":1000,\"ui\":true,\"ui_slots\":false,\"ui_interval_s\":1,"
+      "\"ui_slots_interval_s\":2,\"cost\":{\"usd_per_m_prompt\":1.5,"
+      "\"usd_per_m_completion\":5,\"usd_per_m_cache_read\":0.15,"
+      "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, "
+      "$0.15/M cache read, $5.00/M completion)\"}},"
+      "\"backends\":[{\"name\":\"jaguar\",\"url\":\"http://127.0.0.1:18001\",\"slots\":2,"
       "\"active\":0,\"queued\":1,\"healthy\":true,\"warm_holder\":\"pA1b2C3dX\","
-      "\"last_error\":\"\",\"down_since\":0,\"tps_now\":0,"
-      "\"tok_per_s_ewma\":25,\"erase_count\":7,\"oldest_lease_age_s\":0},"
-      "{\"name\":\"taddy-2\",\"url\":\"http://127.0.0.1:18002\",\"slots\":1,"
-      "\"active\":0,\"queued\":0,\"healthy\":false,\"warm_holder\":\"\","
-      "\"last_error\":\"connect refused\",\"down_since\":TIME,\"tps_now\":0,"
-      "\"tok_per_s_ewma\":0,\"erase_count\":0,\"oldest_lease_age_s\":0}],"
-      "\"bindings\":1,\"queue_depth\":3,\"requests_in_flight\":0,"
-      "\"clients_active\":4,\"queued_oldest_age_s\":2.5,"
-      "\"bindings_view\":[{\"session\":\"s1short\",\"backend\":\"jaguar\","
-      "\"depth\":1,\"last_seen\":TIME}],"
+      "\"last_error\":\"\",\"down_since\":0,\"tps_now\":0,\"tok_per_s_ewma\":25,"
+      "\"tps_smooth\":RATE,\"tps_15s\":RATE,\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,"
+      "\"tps_peak\":RATE,\"erase_count\":7,\"oldest_lease_age_s\":0,"
+      "\"slots_state\":\"ok\",\"slots_age_s\":0.4,\"slots_note\":\"\","
+      "\"slots_detail\":[{\"id\":0,\"state\":\"processing\",\"n_ctx\":4096,\"n_prompt\":512,"
+      "\"n_cache\":900,\"n_predict\":128,\"cache_prompt\":true},{\"id\":1,"
+      "\"state\":\"idle\",\"n_ctx\":4096,\"n_prompt\":0,\"n_cache\":-1,\"n_predict\":0,"
+      "\"cache_prompt\":false}],\"totals\":{\"requests\":1,\"requests_timed\":0,"
+      "\"tokens_in\":0,\"tokens_out\":80,\"tokens_cached\":0,\"cache_hit\":-1,"
+      "\"head_avg_s\":0.5,\"usd_priced\":0.0004,\"peak_active\":1}},{\"name\":\"taddy-2\","
+      "\"url\":\"http://127.0.0.1:18002\",\"slots\":1,\"active\":0,\"queued\":0,"
+      "\"healthy\":false,\"warm_holder\":\"\",\"last_error\":\"connect refused\","
+      "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
+      "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
+      "\"erase_count\":0,\"oldest_lease_age_s\":0,\"slots_state\":\"off\","
+      "\"slots_age_s\":-1,\"slots_note\":\"\",\"totals\":{\"requests\":0,"
+      "\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,\"tokens_cached\":0,"
+      "\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_priced\":0,\"peak_active\":0}}],"
+      "\"bindings\":1,\"queue_depth\":3,\"requests_in_flight\":1,\"clients_active\":4,"
+      "\"queued_oldest_age_s\":2.5,\"fleet\":{\"tps_now\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
+      "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
+      "\"totals\":{\"requests\":1,\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":80,"
+      "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":0.5,\"usd_priced\":0.0004,"
+      "\"peak_active\":1}},\"live\":[{\"session\":\"pFeedBeef9\",\"backend\":\"jaguar\","
+      "\"kind\":\"chat\",\"stream\":true,\"t_start\":TIME,\"t_last\":TIME,\"tokens\":12,"
+      "\"req_bytes\":512,\"est_tps\":0}],\"bindings_view\":[{\"session\":\"s1short\","
+      "\"backend\":\"jaguar\",\"depth\":1,\"last_seen\":TIME}],"
       "\"recent\":[{\"t_start\":TIME,\"t_head\":TIME,\"t_first_token\":TIME,"
-      "\"t_end\":TIME,\"session\":\"pA1b2C3d\",\"backend\":\"jaguar\","
-      "\"req_bytes\":2048,\"resp_bytes\":0,\"sse_events\":80,\"status\":200,"
-      "\"client_aborted\":false,\"upstream_failed\":false,\"retried\":false,"
-      "\"tps\":25}]}";
+      "\"t_end\":TIME,\"session\":\"pA1b2C3d\",\"backend\":\"jaguar\",\"req_bytes\":2048,"
+      "\"resp_bytes\":0,\"sse_events\":80,\"status\":200,\"client_aborted\":false,"
+      "\"upstream_failed\":false,\"retried\":false,\"tps\":25}],\"events\":[{\"seq\":1,"
+      "\"t\":TIME,\"ev\":\"backend\",\"name\":\"jaguar\",\"healthy\":true,\"detail\":\"\"},"
+      "{\"seq\":2,\"t\":TIME,\"ev\":\"backend\",\"name\":\"taddy-2\",\"healthy\":false,"
+      "\"detail\":\"connect refused\"},{\"seq\":3,\"t\":TIME,\"ev\":\"start\","
+      "\"session\":\"pA1b2C3dX\",\"backend\":\"jaguar\",\"kind\":\"chat\",\"stream\":true,"
+      "\"req_bytes\":2048},{\"seq\":4,\"t\":TIME,\"ev\":\"progress\","
+      "\"session\":\"pA1b2C3dX\",\"backend\":\"jaguar\",\"tokens\":40},{\"seq\":5,\"t\":TIME,"
+      "\"ev\":\"done\",\"session\":\"pA1b2C3dX\",\"backend\":\"jaguar\",\"status\":200,"
+      "\"ttft_ms\":500,\"dur_ms\":4000,\"tokens\":80,\"tps\":25,\"client_aborted\":false,"
+      "\"upstream_failed\":false,\"retried\":false,\"prompt_n\":-1,\"prompt_ms\":-1,"
+      "\"cache_n\":-1,\"k_admit\":0,\"k_end\":0},{\"seq\":6,\"t\":TIME,\"ev\":\"bind\","
+      "\"session\":\"s1short\",\"backend\":\"jaguar\",\"reason\":\"prefix\"},{\"seq\":7,"
+      "\"t\":TIME,\"ev\":\"start\",\"session\":\"pFeedBeef9\",\"backend\":\"jaguar\","
+      "\"kind\":\"chat\",\"stream\":true,\"req_bytes\":512},{\"seq\":8,\"t\":TIME,"
+      "\"ev\":\"progress\",\"session\":\"pFeedBeef9\",\"backend\":\"jaguar\",\"tokens\":12}],"
+      "\"capabilities\":[]}";
   if (body != want) std::printf("  stats got: %s\n", body.c_str());
   CHECK_EQ(body, want);  // exact §5.3 field list: all present, no extras,
                          // stable order
 
-  {  // empty snapshot — fully byte-exact golden (no clock-derived fields)
+  {  // empty snapshot — fully byte-exact golden, envelope included: the
+     // renderer reads no clock, so with a default StatsRequest every value in
+     // the document is a constant.
     StatusModel e;
     const auto es = e.snapshot(util::now());
-    const std::string empty = json::dump(render_stats(es));
+    const std::string empty = json::dump(render_stats(es, status::StatsRequest{}));
     CHECK_EQ(empty,
-             std::string("{\"backends\":[],\"bindings\":0,\"queue_depth\":0,"
-                         "\"requests_in_flight\":0,\"clients_active\":0,"
-                         "\"queued_oldest_age_s\":0,\"bindings_view\":[],"
-                         "\"recent\":[]}"));
+             std::string("{\"schema\":1,\"t\":0,\"wall_t\":0,\"meta\":{\"version\":\"\",\"build\":\"\",\"listen\":\"\","
+                         "\"tune\":\"\",\"uptime_s\":0,\"ui\":false,\"ui_slots\":false,\"ui_interval_s\":0,"
+                         "\"ui_slots_interval_s\":0,\"cost\":{\"usd_per_m_prompt\":1.5,"
+                         "\"usd_per_m_completion\":5,\"usd_per_m_cache_read\":0.15,"
+                         "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, "
+                         "$0.15/M cache read, $5.00/M completion)\"}},"
+                         "\"backends\":[],\"bindings\":0,\"queue_depth\":0,\"requests_in_flight\":0,"
+                         "\"clients_active\":0,\"queued_oldest_age_s\":0,\"fleet\":{\"tps_now\":0,"
+                         "\"tps_smooth\":0,\"tps_15s\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,\"tps_peak\":0,"
+                         "\"totals\":{\"requests\":0,\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,"
+                         "\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_priced\":0,"
+                         "\"peak_active\":0}},\"live\":[],\"bindings_view\":[],\"recent\":[],\"events\":[],"
+                         "\"capabilities\":[]}"));
+  }
+
+  {  // ?view=core: the volatile subset only. Byte-exact on an empty model (so
+     // the omitted sections are proved, not merely unasserted)…
+    StatusModel e;
+    const std::string core_empty =
+        json::dump(render_stats(e.snapshot(util::now()), [] {
+          status::StatsRequest r;
+          r.full = false;
+          return r;
+        }()));
+    CHECK_EQ(core_empty,
+             std::string("{\"schema\":1,\"t\":0,\"wall_t\":0,\"backends\":[],\"bindings\":0,\"queue_depth\":0,"
+                         "\"requests_in_flight\":0,\"clients_active\":0,\"queued_oldest_age_s\":0,"
+                         "\"fleet\":{\"tps_now\":0,\"tps_smooth\":0,\"tps_15s\":0,\"tps_1m\":0,\"tps_5m\":0,\"tps_15m\":0,"
+                         "\"tps_peak\":0,\"totals\":{\"requests\":0,\"requests_timed\":0,\"tokens_in\":0,"
+                         "\"tokens_out\":0,\"tokens_cached\":0,\"cache_hit\":-1,\"head_avg_s\":-1,"
+                         "\"usd_priced\":0,\"peak_active\":0}},\"live\":[],\"capabilities\":[]}"));
+    // …and on a busy one, the same omissions with the volatile sections present.
+    status::StatsRequest core;
+    core.full = false;
+    core.meta.version = "9.9.9";  // meta is full-view only
+    core.events = m.events_since(0);
+    const json::Value cv = parse_json_str(json::dump(render_stats(snap, core)));
+    CHECK_FALSE(cv.has("meta") || cv.has("bindings_view") || cv.has("recent") ||
+                cv.has("events"));
+    CHECK_TRUE(cv.has("backends") && cv.has("live") && cv.has("capabilities"));
+    CHECK_TRUE(cv.at("live").size() == 1);
+    CHECK_TRUE(cv.at("requests_in_flight").as_int() == 1);
   }
 
   {  // belt & braces: every pinned §5.3 name parses out of the body
-    const json::Value v = parse_json_str(json::dump(render_stats(snap)));
+    const json::Value v = parse_json_str(json::dump(render_stats(snap, req)));
+    CHECK_TRUE(v.has("schema") && v.has("t") && v.has("wall_t") && v.has("meta"));
     CHECK_TRUE(v.has("backends") && v.has("bindings") && v.has("queue_depth"));
     CHECK_TRUE(v.has("requests_in_flight") && v.has("clients_active"));
     CHECK_TRUE(v.has("queued_oldest_age_s") && v.has("bindings_view"));
-    CHECK_TRUE(v.has("recent"));
+    CHECK_TRUE(v.has("recent") && v.has("live") && v.has("events"));
+    CHECK_TRUE(v.has("capabilities"));
+    // The v0.3 aggregate stats (§5.3): the load windows and the ledger, at the
+    // root AND on every backend, both above the ?view=core cut so a tick frame
+    // carries them (asserted below). And the document says WHICH rate made
+    // usd_priced, so the figure is checkable by whoever reads it.
+    CHECK_TRUE(v.has("fleet") && v.at("fleet").has("totals"));
+    CHECK_TRUE(v.at("meta").has("cost"));
+    {
+      const json::Value f = v.at("fleet");
+      CHECK_TRUE(f.at("tps_now").is_number() && f.at("tps_1m").is_number() &&
+                 f.at("tps_15m").is_number() && f.at("tps_peak").is_number());
+      CHECK_TRUE(f.at("totals").at("requests").is_int());
+      CHECK_TRUE(f.at("totals").at("requests").as_int() == 1);
+      CHECK_TRUE(f.at("totals").at("tokens_out").as_int() == 80);
+      CHECK_TRUE(v.at("meta").at("cost").at("usd_per_m_completion").as_double() == 5.0);
+    }
+    CHECK_TRUE(v.at("schema").is_int() && v.at("schema").as_int() == 1);
+    // The envelope pins are asserted here (norm_times folded "t" into TIME):
+    // ages are computed as t - stamp, so a wrong base silently ages everything.
+    CHECK_TRUE(v.at("t").as_double() > 1234.5 && v.at("t").as_double() < 1234.6);
+    CHECK_TRUE(v.at("wall_t").as_double() > 1700000000.2);
+    const json::Value meta = v.at("meta");
+    CHECK_EQ(std::string(meta.at("version").as_string()), "9.9.9");
+    CHECK_EQ(std::string(meta.at("tune").as_string()), "observe");
+    CHECK_TRUE(meta.at("uptime_s").as_double() == 1000.0);
+    CHECK_TRUE(meta.at("ui").as_bool());
+    CHECK_FALSE(meta.at("ui_slots").as_bool());
     CHECK_TRUE(v.at("backends").size() == 2);
     const json::Value b = v.at("backends").at(static_cast<size_t>(0));
     CHECK_TRUE(b.has("name") && b.has("url") && b.has("slots") && b.has("active"));
@@ -674,6 +836,48 @@ TEST(test_render_stats) {
     CHECK_TRUE(v.has("queued_oldest_age_s")); // pinned present
     CHECK_TRUE(b.at("healthy").is_bool());
     CHECK_TRUE(b.at("tps_now").is_number() && b.at("erase_count").is_int());
+    CHECK_TRUE(b.has("totals") && b.at("totals").at("tokens_out").as_int() == 80);
+    CHECK_TRUE(b.at("totals").at("requests_timed").as_int() == 0);
+    CHECK_TRUE(b.at("totals").at("cache_hit").as_double() == -1.0);  // no timings
+    CHECK_TRUE(b.at("totals").at("head_avg_s").as_double() == 0.5);
+    CHECK_TRUE(v.at("capabilities").size() == 0);  // monitor-only in v0.3
+
+    // The live row, and the event ring with its delivery cursor.
+    REQUIRE(v.at("live").size() == 1);
+    const json::Value lr = v.at("live").at(static_cast<size_t>(0));
+    CHECK_EQ(std::string(lr.at("session").as_string()), "pFeedBeef9");  // FULL id (§3)
+    CHECK_EQ(std::string(lr.at("backend").as_string()), "jaguar");
+    CHECK_EQ(std::string(lr.at("kind").as_string()), "chat");
+    CHECK_TRUE(lr.at("stream").as_bool());
+    CHECK_TRUE(lr.at("tokens").as_int() == 12);
+    CHECK_TRUE(lr.at("req_bytes").as_int() == 512);
+    CHECK_TRUE(lr.has("t_start") && lr.has("t_last") && lr.has("est_tps"));
+    CHECK_TRUE(v.at("events").size() == 8);
+    CHECK_TRUE(v.at("events").at(static_cast<size_t>(0)).at("seq").as_int() == 1);
+    CHECK_EQ(std::string(v.at("events").at(static_cast<size_t>(0)).at("ev").as_string()), "backend");
+    CHECK_EQ(std::string(v.at("events").at(static_cast<size_t>(7)).at("ev").as_string()), "progress");
+  }
+
+  {  // render_event: the /stats events[] entry IS the JSONL record shape plus
+     // seq/t — one field mapping serving both contracts (status.md §3/§5.3).
+    const json::Value e =
+        render_event(42, util::TimePoint{Duration{5000}},
+                     EvAlert{"all_backends_down", util::LogLevel::Warn, "0 of 2 up"});
+    CHECK_EQ(json::dump(e),
+             std::string("{\"seq\":42,\"t\":5,\"ev\":\"alert\",\"code\":"
+                         "\"all_backends_down\",\"severity\":\"warn\",\"detail\":"
+                         "\"0 of 2 up\"}"));
+  }
+
+  {  // the event cursor is honoured by the caller, not the renderer: since=0
+     // hands the whole ring, since=<newest> hands nothing back.
+    const auto all = m.events_since(0);
+    CHECK_TRUE(all.size() == 8u);
+    CHECK_TRUE(all.back().seq == 8u);
+    CHECK_TRUE(m.events_since(8).empty());
+    CHECK_TRUE(m.events_since(6).size() == 2u);
+    CHECK_TRUE(m.events_since(99).empty());  // a cursor ahead of the ring is not
+                                             // an error: the reader re-baselines
   }
 }
 

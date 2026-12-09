@@ -51,6 +51,9 @@ void HealthPoller::tick(util::TimePoint now) {
                           now);
       }
     }
+    // KV polling is its own concern: turning health probes off must not turn the
+    // slot panel off too (trust mode is a legitimate way to run a fleet).
+    if (slots_polling()) poll_slots(now, router_.snapshot(now));
     return;
   }
 
@@ -139,6 +142,88 @@ void HealthPoller::tick(util::TimePoint now) {
     } else {
       overrun_latched_ = false;
     }
+  }
+
+  // KV slot detail runs LAST and is measured OUTSIDE the latch above: it has its
+  // own, faster cadence, and a slow /slots must not be able to announce that a
+  // health probe is wedged when none is. It reads a FRESH snapshot rather than
+  // `snap`, so a backend this tick just probed up is polled now instead of one
+  // cadence from now.
+  if (slots_polling()) poll_slots(now, router_.snapshot(now));
+}
+
+void HealthPoller::poll_slots(util::TimePoint now,
+                              const std::vector<core::Router::BackendStats>& probed) {
+  // `probed` is the Router snapshot taken AFTER this tick's health work, not the
+  // one that scheduled it: "is this backend worth a /slots read" is a question
+  // about now. Reading the old snapshot would mean a backend that just came back
+  // shows a KV panel one cadence late, and one that just went down gets polled
+  // once more than it should.
+  for (size_t i = 0; i < adapters_.size(); ++i) {
+    Adapter* a = adapters_[i];
+    if (!a) continue;
+    PerBackend& st = state_[i];
+    if (st.slots_unsupported) continue;  // 501 once is enough, forever
+    if (now < st.next_slots_due) continue;
+
+    // A down backend has nothing worth reading and its /slots can only fail
+    // (costing a probe_timeout of this thread's serial budget for information
+    // the panel would then have to explain away). The schedule is DEFERRED, not
+    // consumed: the interval starts when we next look, and the last good read
+    // stays cached so its age grows — which is the truth — while the panel
+    // hides it.
+    if (i >= probed.size() || !probed[i].healthy) {
+      st.next_slots_due = now + opts_.ui_slots_interval;
+      continue;
+    }
+    st.next_slots_due = now + opts_.ui_slots_interval;
+
+    const std::string name = i < opts_.backends.size() ? opts_.backends[i].name
+                                                       : std::string();
+    std::vector<SlotInfo> rows;
+    std::string err;
+    SlotsCache::Entry e;
+    e.at = now;
+    switch (a->read_slots(rows, err)) {
+      case Adapter::SlotsRead::Ok: {
+        e.state = SlotsCache::State::Ok;
+        e.rows.reserve(rows.size());
+        for (const SlotInfo& s : rows) {
+          SlotsCache::Slot out;
+          out.id = s.id;
+          out.state = s.state;
+          out.n_ctx = s.n_ctx;
+          out.n_prompt = s.n_prompt;
+          out.n_cache = s.n_cache;
+          out.n_predict = s.n_predict;
+          out.cache_prompt = s.cache_prompt;
+          out.prefill_only = s.prefill_only;
+          e.rows.push_back(std::move(out));
+        }
+        break;
+      }
+      case Adapter::SlotsRead::Unsupported:
+        // Not an error state: llama-server built without slot reporting (or
+        // older than the endpoint). Latch it so the panel stops waiting, and
+        // say why in the one place an operator will look.
+        st.slots_unsupported = true;
+        e.state = SlotsCache::State::Unsupported;
+        e.note = err.empty() ? "backend has no /slots endpoint" : err;
+        break;
+      case Adapter::SlotsRead::Failed:
+        // Keep the rows a previous poll produced: a panel that blanks out on a
+        // single timeout looks like the cache was flushed. The state says it is
+        // stale, the note says what failed.
+        e.state = SlotsCache::State::Unavailable;
+        e.note = err;
+        if (const SlotsCache::Entry prev = slots_->get(name);
+            prev.state == SlotsCache::State::Ok) {
+          e.rows = prev.rows;
+          e.at = prev.at;
+        }
+        break;
+    }
+    slots_->put(name, std::move(e));
   }
 }
 

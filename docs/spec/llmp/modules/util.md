@@ -15,6 +15,13 @@ bool     is_indefinite(Duration);
 TimePoint now();                          // the only clock read; everywhere else time
                                           // is injected (testability)
 std::string wall_clock_iso8601();         // for logs/stats output
+double wall_clock_epoch_seconds();        // Unix epoch, fractional. The ONLY way a
+                                          // wire format gets a wall clock:
+                                          // TimePoint is steady_clock (uptime
+                                          // relative), so /stats timestamps are
+                                          // meaningless to a reader that is not
+                                          // this process until this accompanies
+                                          // them (llmp-spec §5.3 `t` + `wall_t`)
 ```
 
 ### log.hpp
@@ -41,6 +48,29 @@ bool parse_duration(std::string_view, Duration& out); // "120", "0.2", "1.5s",
                                          // "5m", "inf"; decimals in every form;
                                          // negative rejected except inf sentinel
 bool parse_size   (std::string_view, uint64_t& out);  // "64M", "1024"
+// Credential compare: no early exit on a differing byte, so a wrong value's
+// shared-prefix length is not recoverable by timing (the size check is an
+// accepted leak — length is not secret). Shared by EVERY gate that compares a
+// presented secret: the API key set and the dashboard token, so the two cannot
+// disagree about what "equal" means. See llmp-spec §2 (credentials are a
+// convenience gate, not a boundary) — this closes the cheap oracle only.
+bool constant_time_equal(std::string_view a, std::string_view b);
+```
+
+### random.hpp
+```cpp
+// CSPRNG-seeded bytes as lowercase hex (nbytes -> 2n chars). Sources in order:
+// arc4random_buf (Apple/BSD), getrandom (Linux), /dev/urandom — each a kernel
+// source that is seeded before it answers; never std::random_device (its quality
+// is implementation-defined and it may throw).
+//
+// Deliberately the SINGLE random source in the tree, and only for
+// non-deterministic runtime identity (the minted dashboard token). Determinism is
+// a contract everywhere else (llmp-spec §5: no wall clock, no entropy in
+// routing/affinity decisions), so nothing in `core` may reach for this.
+// "" means every source failed — a fatal configuration error, never a reason to
+// fall back to something guessable.
+std::string random_hex(std::size_t nbytes);
 ```
 
 ### hash.hpp (templated header-only)

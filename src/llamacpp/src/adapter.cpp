@@ -147,10 +147,41 @@ Adapter::SlotsRead Adapter::read_slots(std::vector<SlotInfo>* out,
   for (const json::Value& e : arr->elems()) {
     if (!e.is_object()) continue;  // garbage elements ignored
     SlotInfo s;
-    s.id = e.at("id").as_int();
-    s.state = std::string(e.at("state").as_string());
+    // `id` is a number in every build seen so far. llama.cpp groups slots when
+    // it runs --parallel > 1, where the field becomes an array of the grouped
+    // ids; the group is still one column, so its first id names it (an array
+    // read as a number would silently number every column #0).
+    const json::Value& idv = e.at("id");
+    s.id = (idv.is_array() && !idv.elems().empty()) ? idv.elems().front().as_int()
+                                                    : idv.as_int();
+    // Two vocabularies answer GET /slots. The modern one: state="idle"|
+    // "processing" alongside n_prompt/n_cache/n_predict/cache_prompt. The older
+    // one, seen live on builds whose /slots is rewritten by a wrapper, answers
+    // is_processing alongside n_prompt_tokens and carries NO cache counter at
+    // all. Read whichever is present and never answer for the one that is not —
+    // an absent n_cache stays -1, so the panel draws an unknown bar rather than
+    // an empty cache, and the page says which counter a bar came from.
+    // The two vocabularies also SEE different phases, measured live: modern
+    // `state` stays "processing" through decoding, while `is_processing`
+    // answers true only while the slot is PROMPT-PROCESSING — a live Strata
+    // fleet held it true for the whole 16 s prefill of a 90k-token prompt and
+    // false for an entire 500-token decode. Translating it to
+    // processing|idle therefore invents an "idle" for every decoding slot;
+    // `prefill_only` carries that gap onward so the page can say "sees prefill
+    // only" instead of letting "idle" testify for a busy box.
+    if (e.has("state")) {
+      s.state = std::string(e.at("state").as_string());
+    } else if (e.has("is_processing")) {
+      s.state = e.at("is_processing").as_bool(false) ? "processing" : "idle";
+      s.prefill_only = true;
+    }
     s.n_ctx = e.at("n_ctx").as_int();
-    s.n_prompt = e.at("n_prompt").as_int();
+    // n_prompt follows the n_cache rule (§3): absent is UNKNOWN (-1), not zero.
+    // A slot whose backend reports `n_prompt_tokens: 0` is empty; a slot that
+    // reported nothing is not, and the panel must not print "0 tok" for it.
+    s.n_prompt = e.has("n_prompt") ? e.at("n_prompt").as_int()
+               : e.has("n_prompt_tokens") ? e.at("n_prompt_tokens").as_int()
+                                          : -1;
     // §3: n_cache absent → -1 (unknown). An unknown-cache idle slot still
     // gets erased — safe: a new session never expects cached content.
     s.n_cache = e.has("n_cache") ? e.at("n_cache").as_int() : -1;
@@ -169,9 +200,25 @@ std::optional<std::vector<SlotInfo>> Adapter::get_slots(std::string& err) {
   return out;
 }
 
+Adapter::SlotsRead Adapter::read_slots(std::vector<SlotInfo>& out,
+                                       std::string& err) {
+  // A 501 is permanent for this backend, so stop paying a probe for it (§3): the
+  // KV panel keeps saying "unsupported" from the recorded state, and a poller
+  // that re-asked every 2 s would be polling a backend that has already told us
+  // the answer.
+  if (slots_unsupported()) {
+    err = "slots endpoint disabled (HTTP 501)";
+    return SlotsRead::Unsupported;
+  }
+  int status = 0;
+  const SlotsRead rc = read_slots(&out, &status, err);
+  if (rc == SlotsRead::Unsupported) note_slots_unsupported();
+  return rc;
+}
+
 int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
   err.clear();
-  if (slots_unsupported_) return 0;  // 501 seen already: stop attempting (§3)
+  if (slots_unsupported()) return 0;  // 501 seen already: stop attempting (§3)
   if (has_erase_attempt_ && now - last_erase_attempt_ < kEraseDebounce) {
     return 0;  // debounced per backend, ≤ once per tick_interval (§3)
   }
@@ -182,7 +229,7 @@ int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
   int status = 0;
   switch (read_slots(&slots, &status, err)) {
     case SlotsRead::Unsupported:
-      slots_unsupported_ = true;
+      note_slots_unsupported();
       if (sink_) {
         sink_->emit(status::EvAlert{
             "slots_unsupported", util::LogLevel::Warn,

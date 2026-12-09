@@ -1,0 +1,348 @@
+/* llmp dashboard — htop/nvtop in the browser: dark, monospace, dense, no
+   framework. Embedded at build time (src/ui/*); served with CSP style-src
+   'self', which is why nothing here is inline.
+
+   Palette follows the terminal monitors it borrows from: a dim grid, one hue
+   per meaning, colour never the ONLY signal (health also prints text, bars
+   also print numbers) so the page stays readable colour-blind and in a
+   screenshot on a projector. */
+
+:root {
+  --bg: #10131a;
+  --bg-panel: #171b24;
+  --bg-raise: #1f2531;
+  --grid: #2a3140;
+  --fg: #d7dce6;
+  --fg-dim: #7d8798;
+  --fg-faint: #4c5566;
+  --ok: #4ec97f;
+  --busy: #4aa3ff;
+  --warn: #e8b23a;
+  --err: #ef5b5b;
+  --idle: #33507a;
+  --accent: #b48ef0;
+  --mono: ui-monospace, "SFMono-Regular", "Menlo", "DejaVu Sans Mono", monospace;
+  /* Prose in the help dialog is the one place the page writes sentences; a
+     proportional face is what sentences are measured in. The mono stack stays
+     everywhere the glyphs QUOTE the interface — labels, keys, flags. */
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+          Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f7f8fa; --bg-panel: #ffffff; --bg-raise: #eef1f6;
+    --grid: #d5dae3; --fg: #1b2130; --fg-dim: #5d6675; --fg-faint: #9aa3b2;
+    --ok: #167d4b; --busy: #1558b8; --warn: #8a6206; --err: #b02222;
+    --idle: #b6c4dc; --accent: #6234b8;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.45 var(--mono);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------------------------------------------------------------- header -- */
+#top {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: baseline;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--grid);
+}
+
+.brand { font-size: 17px; font-weight: 700; letter-spacing: 0.06em; }
+
+.identity { color: var(--fg-dim); }
+.identity b { color: var(--fg); font-weight: 500; }
+
+.totals { display: flex; gap: 16px; margin: 0; flex: 1 1 auto; flex-wrap: wrap; }
+.totals > div { display: flex; gap: 6px; align-items: baseline; }
+.totals dt { color: var(--fg-faint); font-size: 11px; text-transform: uppercase; }
+.totals dd { margin: 0; font-variant-numeric: tabular-nums; font-size: 15px; }
+.totals dd.hot { color: var(--warn); }
+
+.status { display: flex; gap: 12px; align-items: baseline; margin-left: auto; }
+.conn::before { content: "● "; }
+.conn.live { color: var(--ok); }
+.conn.stale { color: var(--warn); }
+.conn.down { color: var(--err); }
+.clock { color: var(--fg-faint); font-variant-numeric: tabular-nums; }
+
+/* ----------------------------------------------------------------- main -- */
+main { padding: 12px 14px 0; display: grid; gap: 12px; }
+
+.panel {
+  position: relative;   /* anchor for the corner ? */
+  background: var(--bg-panel);
+  border: 1px solid var(--grid);
+  border-radius: 4px;
+  padding: 8px 10px 10px;
+  min-width: 0;
+}
+
+.panel h2 {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  padding-right: 26px;   /* keep hints clear of the corner ? */
+}
+/* Panel help: one circled ? per panel, and the only cursor change on the page
+   — it marks a thing to CLICK, not a thing to explore. (The previous design put
+   cursor:help on every explorable element and made the page a field of question
+   marks; native tooltips then made you wait out the browser's delay to find out
+   you had learned half a sentence.) Anchored to the panel rather than the h2 so
+   a wrapping hint can never push it out of the corner; the h2 keeps a gutter so
+   long hints stop short of it. */
+.help-btn {
+  position: absolute; top: 7px; right: 8px; z-index: 2;
+  width: 19px; height: 19px; padding: 0;
+  border: 1px solid var(--grid); border-radius: 50%;
+  background: none; color: var(--fg-faint);
+  font: inherit; font-size: 12px; line-height: 17px; text-align: center;
+  cursor: pointer;
+}
+.help-btn:hover, .help-btn:focus-visible { color: var(--fg); border-color: var(--fg-dim); }
+/* the header is flex, not a .panel: the ? sits inline at the end of the status */
+#top .help-btn { position: static; align-self: center; flex: none; }
+.panel h2 .hint { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.hint { color: var(--fg-faint); font-size: 11px; }
+.hint b { color: var(--fg-dim); font-weight: 400; }
+
+/* -------------------------------------------------------------- backends -- */
+.backend { border-top: 1px solid var(--grid); padding: 7px 0; }
+.backend:first-child { border-top: 0; padding-top: 0; }
+
+.backend-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.backend-name { font-weight: 700; }
+.backend-url { color: var(--fg-faint); font-size: 11px; }
+.backend-state { padding: 0 5px; border-radius: 3px; font-size: 11px; }
+.backend-state.up { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.backend-state.down { color: var(--err); background: color-mix(in srgb, var(--err) 16%, transparent); }
+.backend-metrics { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-dim); }
+.backend-metrics b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
+.backend-err { color: var(--err); }
+
+/* One backend's since-start ledger: counts, not rates, so it is quieter than the
+   metrics above it — those change every second, this only changes when a request
+   finishes. */
+.ledger { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-faint);
+  font-size: 11px; margin-top: 4px; }
+.ledger b { color: var(--fg-dim); font-weight: 500; font-variant-numeric: tabular-nums; }
+
+.backend-body { display: flex; gap: 14px; align-items: flex-end; margin-top: 6px; }
+.slots { display: flex; gap: 2px; flex: 0 1 auto; }
+.slot {
+  width: 9px; height: 20px; border-radius: 1px;
+  background: var(--idle);
+}
+.slot.busy { background: var(--busy); }
+.slot.down { background: color-mix(in srgb, var(--err) 55%, var(--bg-raise)); }
+.spark { flex: 1 1 160px; height: 26px; min-width: 80px; display: block; }
+
+/* ------------------------------------------------------- KV slot detail -- */
+/* One column per KV slot, filled by how much context it HOLDS. A slot can be
+   idle and still carry a full session's cache, which is the whole reason this
+   strip exists next to the busy/idle bar above it. Columns are capped rather
+   than stretched: with -np 2 four cells should not span the page, and with
+   -np 32 they still read. */
+.kvbox { margin-top: 8px; }
+.kv-strip { display: flex; gap: 5px; align-items: flex-start; flex-wrap: wrap; }
+/* .kvslot, not .kv: the meta grid below already owns `.kv` (a dl of dt/dd), and
+   at equal specificity its `display: grid` was winning on the slot columns too,
+   so the strip's own box rules never applied. */
+.kvslot { flex: 0 1 74px; min-width: 44px; max-width: 96px; }
+.kv-head {
+  display: flex; gap: 4px; align-items: baseline;
+  font-size: 9px; line-height: 1.2; color: var(--fg-faint);
+  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden;
+}
+.kv-id { color: var(--fg-dim); }
+.kv-state.busy { color: var(--busy); }
+.kv-state.idle { color: var(--fg-faint); }
+.kv-state.paused, .kv-state.unknown { color: var(--warn); }
+.kv-bar {
+  position: relative; height: 18px; margin-top: 1px;
+  border-radius: 1px; overflow: hidden;
+  background: var(--bg-raise); border: 1px solid var(--grid);
+}
+.kv-ctx { position: absolute; inset: 0; background: color-mix(in srgb, var(--idle) 30%, transparent); }
+.kv-cache, .kv-prompt {
+  position: absolute; left: 0; top: 0; bottom: 0; min-width: 3px;
+}
+.kv-cache { background: var(--idle); }
+/* A bar from n_prompt_tokens, not n_cache: same shape, honest colour. It is the
+   only occupancy a pre-cache-counter backend can report, and it must not be
+   readable as a cache hit ratio. */
+.kv-prompt {
+  background: repeating-linear-gradient(135deg,
+    color-mix(in srgb, var(--idle) 85%, transparent) 0 3px,
+    color-mix(in srgb, var(--idle) 45%, transparent) 3px 6px);
+}
+/* A warm slot is the thing worth seeing, so a nonzero cache is never drawn as
+   an invisible sliver. */
+.kvslot.busy .kv-cache { background: var(--busy); }
+.kvslot.paused .kv-cache { background: color-mix(in srgb, var(--warn) 70%, var(--bg-raise)); }
+.kv-unknown {
+  position: absolute; inset: 0;
+  background: repeating-linear-gradient(135deg, var(--grid) 0 2px, transparent 2px 5px);
+}
+.kv-num {
+  font-size: 9px; line-height: 1.2; color: var(--fg-dim); text-align: right;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.kv-of { color: var(--fg-faint); }
+.kv-foot { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-dim); margin-top: 5px; }
+.kv-foot b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
+/* A KV age is only worth printing when the polling cadence cannot explain it, and
+   it is a warning when it appears: the strip above it is a memory of the last good
+   read, usually because this backend stopped being polled (down, or its /slots
+   failing). Colour plus the words, never colour alone. */
+.kv-foot .stale b { color: var(--warn); }
+.kv-none { font-size: 11px; color: var(--fg-faint); }
+.kv-none.unavailable { color: var(--warn); }
+
+/* --------------------------------------------------------------- graphs -- */
+.graph-pair { display: grid; grid-template-columns: 1fr; gap: 8px; }
+@media (min-width: 1100px) { .graph-pair { grid-template-columns: 1fr 1fr; } }
+.graph-label { color: var(--fg-faint); font-size: 11px; margin-top: 2px; }
+canvas { width: 100%; height: 110px; display: block; }
+body.no-graphs #graphs { display: none; }
+
+/* ---------------------------------------------------------------- tables -- */
+table.grid { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+table.grid th {
+  text-align: left; font-weight: 400; color: var(--fg-faint);
+  font-size: 11px; padding: 0 8px 3px 0; border-bottom: 1px solid var(--grid);
+  white-space: nowrap;
+}
+table.grid td { padding: 2px 8px 2px 0; border-bottom: 1px solid var(--bg-raise); white-space: nowrap; }
+/* A log whose rows grow with uptime needs a floor and a scroll, and the column
+   names have to stay where the reader can still match a number to one — so the
+   header is pinned inside the scroll box rather than left behind by it. The
+   background is the panel's own: a transparent sticky header lets rows slide
+   visibly under the labels. */
+.tbl-scroll { max-height: 300px; overflow-y: auto; overscroll-behavior: contain; }
+/* border-collapse: SEPARATE, spacing 0: the identical layout, but with `collapse`
+   some engines carry the collapsed header border away with the scrolling rows and
+   the pinned labels end up floating over the first row with no line under them.
+   The shadow is the belt — it belongs to the sticky cell, so it cannot move. */
+.tbl-scroll table.grid { border-collapse: separate; border-spacing: 0; }
+.tbl-scroll thead th {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--bg-panel);
+  box-shadow: inset 0 -1px 0 var(--grid);
+}
+table.grid tr:last-child td { border-bottom: 0; }
+/* A right-aligned column keeps its right-hand gutter on purpose: with none, the
+   last glyph of "depth" lands on the first of "seen" one column over and the
+   header reads as one run-together word. Slack goes to the LAST column, which
+   is always a text column (flags / seen), so nothing looks ragged. */
+table.grid .num, table.grid th.num { text-align: right; padding-right: 10px; }
+.empty { color: var(--fg-faint); padding: 6px 0; }
+.mono-dim { color: var(--fg-dim); }
+
+.sess { color: var(--accent); }
+.kind { color: var(--fg-dim); }
+.age { color: var(--fg-dim); }
+.age.long { color: var(--warn); }
+.code-2 { color: var(--ok); }
+.code-4 { color: var(--warn); }
+.code-5 { color: var(--err); }
+.flag { color: var(--warn); margin-right: 5px; }
+
+/* --------------------------------------------------------------- events -- */
+.events { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; }
+.events li {
+  display: flex; gap: 10px; padding: 1px 0;
+  border-bottom: 1px solid var(--bg-raise);
+}
+/* Only app.js marks an arrival. The pop must NOT live on `.events li`: the log
+   is rebuilt on every stream tick to refresh each row's relative age, and an
+   animation declared on the rule restarts whenever the element is created — so
+   every row pulsed once a second. `.ev-new` is applied to rows whose seq the
+   page has not drawn before, which is the one thing worth flashing about. */
+.events li.ev-new { animation: pop 0.35s ease-out; }
+.events li:last-child { border-bottom: 0; }
+@keyframes pop { from { background: var(--bg-raise); } to { background: transparent; } }
+.ev-seq { color: var(--fg-faint); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.ev-kind { flex: 0 0 62px; text-transform: uppercase; font-size: 11px; }
+.ev-body { color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-info .ev-kind { color: var(--busy); }
+.ev-warn .ev-kind { color: var(--warn); }
+.ev-error .ev-kind { color: var(--err); }
+
+/* ------------------------------------------------------------------ meta -- */
+.kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 16px; margin: 0; }
+.kv > div { display: flex; gap: 8px; min-width: 0; }
+.kv dt { color: var(--fg-faint); font-size: 11px; }
+.kv dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kv .none { color: var(--fg-faint); }
+
+/* ---------------------------------------------------------------- footer -- */
+footer {
+  display: flex; gap: 16px; align-items: baseline;
+  padding: 8px 14px 14px; color: var(--fg-faint); font-size: 11px;
+}
+.keys b { color: var(--fg-dim); font-weight: 400; }
+/* ----------------------------------------------------------------- dialog --
+   ONE node, present from the first paint, reused by every ? in turn: opening a
+   help doc clones a <template> into #help-body, closing empties it again. No
+   per-tick cost, no per-hover listener, and the prose is real markup — a dl of
+   terms, not a plain-text tooltip that cannot outlive the pointer. The modal
+   element IS the backdrop, so a mousedown with target === modal necessarily
+   came from outside the dialog: that is the "click anywhere else" dismissal. */
+#help-modal {
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(6, 9, 14, 0.62);
+  overflow-y: auto;
+  font-family: var(--sans);   /* sentences; the parts that quote the page
+                                 (dt terms, code, keys) pull --mono back */
+}
+#help-dialog {
+  position: relative;
+  max-width: 720px; margin: 7vh auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--grid); border-radius: 8px;
+  padding: 14px 18px 16px;
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.45);
+}
+#help-close {
+  position: absolute; top: 6px; right: 10px;
+  border: 0; background: none; padding: 2px 4px;
+  color: var(--fg-faint); font: inherit; font-size: 18px; line-height: 1;
+  cursor: pointer;
+}
+#help-close:hover, #help-close:focus-visible { color: var(--fg); }
+/* the dialog's heading speaks the panels' language: same small caps */
+#help-dialog h3 {
+  margin: 0 26px 8px 0; font-size: 11px; font-weight: 600;
+  letter-spacing: 0.09em; text-transform: uppercase; color: var(--fg-dim);
+  font-family: var(--mono);   /* the heading IS a panel label; speak its voice */
+}
+#help-dialog p { margin: 0 0 10px; color: var(--fg-dim); line-height: 1.55; }
+#help-dialog dl { margin: 0; line-height: 1.55; }
+/* Each dt names a label the reader can see on the page — mono so the two
+   faces of the same word match. Prose stays proportional. */
+#help-dialog dt { color: var(--fg); font-weight: 600; margin-top: 9px;
+                  font-family: var(--mono); font-size: 12px; }
+#help-dialog dd { margin: 1px 0 0; color: var(--fg-dim); }
+#help-dialog code { color: var(--fg); font-family: var(--mono); font-size: 12px; }
+.paused { color: var(--warn); font-weight: 700; letter-spacing: 0.08em; margin-left: auto; }

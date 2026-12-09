@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <llmp/core/backend.hpp>
 #include <llmp/core/router.hpp>
 #include <llmp/http/client.hpp>
+#include <llmp/llamacpp/slots.hpp>
 #include <llmp/json/json.hpp>
 #include <llmp/status/events.hpp>
 #include <llmp/util/log.hpp>
@@ -24,10 +26,19 @@ class ModelRegistry;
 
 struct SlotInfo { int64_t id; std::string state;
                   int64_t n_ctx=0, n_prompt=0, n_cache=0, n_predict=0;
-                  bool cache_prompt=false; std::string prompt_id; };
+                  bool cache_prompt=false; std::string prompt_id;
+                  // state derived from `is_processing`, whose vocabulary covers
+                  // ONLY the prefill phase (see adapter.cpp) — a decoding slot
+                  // reads "idle" there, so consumers must know the difference.
+                  bool prefill_only=false; };
 
 class Adapter {                    // per-backend
  public:
+  // Shared body of get_slots()/read_slots()/erase_idle_slots(): distinguishes
+  // 501 (feature absent — a fact about the backend) from a failed read (a fact
+  // about right now). Public because the KV panel needs that difference.
+  enum class SlotsRead { Ok, Unsupported, Failed };
+
   Adapter(BackendId, http::Client&, status::StatusSink* = nullptr,
           util::LogLevel = util::LogLevel::Info);
   // health + models (called by the health-poller thread): ALL control-plane
@@ -39,6 +50,13 @@ class Adapter {                    // per-backend
   std::optional<std::vector<std::string>> refresh_models(std::string& err);
   // slots (observability + optional cleanup):
   std::optional<std::vector<SlotInfo>> get_slots(std::string& err);   // 501 → nullopt, not an error state
+  // Tri-state slot read (v0.3, --ui-slots): a caller that has to EXPLAIN an
+  // empty KV panel needs to tell "this llama-server has no slot endpoint" from
+  // "the read failed", which an optional cannot express. Same dedicated
+  // probe-class connection and --probe-timeout bound as everything else here.
+  // A 501 is recorded on the adapter (stop attempting, §3) exactly as
+  // erase_idle_slots does; it emits no alert here — the panel says so instead.
+  SlotsRead read_slots(std::vector<SlotInfo>& out, std::string& err);
   // optional eviction cleanup (--erase-on-evict, default OFF): erases IDLE
   // slots showing cached content (n_cache > 0 || n_prompt > 0; both absent →
   // erase every idle slot). NEVER processing/paused. Failures reported via
@@ -49,8 +67,9 @@ class Adapter {                    // per-backend
   util::TimePoint last_erase() const;
 
  private:
-  // NOTE(M4): PUBLIC surface byte-identical to the frozen stub; everything
-  // below is private state + helpers (house style: router.hpp NOTE(M3)).
+  // NOTE(M4): PUBLIC surface byte-identical to the frozen stub except for
+  // read_slots()/SlotsRead (v0.3, KV panel); everything below is private state +
+  // helpers (house style: router.hpp NOTE(M3)).
   // HealthPoller reads sink_ to emit EvAlert{probe_iteration_overrun}: the
   // frozen HealthPoller ctor takes no StatusSink (llamacpp.md §2), so the
   // per-adapter sink is the only wired path to the console — the poller uses
@@ -60,9 +79,17 @@ class Adapter {                    // per-backend
   // Shared body of get_slots()/erase_idle_slots(); *http_status receives the
   // status line when a response arrived (0 on transport failure) so the erase
   // path can distinguish 501 (feature unavailable) from plain failures.
-  enum class SlotsRead { Ok, Unsupported, Failed };
   SlotsRead read_slots(std::vector<SlotInfo>* out, int* http_status,
                        std::string& err) const;
+
+  // The 501 latch, read and written through these so the memory order is stated
+  // once, beside the member, instead of at four call sites.
+  bool slots_unsupported() const {
+    return slots_unsupported_.load(std::memory_order_relaxed);
+  }
+  void note_slots_unsupported() {
+    slots_unsupported_.store(true, std::memory_order_relaxed);
+  }
 
   BackendId id_;
   http::Client& client_;
@@ -73,7 +100,14 @@ class Adapter {                    // per-backend
   util::TimePoint last_erase_{};
   util::TimePoint last_erase_attempt_{};
   bool has_erase_attempt_ = false;   // attempt-time valid (t0 is a legal now)
-  bool slots_unsupported_ = false;   // 501 seen: warn-once, stop attempting (§3)
+  // 501 seen: warn-once, stop attempting (§3). ATOMIC because v0.3 gave it a
+  // second owner: the erase path writes it on the maintenance ticker (T3) and
+  // the KV panel writes it on the health poller (T4), and each reads what the
+  // other latched — with --ui-slots on by default, --erase-on-evict and the panel
+  // race this flag on any build that enables both. Relaxed is enough: it is one
+  // bit whose only legal transition is false→true, so no ordering with any other
+  // state is meaningful, and a missed sighting costs one probe.
+  std::atomic<bool> slots_unsupported_{false};
   // NOTE(M4): debounce window = 1 s = the util::Options::tick_interval DEFAULT;
   // the frozen ctor injects no Options, and the app's maintenance ticker calls
   // erase_idle_slots at that cadence anyway (app-integration §1.3). "At most
@@ -96,7 +130,23 @@ class HealthPoller {               // drives probes for all backends on a ticker
   // --health-interval emits EvAlert{probe_iteration_overrun} once per
   // down→overrun transition.
 
+  // KV slot detail (v0.3, --ui-slots): polls GET /slots per Healthy backend on
+  // --ui-slots-interval into a caller-owned cache. NOT WIRED UNLESS SET: with no
+  // cache the poller never touches /slots, which is what --no-ui-slots and every
+  // pre-v0.3 test get. The cache is read by the /stats gauge pull (C18), so this
+  // thread is the only writer and a wedged backend can only ever make the panel
+  // stale, never block a reader.
+  void set_slots_cache(SlotsCache* cache) { slots_ = cache; }
+
  private:
+  // One --ui-slots pass. Runs AFTER the health/models work and is deliberately
+  // OUTSIDE the probe_iteration_overrun measurement: that latch answers "is a
+  // health probe wedged?", and folding a second, faster-cadence poll into the
+  // timed window would trip it on KV polling alone. `probed` is the snapshot
+  // taken AFTER this tick's probes — see poll_slots()'s definition for why.
+  void poll_slots(util::TimePoint now,
+                  const std::vector<core::Router::BackendStats>& probed);
+
   // NOTE(M4): PRIVATE state/helpers only — frozen public surface unchanged.
   // NOTE(M4): adapters_[i] ↔ BackendId i+1 ↔ opts_.backends[i]: BackendRegistry
   // assigns ids 1-based in Options order (backend.hpp NOTE(M3)) and the app
@@ -108,6 +158,10 @@ class HealthPoller {               // drives probes for all backends on a ticker
     util::TimePoint next_due{};          // health probe schedule (dual cadence)
     bool models_done = false;
     util::TimePoint next_models_due{};   // every health_interval * 4 (§3)
+    // --ui-slots: next KV poll due (0 ⇒ poll at startup) and the 501 latch —
+    // a backend without a slot endpoint is asked exactly once, ever.
+    util::TimePoint next_slots_due{};
+    bool slots_unsupported = false;
   };
   void emit_alert(const char* code, const std::string& detail);
   status::StatusSink* alert_sink() const;  // first adapter carrying a sink
@@ -119,6 +173,13 @@ class HealthPoller {               // drives probes for all backends on a ticker
   std::vector<PerBackend> state_;
   bool trust_applied_ = false;           // --health-interval 0: Healthy once
   bool overrun_latched_ = false;         // one alert per down→overrun cycle
+  SlotsCache* slots_ = nullptr;          // --ui-slots KV panel cache (caller owns)
+
+  // --ui-slots with somewhere to put the answer. validate() already forces
+  // --ui-slots-interval > 0 and non-inf, so the flag is the whole decision; a
+  // cache-free caller (every pre-v0.3 test, and --no-ui) never sees /slots
+  // traffic at all.
+  bool slots_polling() const { return slots_ != nullptr && opts_.ui_slots; }
 };
 
 // Model registry for /v1/models aggregation (union of backends' model ids with

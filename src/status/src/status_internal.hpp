@@ -77,6 +77,11 @@ std::string fmt_1dp(double v);
 // — status.md §3).
 std::string jsonl_line(std::string_view ts, const StatusEvent& ev);
 
+// The per-event field mapping both envelopes share: the JSONL record above and
+// the /stats events[] / SSE frame entries (view.cpp render_event). Keeping one
+// mapping is what stops the two contracts drifting when an event type changes.
+void event_fields(json::Value& o, const StatusEvent& ev);
+
 // ---- model → view-thread wake registry (detail) ----------------------------
 namespace detail {
 // A running ViewThread registers a wake callback for its model; StatusModel::

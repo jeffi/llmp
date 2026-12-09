@@ -125,4 +125,24 @@ TEST(parse_size_rejects_garbage) {
   CHECK_EQ(v, 1ull);
 }
 
+TEST(constant_time_equal_credentials) {
+  // The gate every presented secret passes through: equality must be exact and
+  // must not depend on where the first difference is (the timing property is
+  // not directly assertable here, but every mismatch shape is, so a rewrite
+  // that early-exits fails something).
+  CHECK_TRUE(constant_time_equal("", ""));
+  CHECK_TRUE(constant_time_equal("sk-0123456789abcdef", "sk-0123456789abcdef"));
+  CHECK_FALSE(constant_time_equal("", "x"));
+  CHECK_FALSE(constant_time_equal("x", ""));
+  CHECK_FALSE(constant_time_equal("sk-key", "sk-key-longer"));  // length differs
+  CHECK_FALSE(constant_time_equal("sk-key", "sk-Keys"));        // last byte
+  CHECK_FALSE(constant_time_equal("sk-key", "ak-key"));         // first byte
+  CHECK_FALSE(constant_time_equal("sk-key", "sk-xey"));         // middle byte
+  const std::string a(4096, 'a');
+  std::string b = a;
+  CHECK_TRUE(constant_time_equal(a, b));
+  b[2048] = 'b';
+  CHECK_FALSE(constant_time_equal(a, b));
+}
+
 TEST_MAIN()

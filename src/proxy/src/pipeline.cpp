@@ -3,6 +3,8 @@
 // and translates errors (OpenAI-shaped). Raw request bytes are forwarded
 // verbatim; JSON is parsed for inspection only (§4.3 invariant). No policy
 // logic here.
+#include "ui_internal.hpp"
+
 #include <llmp/proxy/pipeline.hpp>
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include <llmp/perf/perf.hpp>
 #include <llmp/status/view.hpp>
 #include <llmp/util/log.hpp>
+#include <llmp/util/str.hpp>
 
 namespace llmp::proxy {
 namespace {
@@ -44,18 +47,9 @@ std::span<const std::byte> span_of(std::string_view s) {
   return {reinterpret_cast<const std::byte*>(s.data()), s.size()};  // NOLINT
 }
 
-// Constant-time byte equality for the Bearer-key gate: no early exit on the
-// first differing byte, so a wrong key's shared-prefix length is not
-// recoverable by timing. The size check is an accepted leak (key length is not
-// secret) — llmp-spec §2 pins the key as a convenience gate, not a security
-// boundary; this closes the cheap per-byte timing oracle only.
-bool constant_time_equal(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  unsigned char diff = 0;
-  for (size_t i = 0; i < a.size(); ++i)
-    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
-  return diff == 0;
-}
+// Constant-time byte equality for the Bearer-key gate now lives in
+// util::constant_time_equal — the dashboard token gate (proxy/ui.cpp) compares
+// a presented secret the same way, and the two must not drift apart.
 std::string_view sv_of(const http::Bytes& b) {
   return {reinterpret_cast<const char*>(b.data()), b.size()};  // NOLINT
 }
@@ -132,17 +126,9 @@ void write_json_response(http::Server::Sink& sink, int status_code, const json::
 }
 
 // llmp-generated error response; retry_after adds `Retry-After: 1` (429 path,
-// llmp-spec §5.2/§7.2).
-void respond_error(http::Server::Sink& sink, int status_code, std::string_view type,
-                   std::string_view message, bool retry_after) {
-  http::Headers h;
-  if (retry_after) h.add("Retry-After", "1");
-  h.add("Content-Type", "application/json");
-  const std::string text = json::dump(error_body(message, type));
-  h.add("Content-Length", std::to_string(text.size()));
-  sink.write_head(status_code, h);
-  sink.write_chunk(span_of(text));
-}
+// llmp-spec §5.2/§7.2). DECLARED in ui_internal.hpp: ui.cpp answers its own
+// 404/503 with it, so a dashboard error and a proxy error are the same shape.
+// (Defined below the anonymous namespace for that reason.)
 
 // 405 with Allow (llmp-spec §8 methods).
 void respond_method_not_allowed(http::Server::Sink& sink, std::string_view allow) {
@@ -247,6 +233,17 @@ const char* error_name(http::Client::Error e) {
 
 }  // namespace
 
+void respond_error(http::Server::Sink& sink, int status_code, std::string_view type,
+                   std::string_view message, bool retry_after) {
+  http::Headers h;
+  if (retry_after) h.add("Retry-After", "1");
+  h.add("Content-Type", "application/json");
+  const std::string text = json::dump(error_body(message, type));
+  h.add("Content-Length", std::to_string(text.size()));
+  sink.write_head(status_code, h);
+  sink.write_chunk(span_of(text));
+}
+
 // ------------------------------------------------------------ construction --
 Pipeline::Pipeline(Deps deps)
     : deps_(std::move(deps)),
@@ -254,7 +251,8 @@ Pipeline::Pipeline(Deps deps)
         std::vector<status::StatusSink*> t{&deps_.status_model};
         if (deps_.event_tap != nullptr) t.push_back(deps_.event_tap);
         return t;
-      }()) {}
+      }()),
+      streams_(deps_.opts.ui_max_streams) {}
 
 // ------------------------------------------------------------- classify ----
 Classified classify(const http::Request& req) {
@@ -270,6 +268,18 @@ Classified classify(const http::Request& req) {
     out.kind = Classified::Kind::Health;
   else if (path == "/stats")
     out.kind = Classified::Kind::Stats;
+  // The dashboard routes. classify() reports them whether or not --no-ui
+  // disabled SERVING them: classification is a pure path property (it is unit-
+  // tested as one), and whether the document exists is a handler decision. The
+  // asset list is exact-match for the same reason — no prefix routing, so
+  // nothing can be walked off the table.
+  else if (path == "/ui" || path == "/ui/index.html" || path == "/ui/app.css" ||
+           path == "/ui/app.js")
+    out.kind = Classified::Kind::Ui;
+  else if (path == "/stats/stream")
+    out.kind = Classified::Kind::StatsStream;
+  else if (path == "/")
+    out.kind = Classified::Kind::Index;
   if (out.kind != Classified::Kind::ChatCompletions &&
       out.kind != Classified::Kind::Completions)
     return out;  // wants_stream stays false for non-proxyable kinds (§1)
@@ -295,6 +305,46 @@ std::variant<json::Value, std::string /*400 msg*/> parse_body(const http::Reques
   if (auto* v = std::get_if<json::Value>(&parsed)) return std::move(*v);
   const auto& pe = std::get<json::ParseError>(parsed);
   return std::string("request body is not valid JSON: ") + pe.message;
+}
+
+// ---------------------------------------------------- parse_stats_query ----
+// GET /stats?...  (llmp-spec §5.3, v0.3):
+//   since=<seq>   include events[] with delivery seq > since. Absent = NO
+//                 events section: a plain `curl /stats` stays the lean
+//                 debugging surface it always was, and the dashboard asks for
+//                 its own catch-up explicitly (?since=0).
+//   view=core     the volatile subset only (envelope + backends + totals +
+//                 live): what an SSE tick frame re-sends. Default view=full.
+// Anything else — unknown keys, a cache-busting &_=, a malformed value — is
+// ignored rather than 400'd: a monitoring endpoint that breaks on a stray
+// query parameter is worse than one that answers.
+StatsQuery parse_stats_query(std::string_view query) {
+  StatsQuery q;
+  for (const std::string_view kv : util::split(query, '&')) {
+    const size_t eq = kv.find('=');
+    if (eq == std::string_view::npos) continue;
+    const std::string_view key = kv.substr(0, eq);
+    const std::string_view val = kv.substr(eq + 1);
+    if (key == "since") {
+      uint64_t n = 0;
+      bool digits = !val.empty();
+      for (const char c : val) {
+        if (c < '0' || c > '9' || n > (0xFFFFFFFFFFFFFFFFull - 9) / 10) {
+          digits = false;
+          break;
+        }
+        n = n * 10 + static_cast<uint64_t>(c - '0');
+      }
+      if (digits) {
+        q.since = n;
+        q.want_events = true;
+      }
+    } else if (key == "view") {
+      if (util::iequals(val, "core")) q.full = false;
+      else if (util::iequals(val, "full")) q.full = true;
+    }
+  }
+  return q;
 }
 
 // ------------------------------------------------------- translate_reject ---
@@ -343,13 +393,15 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
       case Classified::Kind::Unknown:
         respond_error(sink, 404, "invalid_request_error",
                       "unknown path " + req.path +
-                          " (llmp v1 serves /v1/chat/completions, /v1/completions, "
-                          "/v1/models, /health, /stats)",
+                          " (llmp serves /v1/chat/completions, /v1/completions, "
+                          "/v1/models, /health, /stats, /stats/stream, /ui)",
                       false);
         return;
       case Classified::Kind::Models:
       case Classified::Kind::Health:
-      case Classified::Kind::Stats: {
+      case Classified::Kind::Stats:
+      case Classified::Kind::Ui:
+      case Classified::Kind::Index: {
         const bool get_or_head =
             req.method == http::Method::Get || req.method == http::Method::Head;
         if (!get_or_head) {
@@ -358,14 +410,72 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
         }
         break;
       }
+      case Classified::Kind::StatsStream:
+        // GET only, deliberately: a HEAD stream would discard every frame the
+        // loop produces (Sink's HEAD rule), so the worker would spin producing a
+        // response nobody reads, with no socket backpressure to stop it.
+        if (req.method != http::Method::Get) {
+          respond_method_not_allowed(sink, "GET");
+          return;
+        }
+        break;
       case Classified::Kind::ChatCompletions:
       case Classified::Kind::Completions:
         break;  // unreachable: proxyable handled above
     }
   }
 
-  // ---- step 1: auth — every route except /health when keys are configured ----
-  if (cls.kind != Classified::Kind::Health && !opts.api_keys.empty()) {
+  // ---- public lanes: the page and the redirect, no credential ----
+  if (cls.kind == Classified::Kind::StatsStream && !opts.ui) {
+    // --no-ui takes the push channel away but never the document: /stats is the
+    // debugging surface it has been since v0.1, and a monitor that disappears
+    // with the pretty picture would be a regression, not a config option.
+    respond_error(sink, 404, "invalid_request_error",
+                  "the status stream is disabled (started with --no-ui; "
+                  "GET /stats still answers)",
+                  false);
+    return;
+  }
+  // The document has to be fetchable by a browser that has never seen a token
+  // (that is what puts it in the URL bar), and it carries no secret of its own
+  // except the read token the handler injects into it. Every DATA route —
+  // /stats, /stats/stream, /v1/* — stays behind a credential.
+  if (cls.kind == Classified::Kind::Index || cls.kind == Classified::Kind::Ui) {
+    if (!opts.ui) {
+      respond_error(sink, 404, "invalid_request_error",
+                    "the dashboard is disabled (started with --no-ui)", false);
+      return;
+    }
+    if (cls.kind == Classified::Kind::Index) {
+      // A redirect, not the document at "/": the asset paths are absolute
+      // (/ui/app.css), so serving the page at both paths would break them.
+      http::Headers h;
+      h.add("Location", "/ui");
+      h.add("Content-Length", "0");
+      sink.write_head(302, h);
+      sink.finish();
+      return;
+    }
+    ui::serve_document(opts, sink, normalize_path(req.path));
+    return;
+  }
+
+  // ---- step 1: auth, by lane (llmp-spec §5.3) ----
+  // The read lane accepts the API key OR the dashboard token: both are
+  // read-only, and a browser must be able to poll /stats without ever having
+  // seen the key that can spend inference. Mutations (today none, tomorrow
+  // possibly some, per the capabilities[] list) stay API-key-only.
+  if (cls.kind == Classified::Kind::Stats ||
+      cls.kind == Classified::Kind::StatsStream) {
+    if (!ui::read_authorized(req, opts)) {
+      respond_error(sink, 401, "authentication_error",
+                    "missing or invalid credential: /stats accepts the API key "
+                    "or the dashboard token (see the 'dashboard token' line at "
+                    "startup)",
+                    false);
+      return;
+    }
+  } else if (cls.kind != Classified::Kind::Health && !opts.api_keys.empty()) {
     bool ok = false;
     if (auto hdr = req.headers.get("Authorization")) {
       constexpr std::string_view kBearer = "Bearer ";
@@ -374,7 +484,7 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
         // Compare against EVERY configured key without short-circuiting, so the
         // matching index is not observable by timing either (see the helper).
         for (const auto& configured : opts.api_keys)
-          ok |= constant_time_equal(key, configured);
+          ok |= util::constant_time_equal(key, configured);
       }
     }
     if (!ok) {
@@ -395,16 +505,19 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
       write_json_response(sink, 200, deps_.models.oai_models_document());  // C16, L7 only
       return;
     case Classified::Kind::Stats: {
-      json::Value stats =
-          status::render_stats(deps_.status_model.snapshot(util::now()));  // C17
-      // C7c (modules/perf.md §5): observe-only perf section. The Deps pointer
-      // is null unless the app wired a PerfModel ⇒ /stats stays byte-identical
-      // to v0.1.1 without it.
-      if (deps_.perf != nullptr)
-        stats["perf"] = deps_.perf->snapshot_json(util::now());
-      write_json_response(sink, 200, stats);
+      const StatsQuery q = parse_stats_query(req.query);
+      write_json_response(sink, 200, stats_document(deps_, q, util::now()));
       return;
     }
+    case Classified::Kind::StatsStream:
+      // Blocks this worker until the peer or the server ends it (that is what
+      // a push stream is; --ui-max-streams bounds how many may, and
+      // --ui-stream-max-age bounds how long one may).
+      serve_stats_stream(deps_, req, sink, streams_);
+      return;
+    case Classified::Kind::Ui:
+    case Classified::Kind::Index:
+      return;  // unreachable: the public lanes answered above
     default:
       break;  // proxyable kinds continue the lifecycle
   }

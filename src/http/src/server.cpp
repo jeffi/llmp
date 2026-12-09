@@ -84,6 +84,11 @@ void log_conn(std::string_view msg, const std::string& peer) {
 }  // namespace
 
 // ------------------------------------------------------------------ Sink ---
+void Server::Sink::set_write_abort(std::function<bool()> abort) {
+  write_abort_ = std::move(abort);  // set before the first write: the Sink is
+                                    // owned by one worker thread throughout
+}
+
 void Server::Sink::write_head(int status, const Headers& h) {
   if (head_written_ || gone_) return;  // first head wins; later calls ignored
   head_written_ = true;
@@ -110,7 +115,12 @@ void Server::Sink::write_head(int status, const Headers& h) {
     chunked_ = false;
     cl_want_ = 0;
   } else if (has_cl) {
-    out.add("Content-Length", std::to_string(want));
+    // set(), not add(): the framing decision OWNS this header. A handler that
+    // already spelled Content-Length (every write_json_response/respond_error
+    // call does) would otherwise get the field twice on the wire — RFC 9110
+    // §6.1 treats a repeated Content-Length as invalid, and it was observed
+    // duplicated on every GET with a handler-supplied CL (404/405 witnesses).
+    out.set("Content-Length", std::to_string(want));
     chunked_ = false;
     cl_want_ = want;
   } else if (http10_) {
@@ -130,8 +140,8 @@ void Server::Sink::write_head(int status, const Headers& h) {
   bytes += serialize_headers(out);
   bytes += "\r\n";
   if (!net::write_all(fd_, bytes.data(), bytes.size(), net::kWriteTimeout,
-                      net::kPollSlice, nullptr))
-    gone_ = true;  // sticky: the peer is gone
+                      net::kPollSlice, write_abort_))
+    gone_ = true;  // sticky: the peer is gone, or the write was aborted
 }
 
 void Server::Sink::write_chunk(std::span<const std::byte> bytes) {
@@ -142,11 +152,12 @@ void Server::Sink::write_chunk(std::span<const std::byte> bytes) {
   if (chunked_) {
     const std::string framed = encode_chunk(bytes);
     ok = net::write_all(fd_, framed.data(), framed.size(), net::kWriteTimeout,
-                        net::kPollSlice, nullptr);
+                        net::kPollSlice, write_abort_);
   } else {
     // Raw body bytes: no framing above the kernel, so every call flushes
     // (http.md §3 "Sink::write_chunk on an SSE response must flush every call").
-    ok = net::write_all(fd_, bytes, net::kWriteTimeout, net::kPollSlice, nullptr);
+    ok = net::write_all(fd_, bytes, net::kWriteTimeout, net::kPollSlice,
+                        write_abort_);
   }
   if (!ok) {
     gone_ = true;
@@ -164,7 +175,7 @@ void Server::Sink::finish() {
   if (chunked_) {
     const std::string last = encode_last_chunk();
     if (!net::write_all(fd_, last.data(), last.size(), net::kWriteTimeout,
-                        net::kPollSlice, nullptr)) {
+                        net::kPollSlice, write_abort_)) {
       gone_ = true;
       keep_alive_ = false;
       return;

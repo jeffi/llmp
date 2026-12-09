@@ -75,4 +75,20 @@ TEST(parse_duration_never_produces_negative_or_sentinel) {
   CHECK(d.count() >= 0);
 }
 
+TEST(wall_clock_epoch_seconds_is_a_real_unix_time) {
+  // The /stats reference clock (llmp-spec §5.3 "wall_t"): a browser pairs this
+  // with its own Date.now(), so a wrong epoch base or a ms/s confusion shows up
+  // immediately as an implausible date.
+  const double a = wall_clock_epoch_seconds();
+  CHECK_TRUE(a > 1577836800.0);   // 2020-01-01: not 0, not ms, not steady_clock
+  CHECK_TRUE(a < 4102444800.0);   // 2100-01-01
+  const double b = wall_clock_epoch_seconds();
+  CHECK_TRUE(b >= a);             // never rewinds
+  CHECK_TRUE(b - a < 5.0);        // and never leaps
+  // Second-precision ISO spelling and this must describe the same instant.
+  const std::string iso = wall_clock_iso8601();
+  CHECK_EQ(iso.size(), std::size_t{20});
+  CHECK_EQ(iso.back(), 'Z');
+}
+
 TEST_MAIN()

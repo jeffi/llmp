@@ -36,10 +36,18 @@ v2 driver (the sanctioned poll/reactor migration), not a v1 requirement.
   string on every request/backend so it can be added later — see §12).
 - Automatic ssh tunnel management (future: subprocess management of `ssh -L`).
 - Robust reconnect with server-side response buffering (future — see §12).
-- OS status-bar integration, Prometheus metrics, web UI.
-- Authentication beyond a single static API key (via `$LLMP_API_KEY`, or the
-  deprecated `--api-key`; or none).
-- CORS (llmp serves API clients, not browsers; no CORS headers emitted).
+- OS status-bar integration, Prometheus metrics. (A monitoring **page** is not a
+  non-goal since v0.3: llmp serves `/ui` itself from embedded assets — see §8.
+  It is deliberately a *reader*, not a management console: nothing is mutated,
+  and there is no remote code, no bundler and no third-party script in it.)
+- Authentication beyond one static key per lane: the API key (`$LLMP_API_KEY`,
+  or the deprecated `--api-key`; or none) for `/v1/*`, plus one read-only
+  dashboard token (`$LLMP_UI_TOKEN` / `--ui-token`, auto-minted when a key
+  exists) for `/stats` and `/stats/stream`. No users, no sessions, no rotation,
+  no per-key scoping beyond these two lanes.
+- CORS (llmp serves API clients, not cross-origin browsers; no CORS headers
+  emitted). The dashboard works without them because it is served by the same
+  origin as the data it reads — the only browser it is designed for.
 - LAN/WAN exposure: default bind is 127.0.0.1 and remote use is **SSH-tunnel
   only** (`ssh -L 8108:localhost:8108`), which also supplies transport
   security — hence no TLS. The API key (`$LLMP_API_KEY`) is a convenience gate,
@@ -162,9 +170,10 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L6 | app EvictSink queue `mtx_` | bounded notice deque (cap 256) | push-side callable from under L3; overflow alert **L6 → L4**; otherwise leaf |
 | L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
 | L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers, hot-bin reads from `score()` under L3 (M6c §7.1 — short read, never re-enters core); never calls out while held |
+| L10 | `llamacpp::SlotsCache::mtx_` (v0.3, `--ui-slots`) | the KV panel map: per-backend `{state, rows, note, instant}` (modules/llamacpp.md §3) | **leaf** — ONE writer (the health poller, T4, after its socket read completes; no read is in flight while held), many readers (the `/stats` gauge pull on T2, C18). Copy-in/copy-out with nothing called under it, so a wedged backend can age the panel but never make a reader wait behind I/O |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
-(L1, L2, L4, L5, L7, L8, L9) are never held while acquiring anything else; legal
+(L1, L2, L4, L5, L7, L8, L9, L10) are never held while acquiring anything else; legal
 nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
 (including L3): the kernel's resolution path releases L3 *first*, then takes
 the ticket's L8 to store the outcome and notify. Consequences, pinned by
@@ -224,9 +233,25 @@ tests:
 - Per-request `cancel_flag` — `std::atomic<bool>`, owned by the request worker;
   in practice same-thread (client-gone is detected inside the worker's own
   chunk callback) but atomic because it crosses the `http::Client` API
-  boundary. No other cross-thread atomics, no double-checked locking, no
-  relaxed flags guarding structured data — anything else shared goes behind
-  L1–L8.
+  boundary.
+- `ui::StreamSlots::live_` — `std::atomic<int>` (v0.3, `--ui-max-streams`):
+  CAS-incremented on accept, released by the stream's own RAII guard. A counter
+  with no companion state, so a lost race means one reader gets 503 +
+  `Retry-After` and retries — the answer an over-cap admission must give anyway.
+- `app`'s `server_gauge` — `std::atomic<const http::Server*>` (v0.3,
+  `clients_active`): set once the Server exists, nulled when its accept loop is
+  gone. Needed because the gauge pull is registered before the Server is
+  constructed, and it reads "nothing is listening" instead of touching a dying
+  object (modules/app-integration.md §1.2).
+- `Adapter::slots_unsupported_` — `std::atomic<bool>`, relaxed (v0.3,
+  `--ui-slots`): the 501 latch, written by both the erase path (T3) and the KV
+  poll (T4). One bit, one legal transition, and nothing else is published with
+  it — which is the distinction the rule below draws.
+
+  These three are the permitted shape: a single-word fact whose stale value is
+  itself a legitimate answer. No other cross-thread atomics, no double-checked
+  locking, no relaxed flags guarding structured data — anything else shared goes
+  behind L1–L10.
 
 #### Data-race hygiene
 
@@ -243,9 +268,22 @@ tests:
 #### Verification
 
 - **TSan** has its own CMake preset (incompatible with ASan — separate build;
-  see 00-infra). `scripts/ci.sh --tsan` runs: `core::test_threading_smoke`,
-  `status::test_view_thread` + deadlock test, `http::test_soak_smoke`, plus
-  integration `test_concurrency_sweep`, each under a 10 s deadlock watchdog.
+  see 00-infra). `scripts/ci.sh --tsan` builds it and runs `ctest -L
+  concurrency`: the label is what decides coverage (filename pattern
+  `concurren|thread|race|stress|signal`, with one hand-labelled exception), so a
+  new threaded test joins the phase by being named honestly rather than by
+  editing a list here. As of v0.3 that is 7 tests, including
+  `llamacpp::test_llamacpp_kv_concurrent` (the KV cache under a concurrent reader,
+  and the 501 latch under its two writer threads).
+- **A sanitizer report fails the test.** Apple's UBSan and TSan runtimes both
+  default to `halt_on_error=0`: the banner prints, the test exits 0, and ctest
+  hides a passing test's output. So both `UBSAN_OPTIONS` and `TSAN_OPTIONS` are
+  set to `halt_on_error=1:print_stacktrace=1` in the test ENVIRONMENT
+  (CMakeLists.txt §"Hardened sanitizer gates"). TSan needed it for the reason
+  worth remembering: a race that changes no assertion's value on the machine
+  being tested — reading a `bool` that happens to already hold the right bit —
+  made the TSan phase green by construction. Verified by reintroducing one: the
+  same build that reported PASS under the old default fails `ctest` under this.
 - ASan/UBSan preset runs the same suites for memory/UB.
 - `test_threading_smoke` additionally asserts lock-order instrumentation in a
   debug build: a `DEBUG_LOCK_ORDER` variant of L3/L4 acquire records
@@ -480,14 +518,60 @@ no EvAlert) + totals `{bindings, queue_depth, requests_in_flight,
 clients_active, queued_oldest_age_s}` (`queued_oldest_age_s` = age in
 seconds of the head-of-queue waiter, 0 when `queue_depth == 0`) + `recent`
 RequestRecord list (bounded) + `bindings_view` (capped, status.md §2). This
-doubles as the debugging surface and the data feed for future measured routing
-and status-bar UI.
+doubles as the debugging surface and the data feed for the dashboard (§8) and
+future measured routing.
+
+**v0.3 additions (all additive — a v0.2 reader sees the same values it always
+did, in the same positions):**
+
+| field | meaning |
+|---|---|
+| `schema` | integer document version, **1**. Bumped only on a breaking change; additive fields never bump it, so a reader keys on it to detect *incompatibility*, not evolution. |
+| `t` | llmp's own clock (`steady_clock` seconds since process start) at the instant the document was built. Every other timestamp in the document — `recent[].t_end`, `live[].t_start`, `events[].t`, `bindings_view[].last_seen` — is in this same unit, so ages are `t − ts` and never need a clock comparison. |
+| `wall_t` | Unix epoch seconds for the same instant as `t`. The two exist as a pair so a reader that is not the local clock (a browser) can join the monotonic timeline to wall time and keep aging rows between documents. |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s}` — what is running, and how fast the volatile parts would refresh. Both cadences ship because they are two different knobs: `ui_interval_s` is the stream's tick, `ui_slots_interval_s` the KV poll's, and "read 9 s ago" is normal or stale only relative to the one it should have arrived on. |
+| `live` | the requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` = most recent progress event, so a stalled stream shows as age-without-tokens; same shape as the console's live column, `status::StatusModel::Snapshot::live`). |
+| `events` | the catch-up ring (§5.4 `IndexedEvent`): `{seq, t, ev, …}` newest last. Present only when the reader asks (`?since=<seq>`), or on the stream's snapshot frame. `seq` is a monotonic delivery number, per process — a reader that sees a gap must re-baseline from a fresh document instead of trusting a diff. |
+| `capabilities` | the list of *mutations* this build accepts. **Empty in v0.3**, and the whole point of publishing it: a future admin UI reads the list instead of guessing, and the read-only lane has nothing to be cautious about because there is nothing to do. |
+| `backends[].slots_state` | why the per-slot KV panel is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported` \| `off`. **Always a string, in every build** — including one that never polls — because an absent field makes an operator guess between "idle fleet", "old llama-server" and "flag is off", and those are three different problems. `off` means `--no-ui-slots` and nothing else: `--no-ui` removes the page and the stream, not the polling that feeds this document (§9). |
+| `backends[].slots_age_s` | age of the last *good* `/slots` read, in `t` units; `-1` when there is none to date (never polled, no endpoint, or nothing read yet). A polled value is only ever true of its own instant, so the age is part of the value rather than a footnote. One pass stamps every backend, so healthy rows agree to a millisecond and only a backend that is DOWN (not polled: its `/slots` can only fail), slow, or failing drifts apart — which is why `meta.ui_slots_interval_s` ships beside it: an age the cadence explains is the poller breathing, and the page prints the label only when it cannot (more than two passes late), because a per-row "read 0.4s ago" that reads the same on every row describes the poller and not the fleet. |
+| `backends[].slots_note` | the failure or reason, verbatim from the poller (`slots endpoint disabled (HTTP 501)`, `ConnectRefused`, …); empty when `slots_state == "ok"`. |
+| `backends[].tps_smooth` / `.tps_1m` / `.tps_5m` / `.tps_15m` | tokens/s over an exponential kernel of the token **arrivals**, `∫ tokens(τ)·e^-(t-τ)/T dτ / T`, at T = 15 s / 1 m / 5 m / 15 m (top's load averages, for tokens). Fed the DELTA of each `EvRequestProgress` plus whatever `EvRequestDone` had not reached, so a token is counted once and a one-shot response that emits no progress still arrives whole. Three properties are why this shape and not a sampled ring: exact for a steady rate (the kernel's area is 1), decaying with no timer (it is a function of the instant read — there is no monitoring thread to tick), and linear (so `fleet` is the sum of the backends, exactly). The three are the page's `load 1 5 15`; `tps_now` remains the sum of per-request estimates and is kept beside them as "this instant". |
+| `backends[].tps_15s` | tokens/s **counted** over the last 15 *complete* seconds: `∑ tokens in those seconds / 15`, from a ring of absolute-second buckets. Beside `tps_smooth` rather than instead of it, because the two answer with different currencies: the kernel is memoryless and therefore answers for any instant ever, at the price of an asymptotic tail (37% of a stopped fleet at one τ, 5% at three, never 0 — which is what a load average is for, and what a plot of "what happened" is not); the window reads exactly 0 within 16 s of the fleet going quiet, is exact for a steady rate with no lump bias (the kernel reads ~3% under on its shortest window) and lags by up to a second. It is what the dashboard's headline tile and the rate graph plot. Linear like the kernels, because the bucket ids are absolute seconds: the sum of the backends' `tps_15s` IS `fleet.tps_15s`. What it does NOT have is a memory — 17 seconds of buckets, so a read of an older instant from a busy meter reads 0; the kernels are the figures to read history with. |
+| `backends[].tps_peak` | highest one-second bucket since process start. The divisor is the bucket's WIDTH, never the elapsed time the tokens took, because the claim is tokens-per-second. Buckets are closed by the next arrival at least a bucket later, so the newest bucket is a FLOOR: under-counting a peak needs a stream to stop mid-second, overstating one needs only a chunk flush, which is the common case. |
+| `backends[].totals` | since-start ledger over completed requests: `{requests, requests_timed, tokens_in, tokens_out, tokens_cached, cache_hit, head_avg_s, usd_priced, peak_active}`. Counts, not estimates — `EvRequestDone` is exactly one event per request (§7.3) — and the token figures are the upstream's own response timings, with one translation: llama.cpp reports `prompt_n` (what it EVALUATED this turn) and `cache_n` (what it served from its KV cache) as SIBLINGS, so a warm turn reports `prompt_n = 0` and `tokens_in` is their SUM — the prompt the client sent, of which `tokens_cached` is a subset. Dividing the cache by `prompt_n` alone is how a warm fleet once printed a 3243% `cache_hit`, and pricing `prompt_n` alone priced a warm prompt as almost nothing. `usd_priced` bills the whole prompt, SPLIT BY RATE: evaluated tokens at `usd_per_m_prompt`, cached tokens at `usd_per_m_cache_read` (0.1x — what caching APIs charge a cache read; see `meta.cost`). The figure is a QUOTE of what the traffic would cost rented, which is why the field and the dashboard label say *priced* and not *saved*: no real invoice went down. `-1` (the same sentinel as `slots_detail.n_cache`) means *never measured*: an absent `cache_hit`/`head_avg_s` and a zero one are different facts. |
+| `fleet` | the same seven load figures and the same ledger for the whole gateway: `{tps_now, tps_smooth, tps_15s, tps_1m, tps_5m, tps_15m, tps_peak, totals}`. The kernel is linear and so is the measured window, so both equal the sum of the backends' by construction; `tps_peak` is the fleet's OWN busiest second (it can exceed every backend's — two backends busy in the same second is one fast fleet-second) and `totals.peak_active` is the maximum of `live` across all backends at one instant, so it is neither the sum nor the max of the per-backend peaks. Inside `?view=core`: it moves every second. |
+| `meta.cost` | `{usd_per_m_prompt, usd_per_m_completion, usd_per_m_cache_read, basis}` — the three rates every `usd_priced` in this document was computed at, and a human-readable statement of the assumption. The cache-read rate is *stated*, not left for the reader to guess: a quote that splits prompts by rate has to publish the split. Full document only: a `tick` frame that re-stated it would only be noise, and a rate that changed mid-conversation would be a different conversation. |
+| `backends[].slots_detail` | the polled rows: `{id, state, prefill_only?, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`. Present only when there are rows. `n_cache == -1` — and likewise `n_prompt == -1` — is the adapter's "the backend did not say" sentinel and is rendered as a NUMBER on purpose: an unreported count and an empty one must not draw the same bar. `prefill_only` is emitted ONLY when `true`, and only when the state word was derived from the older `is_processing` field, whose vocabulary covers just the prompt-processing phase — there `"processing"` means *prefilling* and `"idle"` means *not prefilling*, so a slot mid-decode reads `idle` (modules/llamacpp.md §2, measured); an absent flag means the state came from a vocabulary that sees the whole request. |
+
+KV detail comes from `GET /slots` on the backend, polled at
+`--ui-slots-interval` by the health-poller thread (modules/llamacpp.md §3), and
+reaches the document through the C18 gauge pull — never through a fetch on the
+read path, so a wedged backend can make the panel stale but never make `/stats`
+slow. A `501` is latched per backend: no slot endpoint is a fact about the build,
+so it is asked once, ever.
+
+Query parameters, both optional and both **ignored rather than rejected** (an
+unknown `?view=` value yields the full document, never a 400 — `/stats` is a
+debugging surface and the person typing it may be typing it by hand):
+
+- `?since=<seq>` — include `events[]` with `seq >` the given cursor.
+- `?view=core` — the volatile subset only: `t`, `wall_t`, `backends`, `live`,
+  `bindings`, `queue_depth`, `requests_in_flight`, `clients_active`,
+  `queued_oldest_age_s`, `fleet`. This is what a `tick` frame carries (`fleet`
+  moves every second; `meta.cost` does not, and stays in the full document).
+
+**Credential lanes** (§8): `/stats` and `/stats/stream` accept **either** an API
+key **or** the dashboard read token; `/v1/*` accepts **only** an API key. A
+server with no key configured leaves both open, exactly as `/stats` has been
+unauthenticated since v0.1 — the token protects a *protected* port, it is not a
+promise to lock every port.
 
 ### 5.4 Status event model (status module — MVC)
 
 All status reporting goes through one event bus so the console (v1), `--log-json`
-JSONL (v1), `/stats` (v1), and a future interactive dashboard / menu-bar app are
-all just Views over the same Model:
+JSONL (v1), `/stats` (v1), the dashboard + its SSE stream (v0.3), and a future
+menu-bar app are all just Views over the same Model:
 
 ```cpp
 using StatusEvent = std::variant<
@@ -533,6 +617,19 @@ process lifecycle and programmer-facing diagnostics** (startup banner, config
 errors, internal debug chatter). Module code must not render user-facing status
 state directly to console/JSON.
 
+**Delivery envelope (§5.3 `events[]`, `--log-json` JSONL, and the dashboard
+stream are the same record).** The bus event itself is a fact with no identity;
+`StatusModel` stamps each one a monotonic `seq` (per process, starting at 1) and
+the steady-clock `t` of arrival as it stores it in the catch-up ring. Any
+serialized event is therefore `{seq, t, ev, …fields}` — one field mapping
+(`event_fields()`) feeds both the JSONL line writer and the stream frame writer,
+so a record cannot mean one thing in a log file and another thing on the wire.
+`seq` is the reader's resume cursor (`?since=`, SSE `id:` / `Last-Event-ID`), and
+because it restarts at 1 when the process does, a cursor **ahead of everything
+this process has issued is not a resume point** — it belongs to a previous run
+and is treated as no cursor at all (a reader that trusted it would wait forever
+for events it had, from its own point of view, already seen).
+
 ### 5.5 Inter-module communication matrix (the contract checklist)
 
 Every cross-module call channel. New channels require amending this table
@@ -563,6 +660,8 @@ Every cross-module call channel. New channels require amending this table
 | C20 | ticker → http | `Client::reap_idle(now)` | close idle pool conns | every tick | L2 |
 | C21 | signal → all | `util::stop_requested` atomic + wakeup pipe; `Server::stop()` | shutdown | SIGINT/TERM | atomics (§4.4 whitelist) |
 | C22 | proxy → perf (app-wired fan-out, decision #33) | `status::FanoutSink{StatusModel, app::PerfTap}` → `PerfModel::ingest(backend, Sample)` | extended-Done raw signals: upstream timings + `k_admit`/`k_end` | per Done (only when the app wires a tap; Deps pointers null ⇒ channel absent) | **L9** (leaf); L3-free, same emit context as L4 |
+| C23 | ui → status | `StatusModel::snapshot(now)` + `events_since(seq)` + `events_newest()` (`ui::stats_document` is the one builder for `GET /stats`, snapshot frames and tick frames) | the whole document, or `?view=core` | per `/stats` request; per stream frame cadence (`--ui-interval` ticks, a full `snapshot` re-baseline every 10 s) | L4 read, gauges-before-L4 (§4.4). A snapshot frame's `id:` is read out of the **same** `events_since` call that produced its `events[]`, so a cursor can never be advanced past events that were not delivered |
+| C24 | ui → http | `Sink::write_chunk` (SSE frames) + `Sink::set_write_abort(pred)` (L1 server consults it before every socket write) | `snapshot` / `tick` / `event` frames, `: ping`, `retry:`, `id:` | one connection worker per open stream, for as long as the tab lives | none in ui (its slot counter is a CAS, no lock); L1 per write, released between slices. A stream that never aborts would pin a worker for the full 30 s write budget |
 
 Ownership notes: `RequestRecord` is **owned by status** (the store); proxy only
 supplies `EvRequestDone` field values. `PromptDigest` is produced by core
@@ -965,6 +1064,66 @@ States: **Unknown** (startup, before first probe), **Healthy**, **Unhealthy**.
   `/v1/models`, `/health`, `/stats` accept GET and HEAD (HEAD = same head, no
   body). Wrong method → 405 with Allow. Server suppresses body writes for HEAD
   on all llmp-generated responses. Unknown/other methods → 405/404 per routing.
+- **Routes and credential lanes (v0.3).** The full surface, and which secret (if
+  any) each one costs:
+
+  | route | methods | lane | notes |
+  |---|---|---|---|
+  | `/v1/chat/completions`, `/v1/completions` | POST | **API key** | 401 without one when any key is configured |
+  | `/v1/models` | GET, HEAD | **API key** | a `/v1` route, not a stats route: the read token does **not** open it |
+  | `/stats` | GET, HEAD | **API key or read token** | open when no key is configured (unchanged since v0.1) |
+  | `/stats/stream` | GET | **API key or read token** | SSE; **GET only** — a HEAD stream would discard every frame (the Sink HEAD rule) while still spinning a worker with no backpressure |
+  | `/health` | GET, HEAD | public | a liveness probe cannot be asked to hold a secret |
+  | `/`, `/ui`, `/ui/app.css`, `/ui/app.js` | GET, HEAD | public | `/` → 302 `/ui`; the page is what goes in a browser URL bar |
+
+  The asymmetry is the design: a monitoring page must never hold the credential
+  that can spend GPU time, so the browser's token opens the read lane **only**
+  and the API key never reaches the browser at all (the token is minted —
+  `util::random_hex(16)` — only when a key exists to keep away from it, logged
+  once at Info, and injected into the document as
+  `<meta name="llmp-ui-token" content="…">`).
+
+  Presented as `Authorization: Bearer …` **only**, never as a query parameter:
+  a token in a URL lands in access logs, proxy logs and browser history. The page
+  therefore uses `fetch()` + a hand-rolled SSE reader rather than `EventSource`,
+  which cannot send headers; the wire format stays plain SSE so `curl -N` works
+  unchanged. Comparison is constant-time (`util::constant_time_equal`).
+
+  The page and its assets are **embedded at build time** (`src/ui/*` →
+  `cmake/embed_assets.cmake`, as raw-string literals inside an
+  `add_custom_command`, so editing `app.js` rebuilds instead of silently serving a
+  configure-time embed). There is no static directory and no path resolution —
+  the asset table is an exact-match lookup over three names, so `/ui/../ui/app.js`
+  is a 404 the same way `/ui/app.wasm` is: there is nothing to traverse.
+  `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src
+  'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none';
+  form-action 'none'; frame-ancestors 'none'`, plus
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+  `Cache-Control: no-store` on the document (it carries the token); no inline
+  script or style anywhere, which is what makes injecting a secret into that
+  document safe — an injected string has no way to execute, and `frame-ancestors
+  'none'` keeps the page from being dragged into another origin that can reach
+  this port.
+
+  **`--no-ui` removes the page and the stream, never the data**: `/`, `/ui`,
+  `/ui/app.*` and `/stats/stream` 404, `/stats` is served exactly as before. The
+  pretty picture is optional; the debugging surface is not.
+
+- **`/stats/stream` framing (normative).** Response head: `text/event-stream`,
+  chunked (a stream has no `Content-Length`), `Cache-Control: no-store`,
+  `X-Accel-Buffering: no`. First body bytes announce `retry: 1000`, so a client
+  that loses the stream reconnects on the server's cadence. Frame kinds:
+  `snapshot` (the whole `GET /stats` document plus `events[]` catch-up, on
+  connect, every 10 s, and whenever the ring wrapped under the reader), `event`
+  (one `{seq,t,ev,…}` record the moment it lands), `tick` (`?view=core` on
+  `--ui-interval`), and `: ping` comments every 5 s so an idle channel still
+  proves itself alive and a dead one is noticed. `id:` is the delivery `seq`, so
+  `Last-Event-ID` resumes without a gap or a repeat. Over `--ui-max-streams` →
+  503 + `Retry-After` (each stream pins a connection worker, so the cap is a real
+  resource limit; `/stats` still answers). `--ui-stream-max-age` ages a
+  connection out **cleanly**: a farewell comment, then the chunked terminator —
+  a reader must be able to tell "the server rotated this connection" from "the
+  bytes were lost".
 - Limits: header block ≤ 32 KiB → 431; URL+query ≤ 8 KiB → 414; request body ≤
   `--max-body-bytes` (default 64 MiB — multimodal base64 payloads) → 413.
   **Accepted risk (v1):** worst-case concurrent body buffering =
@@ -1014,14 +1173,20 @@ States: **Unknown** (startup, before first probe), **Healthy**, **Unhealthy**.
 ## 9. CLI Surface (complete v1)
 
 ```
-llmp [options]
+usage: llmp [options]
 
 All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
 
+Secrets / environment: the API key can come from $LLMP_API_KEY instead of the
+command line — a key passed as a flag is visible to any local user via `ps`.
+Precedence: defaults < environment < flags (both $LLMP_API_KEY and --api-key
+add to the accepted-key set; neither set = open proxy). More options may adopt
+the LLMP_<FLAG> environment form later.
+
 Backends (at least one required):
   --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
-      URL: http://host[:port][/prefix]  (omitted port → 80; commas inside URLs
-      must be %-encoded; see §8 grammar)
+      URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
+      must be %-encoded)
       example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
 Server:
@@ -1041,16 +1206,12 @@ Routing / affinity:
   --prefix-block N                default 1024 bytes
   --warm-penalty F                default 0.25
   --no-warm-penalty
-  --retries N                     default 2 total attempts (≥ 1)
+  --retries N                     default 2 total attempts (>= 1)
 
 llama.cpp integration:
   --health-interval SEC           default 15 (poll Healthy backends); 0 disables
   --offline-probe-interval SEC    default 60 (re-probe Unhealthy backends)
-  --probe-timeout SEC             default 5; bounds the ENTIRE probe transaction
-                                  (connect + head + body) per probe, per
-                                  backend, on a dedicated non-pooled
-                                  connection — NOT the request-path read
-                                  timeout (§8, llamacpp §2)
+  --probe-timeout SEC             default 5 (entire probe transaction)
   --idle-conn-reap SEC            default 120
   --connect-timeout SEC           default 5 (DNS included)
   --erase-on-evict                default off
@@ -1060,41 +1221,70 @@ Limits / logging / status:
   --max-body-bytes N              default 64MiB
   --log-level error|warn|info|debug|trace     default info
   --log-file PATH                 default stderr; append mode; NO rotation
-                                  (external tooling assumed, §2)
   --log-json                      stderr becomes the JSONL event stream
-                                  (replaces human console lines; --log-file
-                                  logging continues per --log-level)
-  --status-interval SEC           default 10; periodic console status line;
-                                  0 disables
+  --status-interval SEC           default 10; 0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Self-tuning (M6):
   --tune off|observe|speed|load|cache
-                                  self-tuning tier (§7.1/§5.6, decisions
-                                  #35–#37); off (default) unwires the perf
-                                  pipeline: /stats and routing byte-identical
-                                  to v0.1.1; observe = collect only; speed =
-                                  hot measured tps@1 replaces the speed=
-                                  hint; load = predicted-throughput scoring
-                                  (tps@k_after, uncached prefill, queue);
-                                  cache = load + arithmetic replaces the
-                                  binary warm penalty where priced
-  --tune-min-samples N            default 20; hot gate for measurement use
-  --tune-half-life SEC            default 600; slow-EWMA half-life
-  --state-file PATH               persist perf state across restarts (§5.6);
-                                  unset = OFF (no file I/O at all); requires
-                                  --tune=observe or higher
-  --persist-bindings              also persist affinity bindings in that
-                                  same doc (§5.6, decision #38); requires
-                                  --state-file; stale-after-restart bindings
-                                  are harmless (one re-route, then re-bind)
-  --state-save-interval SEC       default 60; 0 = save on shutdown drain only
-                                  (the final drain write always happens)
+                                  default off = perf pipeline fully unwired
+                                  (routing and /stats identical to v0.1.1);
+                                  observe = collect stats, route unchanged;
+                                  speed = placement uses measured tps@1 where
+                                  hot (falls back to the speed= hint cold);
+                                  load = placement predicts completion time
+                                  (tps@k_after, prefill of uncached bytes,
+                                  queue wait) and scores throughput (§7.1);
+                                  cache = load + measured arithmetic replaces
+                                  the binary warm penalty where it can price
+                                  the stay-warm vs move trade (§7.1)
+  --tune-min-samples N            default 20; hot gate: samples in a stat bin
+                                  before a measurement outranks its hint
+  --tune-half-life SEC            default 600; EWMA half-life of the estimates
+  --state-file PATH               persist perf stats across restarts (requires
+                                  --tune=observe+); unset = OFF (no file I/O)
+  --persist-bindings              also persist affinity bindings in the state
+                                  file (requires --state-file); reload is
+                                  best-effort — a llama restart voids KV, and
+                                  one stale binding only mis-routes one request
+  --state-save-interval SEC       default 60 (final write always happens
+                                  during shutdown drain); 0 = shutdown only
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older
-                                  than this are ignored on load (§5.6)
-  -h, --help                      usage; -V, --version →
-                                  "llmp <version> (<build type>, <compiler>)"
-                                  from llmp/version.hpp (version.hpp is the
-                                  single source of the version constant)
+                                  than this are ignored
+
+Dashboard (browser status page + JSON/SSE stats):
+  --no-ui                         serve no dashboard: /ui and /stats/stream
+                                  answer 404. GET /stats exists either way, and
+                                  so does --ui-slots polling: it feeds that
+                                  document, not just the page
+  --ui-token TOKEN                credential for /stats and /stats/stream (a
+                                  separate, read-only credential: the API key is
+                                  NEVER sent to a browser, and the page cannot
+                                  perform any mutation). $LLMP_UI_TOKEN is the
+                                  `ps`-invisible form; unset = a random token is
+                                  minted at startup and logged once. The page is
+                                  handed it automatically, which means anyone who
+                                  can reach the listen port can READ stats
+                                  (default bind 127.0.0.1; remote use is
+                                  ssh-tunnel-only, §2)
+  --ui-interval SEC               default 1; stream tick cadence
+  --ui-max-streams N              default 4 concurrent streams; each holds one
+                                  worker thread (counts against --max-clients)
+  --ui-stream-max-age SEC         default 3600; the page reconnects on close, so
+                                  a half-open tab cannot hold a thread forever;
+                                  inf = never close on age
+  --ui-slots                      poll llama-server /slots for the per-slot KV
+                                  panel (on by default; needs llama-server run
+                                  with slot reporting — one that answers 501 is
+                                  asked once, ever, and reported "unsupported")
+  --no-ui-slots                   do not poll /slots at all — this, not --no-ui,
+                                  is the flag that stops that backend traffic
+  --ui-slots-interval SEC         default 2 (own cadence on the health-poller
+                                  thread, healthy backends only, each read
+                                  bounded by --probe-timeout)
+  -h, --help                      show this help
+  -V, --version                   show version
 ```
 
 Exit codes: 0 clean shutdown; 2 usage/config error; 3 listen failure.
@@ -1112,6 +1302,7 @@ environment wins over compiled defaults. Environment variables use the
 | Env var | Equivalent | Notes |
 |---|---|---|
 | `LLMP_API_KEY` | `--api-key` (deprecated) | Single Bearer key. Set-but-empty behaves as unset. Additive: `LLMP_API_KEY` **and** any `--api-key` flags together form the accepted set; only an empty set means an open proxy. |
+| `LLMP_UI_TOKEN` | `--ui-token` | The dashboard **read** credential (§8 lanes). Same set-but-empty rule, same `ps` rationale. Unset *and* a key configured ⇒ llmp mints a random one and prints it once, so this variable is how an operator pins the value instead of reading a log line. Unset *and* no key ⇒ no token at all: the read lane is already open, and printing a secret nobody needs is its own exposure. |
 
 `LLMP_API_KEY` exists so the key need not appear in `argv`: anything in
 `argv` is world-readable via `/proc/<pid>/cmdline` (`ps`), whereas the process
@@ -1120,12 +1311,12 @@ root — strictly stronger. It is **not** a security boundary (§2); remote use
 remains SSH-tunnel-only. The key is read once at startup in `parse_args`, the
 sole writer of `Options`.
 
-v1 defines **only** `LLMP_API_KEY` as an environment source: it is the system's
-only secret (no upstream/backend key is sent in v1 — proxy §2 step 7). All
-other settings stay on the command line (or the reserved `--config-file` hook
-point, §5.1). Deployments pass those via `ExecStart`; systemd should inject the
-secret through `EnvironmentFile=` (a `0600 root:root` file), never an inline
-`Environment=` (the unit file is world-readable).
+Environment sources are **only** the two secrets above (no upstream/backend key
+is sent in v1 — proxy §2 step 7). All other settings stay on the command line
+(or the reserved `--config-file` hook point, §5.1). Deployments pass those via
+`ExecStart`; systemd should inject the secrets through `EnvironmentFile=` (a
+`0600 root:root` file), never an inline `Environment=` (the unit file is
+world-readable).
 
 ## 10. Module Decomposition
 
@@ -1148,6 +1339,17 @@ the headers it depends on are frozen):
 helpers kept adjacent; its logic stays I/O-free and clock-injected. `status` is a
 leaf-ish infrastructure module (event bus + views, §5.4): `core`/`proxy` depend on
 it for the `StatusSink`/event types only — `status` never calls into them.
+
+The **dashboard** (v0.3) does not add a module. Its server half is one component
+of `proxy` (`src/proxy/src/ui.cpp` + `include/llmp/proxy/ui.hpp`): route
+classification, the two credential lanes, the embedded-asset responder, and the
+SSE stream loop. The page itself (`src/ui/dashboard.html`, `app.css`, `app.js` —
+no framework, no build step, no third-party script) is turned into C++ string
+literals by `cmake/embed_assets.cmake`, a build step of `llmp_proxy` rather than
+a module: the deliverable stays one binary, so the assets are compiled in and
+there is no directory on disk to serve, traverse, or accidentally leave
+world-readable. `proxy` gains no new dependency for it (`util::random_hex` for
+the mint, `json` for documents, `http::Sink` for frames).
 
 ## 11. Milestones
 
@@ -1184,7 +1386,21 @@ it for the `StatusSink`/event types only — `status` never calls into them.
 - **ssh tunnels:** subprocess supervisor owning `ssh -N -L` per backend; treat
   tunnels as a `Backend` URL source with health gating — registry needs no change.
 - **Config file:** `--config` loader populating `Options` from our own `json`.
-- **Status bar / dashboard:** implement as a `status::View` — in-process (link a
-  second `llmp` build target later) or out-of-process: a menu-bar app tails the
-  `--log-json` JSONL event stream and polls `/stats`. The event schema is the
-  contract; no core/proxy changes required.
+- **Status bar:** a menu-bar app remains unimplemented and needs nothing new:
+  it tails the `--log-json` JSONL event stream and polls `/stats` — the event
+  schema (§5.4, one field mapping for both envelopes) is the contract, and no
+  core/proxy change is required. The in-process consumer already exists: the
+  dashboard (§8) reads the same document.
+- **Admin / mutations:** the dashboard is a *reader*, and the design keeps it
+  that way without forbidding the alternative. `/stats` publishes
+  `capabilities[]` — the list of mutations this build accepts, **empty in v0.3**
+  — so a future page discovers what it may offer instead of assuming a version
+  implies an endpoint. The lanes are already separated along exactly the axis a
+  mutation needs: the browser holds a read token that cannot spend inference, and
+  anything that changes state would join the API-key lane (or a third lane with
+  its own token), never the read lane. The stream's wire format is plain SSE and
+  the document is already versioned (`schema`), so a mutation surface is additive
+  to both: new capability names, new POST routes, no change to what a reader
+  sees. What must NOT happen is widening the read lane "temporarily" — the
+  property that makes putting llmp in a browser URL bar safe is that the
+  credential the page holds can only ever read.

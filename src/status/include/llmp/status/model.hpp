@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <llmp/status/aggregate.hpp>
 #include <llmp/status/events.hpp>
 #include <llmp/util/ring.hpp>
 #include <llmp/util/time.hpp>
@@ -16,8 +17,25 @@ namespace llmp::status {
 
 class StatusModel : public StatusSink {          // thread-safe
  public:
+  // Tokens/s as the dashboard reads it: the measured 15-second window it puts on
+  // the headline and plots, the smoothed value and three load averages beside it,
+  // and the best one-second bucket since start. All six are one Throughput read
+  // at the snapshot instant (§5.3). The two 15-second figures are different
+  // animals on purpose: `win15` COUNTS the last 15 seconds and reaches exactly 0
+  // when the fleet goes quiet, `smooth` DECAYS them like top's load averages, so
+  // a burst that has passed stays on the screen while it is still 5% of the truth
+  // (aggregate.hpp explains what each buys).
+  struct RateSnap {
+    double smooth = 0, win15 = 0, m1 = 0, m5 = 0, m15 = 0, peak = 0;
+  };
   struct LiveReq { std::string session, backend; uint64_t tokens;
-                   double est_tps; util::TimePoint start, last_progress; };
+                   double est_tps; util::TimePoint start, last_progress;
+                   // v0.3 dashboard: the in-flight row needs what the console
+                   // line never printed — the request size, and whether this is
+                   // a stream (a non-stream row has no decode progress).
+                   uint64_t req_bytes = 0; bool stream = false;
+                   std::string kind;   // "chat" | "completion"
+  };
   struct Record {  // request history entry — status OWNS this shape
                    // (llmp-spec §5.3); proxy supplies values via EvRequestDone
     util::TimePoint t_start, t_head, t_first_token, t_end;
@@ -27,15 +45,41 @@ class StatusModel : public StatusSink {          // thread-safe
   };
   struct BindingInfo { std::string session /* truncated */, backend;
                        size_t depth; util::TimePoint last_seen; };
+  // One KV slot, as the backend's own /slots endpoint described it (v0.3). The
+  // shape is status's OWN: the model must not learn llamacpp's types just to
+  // carry a panel, and a poll that reported fewer fields still renders.
+  struct SlotSnap { int64_t id; std::string state;
+                    int64_t n_ctx, n_prompt, n_cache, n_predict;
+                    bool cache_prompt; bool prefill_only; };
   struct BackendSnap { std::string name, url; int slots, active, queued;
                        bool healthy; std::string warm_holder, last_error;
                        util::TimePoint last_ok, last_down_since /*epoch if up*/;
                        double tps_now;         // sum of live reqs on this backend
                        double tok_per_s_ewma;  // EWMA over completed records
                        uint64_t erase_count;   // via gauge pull (C18)
-                       double oldest_lease_age_s; };  // longest-held active lease
-                       // on this backend, 0 if none — stall observability,
-                       // pinned §5.3 field list, pulled via C18 (Router::snapshot)
+                       double oldest_lease_age_s;
+                       // longest-held active lease on this backend, 0 if none —
+                       // stall observability, pinned §5.3, pulled via C18
+                       // ---- KV slot detail (v0.3, --ui-slots): also C18-pulled,
+                       // never event-fed, because it comes from a POLL whose
+                       // freshness is part of the value ----
+                       // slots_state is why the panel is empty when it is empty,
+                       // so an operator reads an explanation instead of guessing
+                       // between "idle fleet", "old llama-server" and "polling is
+                       // off": off|pending|unavailable|unsupported|ok.
+                       // slots_age_s is the age of the last GOOD read (-1 = never,
+                       // and never a lie about freshness on a failed poll);
+                       // slots_note carries the failure the panel should name.
+                       std::string slots_state = "off";
+                       double slots_age_s = -1.0;
+                       std::string slots_note;
+                       std::vector<SlotSnap> slots_detail;
+                       // ---- load and the ledger (v0.3 dashboard). Event-fed,
+                       // unlike the polled KV rows: every number below came from
+                       // an arrival this model was told about. ----
+                       RateSnap rate;         // smoothed tokens/s (aggregate.hpp)
+                       Totals totals;         // since start, exact
+                     };
   struct Snapshot { std::vector<BackendSnap> backends;
                     std::vector<LiveReq> live;
                     std::vector<BindingInfo> bindings;  // newest last_seen first,
@@ -45,6 +89,13 @@ class StatusModel : public StatusSink {          // thread-safe
                     double queued_oldest_age_s; // head-of-queue waiter age,
                                                 // global (C18 gauge; §5.3)
                     std::vector<Record> recent; // ring contents, newest first
+                    // ---- fleet-wide load and ledger (v0.3 dashboard). The
+                    // rates come from the fleet's OWN meter (so its peak is a
+                    // peak of the fleet, not a sum of per-backend peaks), and
+                    // the averages are the exact sum of the backends' kernels —
+                    // linearity makes those two statements agree (aggregate.hpp).
+                    RateSnap fleet_rate;
+                    Totals fleet_totals;
                     util::TimePoint t; };
   void emit(const StatusEvent&) override;       // applies event to state
   Snapshot snapshot(util::TimePoint now) const;
@@ -59,8 +110,17 @@ class StatusModel : public StatusSink {          // thread-safe
   // stays the only STATE read path, status.md §4). Each View keeps its own
   // cursor (last seq seen; 0 = "from the beginning"); ring drops oldest
   // under pressure (bounded memory). Returned oldest→newest.
-  struct IndexedEvent { uint64_t seq; StatusEvent ev; };
+  // `t` is the arrival stamp emit() gives every event (see the NOTE there): the
+  // /stats events[] and SSE frames must render an age, and a ring entry that
+  // only carries a payload would render "0s ago" for all of them.
+  struct IndexedEvent { uint64_t seq; util::TimePoint t; StatusEvent ev; };
   std::vector<IndexedEvent> events_since(uint64_t seq) const;
+  // Highest delivery seq issued so far (0 = nothing emitted). The stream needs
+  // it to tell "you are all caught up" apart from "that cursor is from a
+  // previous run of this process" — seq restarts at 1 when llmp restarts, and a
+  // reader resuming from a stale high number would otherwise wait forever for
+  // events that, from its point of view, already happened.
+  uint64_t events_newest() const;
 
  private:
   // Real mutable state (L4-guarded). NOTE(m0): placeholder comment superseded
@@ -79,6 +139,10 @@ class StatusModel : public StatusSink {          // thread-safe
     util::TimePoint last_ok{};
     util::TimePoint last_down_since{};  // epoch while up (contract above)
     double tok_ewma = 0.0;            // EWMA (α=0.3) over done-record tps
+    // ---- v0.3 dashboard: load and the ledger, fed by the same events ----
+    Throughput rate;                  // tokens/s, load-average windows
+    Totals totals;                    // since start; .peak_active is this
+                                      // mirror's high-water active count
   };
   struct Sample { util::TimePoint t; uint64_t tokens; };
   struct TpsEstimator {               // status.md §4: 2 s sliding window,
@@ -91,6 +155,8 @@ class StatusModel : public StatusSink {          // thread-safe
     uint64_t tokens = 0;
     uint64_t req_bytes = 0;           // from EvRequestStart (Done has no
                                       // req_bytes field — carried to Record)
+    bool stream = false;              // v0.3: from EvRequestStart, for /stats
+    std::string kind;                 // "chat" | "completion"
     util::TimePoint start{}, last_progress{};
     TpsEstimator tps;
   };
@@ -111,6 +177,12 @@ class StatusModel : public StatusSink {          // thread-safe
     uint64_t seq_dropped = 0;             // events dropped from ring front
     int global_queue = 0;                 // EvQueue backend == ""
     bool have_global_queue = false;
+    // v0.3 dashboard: the fleet's OWN throughput meter. Its averages are the
+    // same numbers you get by adding the backends' (kernels are linear — the
+    // test pins it), but its peak is the peak of the whole fleet in one second,
+    // which no sum of per-backend peaks can give.
+    Throughput fleet_rate;
+    int64_t fleet_peak_active = 0;    // high-water of live.size() == in_flight
   };
   std::function<void(Snapshot&)> pull_gauges_;  // M0 placeholder state
   mutable Impl impl_;                  // L4-guarded; const snapshot()/

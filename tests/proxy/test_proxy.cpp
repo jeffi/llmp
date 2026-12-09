@@ -60,9 +60,28 @@ TEST(classify_routes_matrix) {
            static_cast<int>(Classified::Kind::Unknown));
   CHECK_EQ(static_cast<int>(classify(make_req(Method::Post, "/v1/embeddings")).kind),
            static_cast<int>(Classified::Kind::Unknown));
-  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/")).kind),
-           static_cast<int>(Classified::Kind::Unknown));
   CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/health/deep")).kind),
+           static_cast<int>(Classified::Kind::Unknown));
+  // The dashboard routes (v0.3). classify() reports them unconditionally:
+  // whether --no-ui DISABLES serving them is the handler's decision, so the
+  // path→route map stays a pure function of the path.
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/")).kind),
+           static_cast<int>(Classified::Kind::Index));
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/ui")).kind),
+           static_cast<int>(Classified::Kind::Ui));
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/ui/app.css")).kind),
+           static_cast<int>(Classified::Kind::Ui));
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/ui/app.js")).kind),
+           static_cast<int>(Classified::Kind::Ui));
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/stats/stream")).kind),
+           static_cast<int>(Classified::Kind::StatsStream));
+  // The asset table is exact-match, so nothing walks off it: no sibling path,
+  // and no traversal (there is no filesystem to traverse TO).
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/ui/app.wasm")).kind),
+           static_cast<int>(Classified::Kind::Unknown));
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/ui/../app.js")).kind),
+           static_cast<int>(Classified::Kind::Unknown));
+  CHECK_EQ(static_cast<int>(classify(make_req(Method::Get, "/stats/streamed")).kind),
            static_cast<int>(Classified::Kind::Unknown));
   // Trailing slash canonicalizes to the same route (interpretation pinned in
   // pipeline.cpp: strip ONE trailing slash; root exempt).

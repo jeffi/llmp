@@ -57,23 +57,77 @@ llama-server -m models/Qwen3-4B-Q4_K_M.gguf --port 18001 -np 2 --slots &
 # 2. one llmp in front of it
 ./build/mac-release/llmp --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
-# 3. ask it (add "stream": true for SSE — relayed flush-per-chunk)
+# 3. watch it (no install: the page is compiled into the binary)
+open http://127.0.0.1:8108/ui
+
+# 4. ask it (add "stream": true for SSE — relayed flush-per-chunk)
 curl -N http://127.0.0.1:8108/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-4b","messages":[{"role":"user","content":"ping"}],"stream":true}'
 ```
 
 Endpoints: `POST /v1/chat/completions`, `POST /v1/completions`,
-`GET /v1/models`, `GET /health`, `GET /stats`. The response header
+`GET /v1/models`, `GET /health`, `GET /stats` (+ `GET /stats/stream`, and the
+dashboard at `/ui`). The response header
 `X-LLMP-Backend` names the backend that served the request
 (`--no-backend-header` opts out). For a three-instance test topology on one
 machine see [`scripts/topology-llama.sh`](scripts/topology-llama.sh); for
 OpenCode end-to-end acceptance, [`scripts/smoke-opencode.sh`](scripts/smoke-opencode.sh).
 
+## Dashboard
+
+Open **<http://127.0.0.1:8108/ui>** — `/` redirects there. Running llmp is
+running the monitor: the page, its stylesheet and its script are compiled into
+the binary and served from the same port as the API, so there is nothing to
+install, no static directory, no node_modules, and no second process to keep
+alive. Remote? The same ssh tunnel that carries the API carries the page:
+
+```sh
+ssh -L 8108:localhost:8108 host   # then browse http://127.0.0.1:8108/ui
+```
+
+What it shows: per-backend slot bars (one cell per KV slot, htop-style) with an
+activity sparkline, and below them the **KV strip** — one column per slot filled
+by how much context that slot is actually holding, because "3/8 busy" hides the
+thing that matters: a slot can be idle while carrying someone's 6 000-token
+session, which is why their next request is fast and why you should not restart
+that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
+default) and says how old the read is, and when there is nothing to show it says
+why (`--no-ui-slots`, or a llama-server with no slot endpoint). The polling feeds
+`/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
+is the flag that stops the backend traffic. Plus: in-flight
+and fleet tok/s graphs, the requests in flight with their live token counts,
+recently completed requests (ttft, duration, abort and upstream flags), the
+session→backend affinity table, and the status event log with its resume cursor.
+Keys: `p` pause, `g` graphs, `e` clear events, `1`–`4` graph window, `?` help.
+It follows the OS light/dark theme.
+
+It reads the same two endpoints you can read by hand — push over SSE, falling
+back to polling `/stats` if the stream is unavailable (`--no-ui`, or a proxy in
+between that buffers):
+
+```sh
+curl -N localhost:8108/stats/stream      # snapshot / tick / event frames, plain SSE
+curl -s 'localhost:8108/stats?since=0'   # the same document, one shot, with catch-up
+```
+
+**The page holds a read credential, not your API key.** If an API key is
+configured, llmp mints a separate dashboard token at startup (printed once, at
+Info) and hands the page that instead; the key never reaches the browser, so a
+tab looking at the monitor cannot spend inference. The token opens `/stats` and
+`/stats/stream` only — `/v1/*` still demands the key. Pin the value with
+`$LLMP_UI_TOKEN` if you would rather not read it out of the log. With no API key
+configured, `/stats` stays unauthenticated exactly as it has been since v0.1.
+
+The page is three files with no framework, no build step and no third-party
+script (`src/ui/`), and it is served with `Content-Security-Policy: default-src
+'none'; script-src 'self'; style-src 'self'` — which is only credible because
+there is no inline script anywhere and nothing cross-origin to fetch.
+
 ## CLI reference
 
-Generated verbatim from `llmp --help` (output as of v0.2.0; regenerate with
-`llmp --help`).
+Generated verbatim from `llmp --help` (output as of v0.3; regenerate with
+`llmp --help` and paste — this block is documentation, not a duplicate of argparse).
 
 ```
 usage: llmp [options]
@@ -128,6 +182,64 @@ Limits / logging / status:
   --status-interval SEC           default 10; 0 disables
   --no-request-log                suppress per-request "done" console lines
   --no-backend-header             omit X-LLMP-Backend response header
+
+Self-tuning (M6):
+  --tune off|observe|speed|load|cache
+                                  default off = perf pipeline fully unwired
+                                  (routing and /stats identical to v0.1.1);
+                                  observe = collect stats, route unchanged;
+                                  speed = placement uses measured tps@1 where
+                                  hot (falls back to the speed= hint cold);
+                                  load = placement predicts completion time
+                                  (tps@k_after, prefill of uncached bytes,
+                                  queue wait) and scores throughput (§7.1);
+                                  cache = load + measured arithmetic replaces
+                                  the binary warm penalty where it can price
+                                  the stay-warm vs move trade (§7.1)
+  --tune-min-samples N            default 20; hot gate: samples in a stat bin
+                                  before a measurement outranks its hint
+  --tune-half-life SEC            default 600; EWMA half-life of the estimates
+  --state-file PATH               persist perf stats across restarts (requires
+                                  --tune=observe+); unset = OFF (no file I/O)
+  --persist-bindings              also persist affinity bindings in the state
+                                  file (requires --state-file); reload is
+                                  best-effort — a llama restart voids KV, and
+                                  one stale binding only mis-routes one request
+  --state-save-interval SEC       default 60 (final write always happens
+                                  during shutdown drain); 0 = shutdown only
+  --stat-ttl SEC                  default 604800 (7 d); loaded samples older
+                                  than this are ignored
+
+Dashboard (browser status page + JSON/SSE stats):
+  --no-ui                         serve no dashboard: /ui and /stats/stream
+                                  answer 404. GET /stats exists either way, and
+                                  so does --ui-slots polling: it feeds that
+                                  document, not just the page
+  --ui-token TOKEN                credential for /stats and /stats/stream (a
+                                  separate, read-only credential: the API key is
+                                  NEVER sent to a browser, and the page cannot
+                                  perform any mutation). $LLMP_UI_TOKEN is the
+                                  `ps`-invisible form; unset = a random token is
+                                  minted at startup and logged once. The page is
+                                  handed it automatically, which means anyone who
+                                  can reach the listen port can READ stats
+                                  (default bind 127.0.0.1; remote use is
+                                  ssh-tunnel-only, §2)
+  --ui-interval SEC               default 1; stream tick cadence
+  --ui-max-streams N              default 4 concurrent streams; each holds one
+                                  worker thread (counts against --max-clients)
+  --ui-stream-max-age SEC         default 3600; the page reconnects on close, so
+                                  a half-open tab cannot hold a thread forever;
+                                  inf = never close on age
+  --ui-slots                      poll llama-server /slots for the per-slot KV
+                                  panel (on by default; needs llama-server run
+                                  with slot reporting — one that answers 501 is
+                                  asked once, ever, and reported "unsupported")
+  --no-ui-slots                   do not poll /slots at all — this, not --no-ui,
+                                  is the flag that stops that backend traffic
+  --ui-slots-interval SEC         default 2 (own cadence on the health-poller
+                                  thread, healthy backends only, each read
+                                  bounded by --probe-timeout)
   -h, --help                      show this help
   -V, --version                   show version
 ```
@@ -147,9 +259,10 @@ Notes on the non-obvious parts:
   by the same user or root). `--api-key` still works but is **deprecated** (it
   prints a one-time warning) and remains available for repeatable multi-key
   setups; `$LLMP_API_KEY` and `--api-key` both add to the accepted set. The key
-  is checked as `Authorization: Bearer` on everything except `/health`, and is a
-  convenience gate, **not** a security boundary — remote access is SSH-tunnel-only
-  (see below).
+  is checked as `Authorization: Bearer` on `/v1/*`; `/stats` and `/stats/stream`
+  also accept the dashboard token (see **Dashboard** above), and `/health`, `/`
+  and the dashboard assets need nothing. It is a convenience gate, **not** a
+  security boundary — remote access is SSH-tunnel-only (see below).
 - **`--health-interval 0`** disables probing entirely: backends start Healthy
   ("trust mode"). `--cache-reserve 0` disables the warm-cache reservation
   window.
@@ -168,38 +281,115 @@ conversation, one taddy serving, one idle:
 
 ```json
 {
+  "schema": 1,
+  "t": 4212.6, "wall_t": 1762285002.9,
+  "meta": {
+    "version": "0.3.0", "build": "Release", "listen": "127.0.0.1:8108",
+    "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
+    "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
+    "cost": { "usd_per_m_prompt": 1.5, "usd_per_m_completion": 5.0,
+      "usd_per_m_cache_read": 0.15,
+      "basis": "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $0.15/M cache read, $5.00/M completion)" }
+  },
   "backends": [
     {
       "name": "jaguar", "url": "http://127.0.0.1:18001",
       "slots": 2, "active": 1, "queued": 1, "healthy": true,
       "warm_holder": "p3f7d9a1c55e02b8", "last_error": "", "down_since": 0,
-      "tps_now": 38.4, "tok_per_s_ewma": 36.1, "erase_count": 0,
-      "oldest_lease_age_s": 4.2
+      "tps_now": 38.4, "tok_per_s_ewma": 36.1,
+      "tps_smooth": 34.9, "tps_15s": 36.0, "tps_1m": 21.4, "tps_5m": 6.9, "tps_15m": 2.8,
+      "tps_peak": 44, "erase_count": 0, "oldest_lease_age_s": 4.2,
+      "slots_state": "ok", "slots_age_s": 0.4, "slots_note": "",
+      "slots_detail": [
+        { "id": 0, "state": "processing", "n_ctx": 8192, "n_prompt": 2110,
+          "n_cache": 2391, "n_predict": 128, "cache_prompt": true },
+        { "id": 1, "state": "idle", "n_ctx": 8192, "n_prompt": 0,
+          "n_cache": 6104, "n_predict": 0, "cache_prompt": true }
+      ],
+      "totals": { "requests": 431, "requests_timed": 429, "tokens_in": 1180400,
+        "tokens_out": 96120, "tokens_cached": 1092300, "cache_hit": 0.9254,
+        "head_avg_s": 0.34, "usd_priced": 0.7766, "peak_active": 2 }
     },
     {
       "name": "taddy-1", "url": "http://127.0.0.1:18002",
       "slots": 1, "active": 0, "queued": 0, "healthy": true,
       "warm_holder": "p9c02e4a77b1d6f5", "last_error": "", "down_since": 0,
-      "tps_now": 0, "tok_per_s_ewma": 17.9, "erase_count": 0,
-      "oldest_lease_age_s": 0
+      "tps_now": 0, "tok_per_s_ewma": 17.9,
+      "tps_smooth": 0, "tps_15s": 0, "tps_1m": 0, "tps_5m": 0, "tps_15m": 0, "tps_peak": 26,
+      "erase_count": 0, "oldest_lease_age_s": 0,
+      "totals": { "requests": 512, "requests_timed": 512, "tokens_in": 2019400,
+        "tokens_out": 210380, "tokens_cached": 1888100, "cache_hit": 0.935,
+        "head_avg_s": 0.29, "usd_priced": 1.5321, "peak_active": 1 }
     }
   ],
   "bindings": 3, "queue_depth": 1, "requests_in_flight": 1,
   "clients_active": 12, "queued_oldest_age_s": 2.5,
+  "fleet": {
+    "tps_now": 38.4, "tps_smooth": 34.9, "tps_15s": 36.0, "tps_1m": 21.4,
+    "tps_5m": 6.9, "tps_15m": 2.8, "tps_peak": 52,
+    "totals": { "requests": 943, "requests_timed": 941, "tokens_in": 3199800,
+      "tokens_out": 306500, "tokens_cached": 2980400, "cache_hit": 0.9314,
+      "head_avg_s": 0.313, "usd_priced": 2.3087, "peak_active": 3 }
+  },
   "bindings_view": [
     { "session": "p3f7d9a1c55e02b8", "backend": "jaguar",
-      "depth": 6, "last_seen": 1762285001.25 }
+      "depth": 6, "last_seen": 4211.1 }
+  ],
+  "live": [
+    { "session": "p1a4be93", "backend": "jaguar", "kind": "chat", "stream": true,
+      "t_start": 4208.4, "t_last": 4211.0, "tokens": 41, "est_tps": 38.4,
+      "req_bytes": 21374 }
   ],
   "recent": [
-    { "t_start": 1762285000.1, "t_head": 1762285000.34,
-      "t_first_token": 1762285000.9, "t_end": 1762285002.7,
+    { "t_start": 4200.1, "t_head": 4200.34,
+      "t_first_token": 4200.9, "t_end": 4202.7,
       "session": "p9c02e4a77b1d6f5", "backend": "taddy-1",
       "req_bytes": 21374, "resp_bytes": 4021, "sse_events": 96,
       "status": 200, "client_aborted": false, "upstream_failed": false,
       "retried": false, "tps": 18.2 }
-  ]
+  ],
+  "events": [
+    { "seq": 118, "t": 4208.4, "ev": "start", "session": "p1a4be93",
+      "backend": "jaguar", "kind": "chat", "stream": true, "req_bytes": 21374 }
+  ],
+  "capabilities": []
 }
 ```
+
+`events[]` appears only with `?since=` (or on the stream's snapshot frame); the
+`live` row's `est_tps` is what the `tps_now` column on its backend sums up — and
+`tps_now` is the only tokens/s on this page built that way, which is why it is not
+the headline (see "Load and the ledger" below).
+
+**Timestamps are uptime, not wall time.** Every stamp in the document — `t`,
+`recent[].t_*`, `live[].t_start`, `events[].t`, `bindings_view[].last_seen` — is
+seconds since llmp started, so ages are `t - ts` against a clock that cannot jump
+because someone set the system time. `wall_t` says what `t` was in Unix epoch
+seconds, which is what lets a reader that is not this process (a browser) render
+"4 minutes ago" and keep aging rows between documents.
+
+**The v0.3 envelope** (additive — the fields above keep their positions):
+
+| field | meaning |
+|---|---|
+| `schema` | document version, `1`. Additive fields never bump it; a bump means a reader must change. |
+| `t` / `wall_t` | the instant this document was built, in the two units above. |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s}` — what is running, and how often the volatile parts refresh (the stream's tick and the KV poll's cadence are separate numbers because they are separate flags) |
+| `live` | requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` is the most recent progress event, so a stalled stream is visible as age-without-tokens). |
+| `events` | the catch-up ring (`{seq, t, ev, …}`, oldest first) — present only when asked: `?since=<seq>`, or the stream's snapshot frame. `seq` restarts at 1 when the process does, so a cursor from a previous run is treated as no cursor at all rather than freezing a reader that waits for events it already has. |
+| `fleet` | the fleet's own load windows and since-start ledger: `{tps_now, tps_smooth, tps_1m, tps_5m, tps_15m, tps_peak, totals}` (below). Ships on `tick` frames too, so a streaming reader gets a smoothed rate without a second request. |
+| `capabilities` | mutations this build accepts. **Empty**: the dashboard reads and nothing else. Published so a future UI can discover what it may offer instead of inferring it from a version number. |
+
+Query parameters, both optional and both **ignored rather than rejected** —
+`/stats` is a surface people type into by hand, so a typo in a query must not
+cost them the data they came for:
+
+- `?since=<seq>` — include `events[]` for everything after that delivery seq.
+- `?view=core` — the volatile subset only (`t`, `wall_t`, `backends`, `live`,
+  `bindings`, `queue_depth`, `requests_in_flight`, `clients_active`,
+  `queued_oldest_age_s`, `fleet`): what a `tick` frame carries. `fleet` is inside
+  the cut because it moves every second; `meta.cost` is outside it, because a rate
+  that changed while the page was open would be a different conversation.
 
 **Per-backend** (`backends[]`):
 
@@ -215,9 +405,17 @@ conversation, one taddy serving, one idle:
 | `last_error` | detail of the last failure, `""` when clean | `""` |
 | `down_since` | epoch seconds of the last Healthy→Unhealthy transition; `0` = up | `0` |
 | `tps_now` | summed live-request tok/s estimates (SSE event rate; prefers llama.cpp's `timings.predicted_per_second` when present) | `38.4` |
-| `tok_per_s_ewma` | EWMA of tok/s over completed requests (feeds future measured routing) | `36.1` |
+| `tok_per_s_ewma` | EWMA of tok/s over **completed** requests (feeds future measured routing). Not a fleet rate: it is how fast one request ran, and the only figure here that says how fast the hardware decodes | `36.1` |
+| `tps_smooth` | tokens/s over a 15-second exponential window fed by the token **arrivals** themselves — the headline number and the graph's series. `tps_now` is a sum of per-request estimates: `0` for a stream's first seconds, a step when a request starts, whatever the survivors say when one finishes. Same traffic, without the geometry of how it was cut up | `34.9` |
+| `tps_1m` `tps_5m` `tps_15m` | the same kernel at 1-, 5- and 15-minute windows — top's load averages, for tokens. 1 m says a backend is busy; 15 m says it has been busy long enough to be worth routing around. All of them decay as a function of the instant **read**, so an idle fleet falls to zero with no timer and no monitoring thread | `21.4` |
+| `tps_peak` | highest one-second bucket since llmp started. Counted in whole seconds because the claim is tokens-per-**second**: a 100-token chunk flushed in 10 ms is 10 000 tok/s for 10 ms and a peak of 100 for the second that holds it. The bucket a stream ends in is never closed by a later token, so a peak is a FLOOR, never an overstatement | `44` |
+| `totals` | since-start counts over completed requests — see "Load and the ledger" | see below |
 | `erase_count` | successful `POST /slots {action:"erase"}` calls issued for evicted bindings (`--erase-on-evict`) | `0` |
 | `oldest_lease_age_s` | age of the longest-held active lease; `0` when idle — wedged-request visibility | `4.2` |
+| `slots_state` | why the KV panel shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (this llama-server has no `/slots`), `off` (`--no-ui-slots`; `--no-ui` does not imply it — the polling feeds `/stats`, which survives it) | `"ok"` |
+| `slots_age_s` | age of the last good `/slots` read; `-1` when there is none to date. A polled value is only true of its own instant, so the age ships with it | `0.4` |
+| `slots_note` | the failure or reason, verbatim (`"slots endpoint disabled (HTTP 501)"`); empty when `ok` | `""` |
+| `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` (or `n_prompt == -1`) means the backend did not report it (not "empty") | see above |
 
 **Totals** (root):
 
@@ -228,6 +426,66 @@ conversation, one taddy serving, one idle:
 | `requests_in_flight` | requests inside the pipeline | `1` |
 | `clients_active` | open client connections | `12` |
 | `queued_oldest_age_s` | wait time of the head-of-queue waiter; `0` when no queue | `2.5` |
+| `fleet` | load windows + ledger for the whole fleet. The windows are fed by the fleet's own arrivals, which is **the same number** as the sum of the backends — an exponential kernel is linear — so the header and the cards cannot disagree. `tps_peak` is the fleet's own busiest second and can exceed every backend's (two backends busy in the same second is one fast fleet-second); `totals.peak_active` is the most live sessions held at one instant, so it is neither the sum nor the max of the per-backend peaks | see below |
+
+### Load and the ledger
+
+Every rate on this page is an estimate of **now**; the ledger is a **count** of the
+run. They are built differently on purpose.
+
+The load windows are an exponential kernel over the arrival process, normalised by
+its own area — `rate(t) = ∫ tokens(τ)·e^-(t-τ)/T dτ / T` — which is the same
+construction as `top`'s 1/5/15-minute load averages, applied to tokens:
+
+- **A steady fleet reads true.** The kernel's area is 1, so a constant R reads R on
+  every window: not 12 because an estimator is slow to learn, not 400 because a
+  chunk landed. (Tokens arrive in lumps — llmp throttles progress to one event per
+  second per stream — so the reading carries a bias of about Δ/2T: ~3% under on the
+  15-second window, a fraction of a percent on the minute and above.)
+- **No timer.** The kernel decays as a function of the instant READ. Nothing ticks,
+  so an idle fleet's rate falls to zero on its own and every reader — stream, poll,
+  one `curl` — sees the value for its own instant. llmp has no monitoring thread to
+  do the ticking, and a snapshot rendered with a stamp older than the newest event
+  reads the undecayed sum rather than something inflated.
+- **Linear,** so `fleet` is the sum of the backends and the two cannot drift.
+
+**The since-start ledger** (`totals`, on every backend and in `fleet`) counts
+`EvRequestDone`, exactly one event per request, streamed or not (§7.3), and takes
+its token figures from the upstream's own response `timings`. Nothing here decays,
+and all of it **resets when llmp restarts**: a ledger for this run, not a database.
+
+| field | meaning | example |
+|---|---|---|
+| `requests` | completed requests since llmp started | `431` |
+| `requests_timed` | of those, the ones whose upstream sent response timings — the denominator that keeps `tokens_in` honest. A fleet "priced at $0" because nothing reported a prompt count has a coverage gap, not a cheap fleet | `429` |
+| `tokens_in` | prompt tokens, counted for `requests_timed` only | `1180400` |
+| `tokens_out` | completion tokens, counted from the relayed stream, so known for every request | `96120` |
+| `tokens_cached` | of those prompt tokens, the ones served from the backend's own cache (`timings.cache_n`) — the tokens prefix-caching kept from being recomputed | `1092300` |
+| `cache_hit` | `tokens_cached / tokens_in`; `-1` when nothing reported timings. `-1` is *unknown*, not `0` | `0.9254` |
+| `head_avg_s` | mean seconds to the response head over the requests that were timed; `-1` when none. The same instant the completed table prints as `ttft` — `EvRequestDone` carries no separate first-token stamp (the C8 fact set, llmp-spec §5.6), so this is named after the field that supplies it, not after a precision we do not have. Millisecond resolution has a consequence: a head that arrives in the same millisecond as the request is indistinguishable from no head at all, so an instant backend reads `-1` here rather than `0` | `0.34` |
+| `usd_priced` | what the traffic would have cost **rented from a caching API** at `meta.cost`: the prompt split by rate — `tokens_in - tokens_cached` at the prompt rate, `tokens_cached` at the cache-read rate — plus `tokens_out`. A quote, not a saving: no invoice went down, and the label says so | `0.7766` |
+| `peak_active` | high-water mark of requests held at once, sampled at admit from the live-session map — so a burst that opens and closes between two snapshots still counts, and a client retry (Start per attempt, Done once) is still one request | `2` |
+
+**The money basis** (`meta.cost` = `{usd_per_m_prompt, usd_per_m_completion,
+usd_per_m_cache_read, basis}`) is **$1.50 per million prompt tokens, $0.15 per
+million cache reads, $5.00 per million completion tokens**: the middle of the
+December 2026 band for a generally-available hosted API, i.e. "what this traffic
+would have cost rented at a mid-tier API" — the comparison a local fleet is
+actually making. One set of constants in one place (`status/aggregate.hpp`), and
+deliberately **not** a flag: two operators comparing two dashboards have to be
+comparing the same assumption, and a flag is how two boxes silently start
+printing different dollars. Cache reads are billed at **0.1x** because every
+API that bills cache at all discounts it — OpenAI's automatic prefix cache
+~0.5x, Anthropic's explicit cache reads 0.1x, and the DeepSeek/Kimi/Qwen-style
+hosts of the open-weight models a llama.cpp fleet runs at ~0.1x or less, the
+family that matches both the mechanism (transparent prefix reuse, no cache
+writes to bill) and the catalog. The figure is a QUOTE of a rented bill, which
+is why the field and the dashboard say *priced* and never *saved*: no real
+invoice went down. The rates ride along in every full document, so the figure
+is checkable by whoever reads it and not only by whoever wrote it. What it
+cannot see is still what a specific account would actually pay — a different
+model, a batch tier, a subscription — so read it as "tokens × stated rates",
+which is exactly what it is.
 
 **`bindings_view[]`** (capped): `session` (derived id, `p<hex>`), `backend`,
 `depth` (checkpoints indexed for that session — deeper = more cached
@@ -353,6 +611,9 @@ so this behavior is a tested contract, not a promise.
   `docs/acceptance-<date>.md` — real-hardware acceptance records
 - `src/<module>/` — modules (`util`, `json`, `status`, `http`, `core`,
   `llamacpp`, `proxy`, `app`); `tools/mockllama/` — test double
+- `src/ui/` — the dashboard's three files (`dashboard.html`, `app.css`,
+  `app.js`), embedded into `llmp_proxy` at build time; no framework, no build
+  step, no third-party script
 - `tests/` — unit + `tests/integration/` scenario suite over real subprocesses
 - `scripts/` — `ci.sh` (gating), `topology-llama.sh` + `smoke-opencode.sh`
   (manual M5)

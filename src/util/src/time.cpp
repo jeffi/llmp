@@ -26,4 +26,12 @@ std::string wall_clock_iso8601() {
   return std::string(buf, n);
 }
 
+double wall_clock_epoch_seconds() {
+  // Fractional, not whole seconds: a UI that pairs this with its own Date.now()
+  // to calibrate against the monotonic stamps wants sub-second resolution, or
+  // every "age" it renders is up to a second stale by construction.
+  const auto d = std::chrono::system_clock::now().time_since_epoch();
+  return std::chrono::duration<double>(d).count();
+}
+
 }  // namespace llmp::util

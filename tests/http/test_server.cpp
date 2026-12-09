@@ -570,6 +570,112 @@ TEST(server_sink_content_length_mismatch_closes) {
   CHECK_TRUE(conn.wait_eof(llmp::test::latency(500)));
 }
 
+TEST(server_sink_content_length_is_never_duplicated) {
+  // RFC 9110 §6.1: a message with a repeated Content-Length is invalid. The
+  // framing decision owns the field, so a handler that spelled it (every
+  // write_json_response / respond_error does) must not get it twice, and a
+  // handler that spelled it twice must be normalized down to one.
+  std::size_t head_len = 0;
+  auto count_cl = [](const std::string& head) {
+    std::size_t n = 0;
+    for (std::size_t at = head.find("Content-Length:"); at != std::string::npos;
+         at = head.find("Content-Length:", at + 1))
+      ++n;
+    return n;
+  };
+
+  TestServer server(
+      [&](llmp::http::Request&&, Server::Sink& sink) {
+        Headers h;
+        h.add("Content-Length", "5");
+        if (head_len == 2) h.add("Content-Length", "5");  // deliberate double
+        sink.write_head(200, h);
+        sink.write_chunk(httptest::span_of("hello"));
+      },
+      32U << 10, 1U << 20, 16, Duration{30000});
+  REQUIRE(server.listening());
+
+  head_len = 1;
+  RawConn one(server.port());
+  REQUIRE(one.ok());
+  REQUIRE(one.send(request_text("GET", "/once")));
+  const std::string r1 = one.recv_until("hello", llmp::test::latency(1000));
+  CHECK_EQ(status_of(r1), 200);
+  CHECK_EQ(count_cl(r1.substr(0, r1.find("\r\n\r\n"))), std::size_t{1});
+  CHECK(has_line(r1, "Content-Length: 5"));
+  CHECK_FALSE(has_line(r1, "Transfer-Encoding"));
+
+  head_len = 2;
+  RawConn two(server.port());
+  REQUIRE(two.ok());
+  REQUIRE(two.send(request_text("GET", "/twice")));
+  const std::string r2 = two.recv_until("hello", llmp::test::latency(1000));
+  CHECK_EQ(count_cl(r2.substr(0, r2.find("\r\n\r\n"))), std::size_t{1});
+  CHECK_EQ(body_of(r2), "hello");
+}
+
+TEST(server_sink_write_abort_ends_a_stalled_stream_promptly) {
+  // The status stream holds one worker open and keeps writing until the peer is
+  // gone. A peer that stops reading would otherwise pin that worker for the
+  // pinned 30 s write budget (and push shutdown out to the drain window's
+  // forced socket shutdown); the predicate must end it inside a poll slice.
+  std::atomic<bool> abort_now{false};
+  std::atomic<bool> returned{false};
+  std::atomic<bool> saw_gone{false};
+  TestServer server(
+      [&](llmp::http::Request&&, Server::Sink& sink) {
+        sink.set_write_abort([&] { return abort_now.load(); });
+        const std::string blob(64 << 10, 'x');
+        for (int i = 0; i < 8192 && !sink.client_gone(); ++i)  // 512 MiB offered
+          sink.write_chunk(httptest::span_of(blob));
+        saw_gone.store(sink.client_gone());
+        returned.store(true);
+      },
+      32U << 10, 1U << 20, 16, Duration{30000});
+  REQUIRE(server.listening());
+
+  RawConn conn(server.port());  // never read from: buffers fill, the write stalls
+  REQUIRE(conn.ok());
+  REQUIRE(conn.send(request_text("GET", "/stream")));
+  std::this_thread::sleep_for(llmp::test::latency(200));  // let it wedge
+  CHECK_FALSE(returned.load());                           // still inside the write
+
+  const auto before = std::chrono::steady_clock::now();
+  abort_now.store(true);
+  CHECK_TRUE(llmp::test::wait_until([&] { return returned.load(); },
+                                    llmp::test::latency(3000)));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - before)
+                           .count();
+  CHECK_TRUE(elapsed < 3000);  // the abort, not the 30 s write budget
+  CHECK_TRUE(saw_gone.load());
+}
+
+TEST(server_sink_write_abort_before_the_first_byte_writes_nothing) {
+  // The predicate is consulted before the first write, not only between poll
+  // slices: a server already stopping must not emit a response head at all.
+  std::atomic<bool> returned{false};
+  std::atomic<bool> gone{false};
+  TestServer server(
+      [&](llmp::http::Request&&, Server::Sink& sink) {
+        sink.set_write_abort([] { return true; });
+        sink.write_head(200, Headers{});
+        sink.write_chunk(httptest::span_of("never-sent"));
+        gone.store(sink.client_gone());
+        returned.store(true);
+      },
+      32U << 10, 1U << 20, 16, Duration{30000});
+  REQUIRE(server.listening());
+  RawConn conn(server.port());
+  REQUIRE(conn.ok());
+  REQUIRE(conn.send(request_text("GET", "/abort")));
+  CHECK_TRUE(llmp::test::wait_until([&] { return returned.load(); },
+                                    llmp::test::latency(1000)));
+  CHECK_TRUE(gone.load());
+  CHECK_EQ(conn.recv(llmp::test::latency(100)).find("never-sent"),
+           std::string::npos);
+}
+
 TEST(server_sink_cl_mode_streams_raw_bytes) {
   // The same rule, matching case: CL bytes delivered exactly, keep-alive kept.
   EchoLog log;

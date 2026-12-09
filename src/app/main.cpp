@@ -42,6 +42,7 @@
 #include <llmp/status/viewthread.hpp>
 #include <llmp/util/argparse.hpp>
 #include <llmp/util/log.hpp>
+#include <llmp/util/random.hpp>
 #include <llmp/util/options.hpp>
 #include <llmp/util/signal.hpp>
 #include <llmp/util/time.hpp>
@@ -60,6 +61,21 @@ namespace util = llmp::util;
 
 constexpr std::string_view kModule = "app";
 constexpr int kEvictQueueCap = 256;  // llmp-spec §5.5 C10
+
+// The /stats `slots_state` vocabulary (llmp-spec §5.3). Named here rather than
+// in status so the cache's enum stays llamacpp's private business: the model
+// carries a string precisely so it does not have to know who polls /slots.
+const char* status_slots_state(llamacpp::SlotsCache::State st) {
+  using S = llamacpp::SlotsCache::State;
+  switch (st) {
+    case S::Ok: return "ok";
+    case S::Off: return "off";
+    case S::Unsupported: return "unsupported";
+    case S::Unavailable: return "unavailable";
+    case S::Pending: return "pending";
+  }
+  return "pending";  // unreachable: every enumerator above is listed
+}
 
 std::string dur_str(util::Duration d) {
   if (util::is_indefinite(d)) return "inf";
@@ -631,6 +647,22 @@ int main(int argc, char** argv) {
   util::log_init(opts.log_level, opts.log_file, opts.log_json);
   util::install_signal_handlers();
 
+  // ---- v0.3 dashboard read credential ----
+  // Minted only when there IS a secret to keep out of a browser: with no API
+  // key configured the read lane is open anyway (`curl :8108/stats` has been
+  // unauthenticated since v0.1), and printing a secret nobody needs is its own
+  // exposure. --ui-token / $LLMP_UI_TOKEN wins; validate() bounded the length
+  // and argparse bounded the charset to what survives a <meta> and a Bearer
+  // header untouched.
+  if (opts.ui && opts.ui_token.empty() && !opts.api_keys.empty())
+    opts.ui_token = util::random_hex(16);
+  if (!opts.ui_token.empty()) {
+    // Once, at Info, because it is the only place the minted value exists and
+    // the operator needs it to reach /stats from anything but the page.
+    util::log(util::LogLevel::Info, kModule,
+              "dashboard token (read-only: /stats, /stats/stream) " + opts.ui_token);
+  }
+
   // ---- §8 fd budget: raise RLIMIT_NOFILE, shrink --max-clients if short ----
   const FdBudget fd = setup_fd_budget(opts);
 
@@ -682,13 +714,23 @@ int main(int argc, char** argv) {
           : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
 
+  // The server is built below the gauge pull that reports its connection count,
+  // so the pull reaches it through this pointer instead of a reference. Atomic
+  // because the health poller may read it while main() is still constructing:
+  // null simply means "nothing is listening yet", which is the true answer.
+  std::atomic<const http::Server*> server_gauge{nullptr};
+
   // C18 gauges — pulled BEFORE L4 (StatusModel enforces the unlocked window):
   // Server::active_conns (L1), Router::snapshot + queued_oldest_age (L3),
   // AffinityIndex::size, Adapter erase counters. The pull supplies the
   // backend rows; the event mirror merges health on top (status.md §4).
   std::map<std::string, llamacpp::Adapter*> adapters_by_name;  // wired below
-  model.set_pull_gauges([&router, &affinity, &adapters_by_name](
-                            status::StatusModel::Snapshot& s) {
+  // The KV panel's cache (v0.3, --ui-slots). Declared here because the gauge
+  // pull below is its reader; the health-poller thread is its only writer and
+  // set_slots_cache() hands it out where the poller is built.
+  llamacpp::SlotsCache slots_cache;
+  model.set_pull_gauges([&router, &affinity, &adapters_by_name, &server_gauge,
+                         &slots_cache, &opts](status::StatusModel::Snapshot& s) {
     const util::TimePoint now = util::now();
     for (const auto& b : router.snapshot(now)) {
       status::StatusModel::BackendSnap* row = nullptr;
@@ -711,8 +753,41 @@ int main(int argc, char** argv) {
           it != adapters_by_name.end())
         row->erase_count = it->second->erase_count();
     }
+    // §5.3 KV slot detail (v0.3), for EVERY row the snapshot will carry. Only
+    // when polling is on: with --no-ui-slots each row keeps its "off" default,
+    // which is the honest answer and costs no lookup. The cache is a leaf mutex
+    // held only long enough to copy, so this stays inside the C18 contract —
+    // a wedged backend can make the panel stale, never make a reader wait.
+    if (opts.ui_slots) {
+      for (auto& row : s.backends) {
+        const llamacpp::SlotsCache::Entry e = slots_cache.get(row.name);
+        row.slots_state = status_slots_state(e.state);
+        row.slots_note = e.note;
+        // Dated only when a read actually produced rows or carried them: the
+        // age of a 501 or of "no poll yet" would read like a usable panel that
+        // has simply gone quiet.
+        const bool datable =
+            e.at != util::TimePoint{} &&
+            (e.state == llamacpp::SlotsCache::State::Ok ||
+             e.state == llamacpp::SlotsCache::State::Unavailable);
+        row.slots_age_s =
+            datable ? std::chrono::duration<double>(now - e.at).count() : -1.0;
+        for (const llamacpp::SlotsCache::Slot& sl : e.rows) {
+          row.slots_detail.push_back(status::StatusModel::SlotSnap{
+              sl.id, sl.state, sl.n_ctx, sl.n_prompt, sl.n_cache, sl.n_predict,
+              sl.cache_prompt, sl.prefill_only});
+        }
+      }
+    }
     s.queue_depth = router.queued_total();
     s.bindings_total = static_cast<int>(affinity.size());
+    // §5.3 "clients_active": connections OPEN TO llmp (one per client, kept
+    // alive across requests), which is what "how many callers are on me right
+    // now" means and what --max-clients caps. Connections to the BACKENDS are
+    // not counted here — they are exactly the in-flight slots, already reported
+    // per backend. L1 is a leaf, and this is read outside L4 as required.
+    if (const auto* srv = server_gauge.load(std::memory_order_relaxed))
+      s.clients_active = srv->active_conns();
     // §5.3: 0 when queue_depth == 0 — the Router gauge returns 0.0 with no
     // waiters at the source (NOTE(M5a): the former -1.0 sentinel + app clamp
     // is reconciled in router.cpp; the C18 pull is emitted verbatim).
@@ -748,6 +823,11 @@ int main(int argc, char** argv) {
   }
 
   llamacpp::HealthPoller poller(adapter_ptrs, router, models, opts);
+  // The KV panel is polled, not derived (llmp-spec §5.3 slots_detail): the
+  // poller is the only writer, the gauge pull above is the reader. Handed out
+  // BEFORE the poller thread starts, so no tick can run without a place to put
+  // what it reads.
+  poller.set_slots_cache(&slots_cache);
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();
@@ -765,11 +845,13 @@ int main(int argc, char** argv) {
                              util::stop_requested(),
                              tuned ? static_cast<status::StatusSink*>(&perf_tap)
                                    : nullptr,
-                             tuned ? &perf_model : nullptr};
-  proxy::Pipeline pipeline(std::move(deps));
+                             tuned ? &perf_model : nullptr,
+                             status::StatsMeta{}};
+  const util::TimePoint ready_at = util::now();  // /stats meta.uptime_s base
 
   // ---- §1.4 http server: limits + handler ----
   http::Server server;
+  server_gauge.store(&server, std::memory_order_relaxed);
   server.set_limits(32U << 10, opts.max_body_bytes, opts.max_clients,
                     opts.client_idle_timeout);
   std::string err;
@@ -782,6 +864,29 @@ int main(int argc, char** argv) {
 
   // ---- §1.5 banner (effective bound port — bind-0 discovery handshake) ----
   print_banner(opts, server.port(), fd);
+
+  // The Pipeline is built AFTER the socket is bound, because the /stats
+  // envelope carries the resolved bound address (--port 0 hands out an ephemeral
+  // one) and a by-value meta filled here can never be observed half-written by a
+  // handler: the accept loop has not started yet.
+  deps.meta.version = llmp::version();
+  deps.meta.build = llmp::build_type();
+  deps.meta.listen = opts.listen_host + ":" + std::to_string(server.port());
+  deps.meta.tune = util::to_string(opts.tune);
+  deps.meta.started = ready_at;
+  deps.meta.ui = opts.ui;
+  deps.meta.ui_slots = opts.ui_slots;
+  deps.meta.ui_interval_s = util::is_indefinite(opts.ui_interval)
+                                ? -1.0
+                                : static_cast<double>(opts.ui_interval.count()) / 1000.0;
+  // The KV cadence beside the tick cadence (both are operator-set): the page
+  // needs it to say whether "read 9s ago" is normal or a stalled poller.
+  // validate() already bounds both to a finite > 0, so no inf clamp is needed.
+  deps.meta.ui_slots_interval_s =
+      util::is_indefinite(opts.ui_slots_interval)
+          ? 0.0
+          : static_cast<double>(opts.ui_slots_interval.count()) / 1000.0;
+  proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.3 threads: ticker (T3), health poller (T4), views (T5) ----
   const int tick_ms =
@@ -872,6 +977,10 @@ int main(int argc, char** argv) {
   // ---- §1.6 graceful shutdown, §4.4 join order:
   // T1 accept + T2 workers are complete inside serve(); T3 → T4 → T5 last.
   util::stop_requested().store(true);  // covers a programmatic stop() exit too
+  // No connection can exist now (the accept loop and every worker are done), and
+  // T4/T5 may still pull gauges — drop the pointer so a late pull reports the
+  // last true count instead of reading an object that is about to die.
+  server_gauge.store(nullptr, std::memory_order_relaxed);
   router.begin_shutdown();             // queued waiters → 503 (§9 latch)
   if (ticker.joinable()) ticker.join();
   if (health_poller_th.joinable()) health_poller_th.join();
