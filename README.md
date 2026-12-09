@@ -425,7 +425,8 @@ because someone set the system time. `wall_t` says what `t` was in Unix epoch
 seconds, which is what lets a reader that is not this process (a browser) render
 "4 minutes ago" and keep aging rows between documents.
 
-**The v0.3 envelope** (additive — the fields above keep their positions):
+**Additive fields (v0.3 and v0.4)** — the fields above keep their names and
+positions, which is why `schema` stays at `1`:
 
 | field | meaning |
 |---|---|
