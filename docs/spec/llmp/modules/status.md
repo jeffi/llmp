@@ -471,7 +471,17 @@ dashboard label now say `usd_priced` because that is what it is: the older
   `pending|unsupported|unavailable|ok` (`slots_state`'s ladder minus `off` —
   there is no props flag to be off), `props_age_s` at `-1` when no read is
   datable, and `props` present only when the read produced at least one fact,
-  numbers carrying the same `-1` "did not say" sentinel. Plus the `?view=core`
+  numbers carrying the same `-1` "did not say" sentinel; and the **scoreboard
+  trio (v0.4)**: `metrics_state` on EVERY backend from the full ladder
+  `off|pending|unsupported|unavailable|ok` (`slots_state`'s ladder IN FULL — this
+  read has a flag, so a default build's honest answer is a word and not a
+  missing field), `metrics_age_s` at `-1` when no read is datable (a real poll
+  age otherwise, which is what tells "read 26 s ago" from a stalled poller once
+  `meta.ui_backend_metrics_interval_s` is beside it), and `metrics` present only
+  when a read produced at least one fact — with `reused` in the BACKEND's own
+  word (its KV reuse, never llmp's `cache_hit`) and the `-1` sentinel intact on
+  every number, because an idle backend answers some of these as `null` and a
+  rendered `0` would be a measurement it never made. Plus the `?view=core`
   document, whose golden asserts the volatile sections are present and the ones
   that do not move are ABSENT. `render_event`'s entry is golden-compared against
   the same record inside `events[]`, which is what keeps the two envelopes from

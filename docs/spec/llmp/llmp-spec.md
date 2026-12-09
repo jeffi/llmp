@@ -172,9 +172,10 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers, hot-bin reads from `score()` under L3 (M6c §7.1 — short read, never re-enters core); never calls out while held |
 | L10 | `llamacpp::SlotsCache::mtx_` (v0.3, `--ui-slots`) | the KV panel map: per-backend `{state, rows, note, instant}` (modules/llamacpp.md §3) | **leaf** — ONE writer (the health poller, T4, after its socket read completes; no read is in flight while held), many readers (the `/stats` gauge pull on T2, C18). Copy-in/copy-out with nothing called under it, so a wedged backend can age the panel but never make a reader wait behind I/O |
 | L11 | `llamacpp::PropsCache::mtx_` (v0.4) | the backend identity map: per-backend `{state, at, note, props}` (§5.3 `props`) | **leaf** — same shape as L10 by design: ONE writer (the health poller, T4, after its `/props` read completes), many readers (the `/stats` gauge pull on T2, C18). Copy-in/copy-out with nothing called under it; the fetch itself happens at most once per backend per healthy epoch, so the lock's write rate is a restart counter, not a poll rate |
+| L12 | `llamacpp::MetricsCache::mtx_` (v0.4, `--ui-backend-metrics`) | the scoreboard map: per-backend `{state, at, note, metrics}` (§5.3 `metrics`) | **leaf** — the L10 shape again, including its rate: ONE writer (the health poller, T4, after its `/metrics` read completes; no read is in flight while held), many readers (the `/stats` gauge pull on T2, C18). Polling at the slow tier makes the write rate one in ten seconds per backend, and a tri-state `Off` state means a default build never takes the lock at all |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
-(L1, L2, L4, L5, L7, L8, L9, L10, L11) are never held while acquiring anything else; legal
+(L1, L2, L4, L5, L7, L8, L9, L10, L11, L12) are never held while acquiring anything else; legal
 nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
 (including L3): the kernel's resolution path releases L3 *first*, then takes
 the ticket's L8 to store the outcome and notify. Consequences, pinned by
@@ -253,11 +254,18 @@ tests:
   atomic for the same reason the slot latch was — a second owner only has to
   appear for the bit to be a race, and a missed sighting costs at most one
   fetch per process life.
+- `Adapter::metrics_unsupported_` — `std::atomic<bool>`, relaxed (v0.4,
+  `--ui-backend-metrics`): the `/metrics` latch, set on `404`/`501` AND on a
+  `200` whose body is Prometheus text (a stock `llama-server --metrics` — the
+  same "fact about the build" in a different costume). Same reasoning as the
+  two above, with a sharper edge: an unlatched retry is a fresh stdlib
+  connection and ~15 KB per backend per interval, forever, against a server
+  that will never answer differently.
 
-  These four are the permitted shape: a single-word fact whose stale value is
+  These five are the permitted shape: a single-word fact whose stale value is
   itself a legitimate answer. No other cross-thread atomics, no double-checked
   locking, no relaxed flags guarding structured data — anything else shared goes
-  behind L1–L11.
+  behind L1–L12.
 
 #### Data-race hygiene
 
@@ -535,7 +543,7 @@ did, in the same positions):**
 | `schema` | integer document version, **1**. Bumped only on a breaking change; additive fields never bump it, so a reader keys on it to detect *incompatibility*, not evolution. |
 | `t` | llmp's own clock (`steady_clock` seconds since process start) at the instant the document was built. Every other timestamp in the document — `recent[].t_end`, `live[].t_start`, `events[].t`, `bindings_view[].last_seen` — is in this same unit, so ages are `t − ts` and never need a clock comparison. |
 | `wall_t` | Unix epoch seconds for the same instant as `t`. The two exist as a pair so a reader that is not the local clock (a browser) can join the monotonic timeline to wall time and keep aging rows between documents. |
-| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s}` — what is running, and how fast the volatile parts would refresh. Both cadences ship because they are two different knobs: `ui_interval_s` is the stream's tick, `ui_slots_interval_s` the KV poll's, and "read 9 s ago" is normal or stale only relative to the one it should have arrived on. |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s, ui_backend_metrics, ui_backend_metrics_interval_s}` — what is running, and how fast the volatile parts would refresh. The cadences ship because they are separate knobs: `ui_interval_s` is the stream's tick, `ui_slots_interval_s` the KV poll's, `ui_backend_metrics_interval_s` the scoreboard poll's — and "read 9 s ago" is normal or stale only relative to the one it should have arrived on. `ui_backend_metrics` says the tier was never asked for: a page that silently omitted the "backend says" line would read like the backends have nothing to say. |
 | `live` | the requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` = most recent progress event, so a stalled stream shows as age-without-tokens; same shape as the console's live column, `status::StatusModel::Snapshot::live`). |
 | `events` | the catch-up ring (§5.4 `IndexedEvent`): `{seq, t, ev, …}` newest last. Present only when the reader asks (`?since=<seq>`), or on the stream's snapshot frame. `seq` is a monotonic delivery number, per process — a reader that sees a gap must re-baseline from a fresh document instead of trusting a diff. |
 | `capabilities` | the list of *mutations* this build accepts. **Empty in v0.3**, and the whole point of publishing it: a future admin UI reads the list instead of guessing, and the read-only lane has nothing to be cautious about because there is nothing to do. |
@@ -546,6 +554,10 @@ did, in the same positions):**
 | `backends[].props_age_s` | age of the last read that produced (or carried) identity, in `t` units; `-1` when there is none to date. Grows freely on a healthy backend ON PURPOSE: props are fetched once at first health and again per down→up (a restart can change every field; a steady poll would re-pay ~11 KB for facts that do not move), so the age answers "when did we ask this backend who it is", and a growing age under `unavailable` says the fingerprint on screen is a memory. |
 | `backends[].props_note` | the failure or reason, verbatim from the poller (`props endpoint absent (HTTP 404)`, `ConnectTimeout`, …); empty when `props_state == "ok"`. |
 | `backends[].props` | the backend's own identity card, as reported by `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`. Present only when the read produced at least one fact — a backend that answered 200 with an empty object said nothing, which `props_state` states instead of an invented fingerprint. `total_slots` is the slots the PROCESS started with (`-1` = not reported: stock llama.cpp does not report it), the one fact no other endpoint reveals and the reason the read exists — every busy-bar denominator in the dashboard follows the CONFIG `slots=N`, and a disagreement between the two is an operator-facing surprise, not a curiosity: the poller emits one `EvAlert{slot_count_mismatch}` per backend per transition into disagreement. The document is NOT llama.cpp-standard (measured 2026-12-08: the live fleet answers it from a rewritten wrapper, 94% of the body `chat_template`), so the parse is tolerant — fields are read only when present and well-typed, wrong-typed reads as unreported, and `chat_template` is dropped AT THE PARSE BOUNDARY and never reaches a document, a log or the cache. |
+| `backends[].metrics_state` | why the backend scoreboard is empty when it is empty: `off` \| `pending` \| `unavailable` \| `unsupported` \| `ok`. **Always a string, in every build.** The full `slots_state` ladder, because this read HAS a flag (`--ui-backend-metrics`, default off) and `off` is the honest word for a default build. `unsupported` here carries a wider meaning than on the two rows above: no `/metrics` route (`404`/`501`) AND a `200` in **Prometheus text** both latch, since a stock `llama-server` built `--metrics` answers this route in a format llmp does not read — "will never answer JSON here", a fact about the build, asked once, ever. |
+| `backends[].metrics_age_s` | age of the last read that produced (or carried) scoreboard numbers, in `t` units; `-1` when there is none to date. Unlike `props_age_s` this is a real poll age — these values move — so a growing one says the scoreboard on screen is a memory, and `meta.ui_backend_metrics_interval_s` beside it is what tells "read 26 s ago" apart from a stalled poller. |
+| `backends[].metrics_note` | the failure or reason, verbatim from the poller (`metrics endpoint answers Prometheus text, not JSON`, `HTTP 500`, `ConnectTimeout`, …); empty when `metrics_state == "ok"`. |
+| `backends[].metrics` | the backend's own scoreboard, as reported by `GET /metrics`: `{live_state, live_queued, live_running, live_waiting, live_admitting, live_outside_slots, live_tok_s, requests, prompt_tokens, reused, output_tokens, prompt_ms, decode_ms, conv_requests_reused, conv_reused_tokens, conv_parks, conv_restores, conv_evictions, conv_bytes, conv_budget_mib}` — `live_*` is the instantaneous state, the rest since-start counters. Present only when a read produced at least one fact; `-1`/`""` keep meaning "the backend did not say" (an idle box answers `tok_s: null`, and a printed `0.0 tok/s` would claim a measurement it never made). Two of these names are why the read exists and both need their exact scope: `live_state` is the BACKEND's word about itself at BACKEND granularity — measured 2026-12-08 answering `generating` on a box whose entire `/slots` vocabulary says `idle` — and `reused / prompt_tokens` is the BACKEND's own KV reuse, a DIFFERENT quantity from `totals.cache_hit`, llmp's per-request view of what the upstream reported reusing; the two are never averaged, never blurred, and the panel labels them with the backend's word and llmp's word respectively. The parse keeps only these fields: `requests[]`, `history` and `hardware` are the ~73% of the measured ~15 KB body that churns per poll and is dropped at the parse boundary, and `live.slots[]` is dropped ON PURPOSE — it carries the same blind `idle` word, and a per-slot heatmap drawn from it would launder a measured lie into a picture. |
 | `backends[].tps_smooth` / `.tps_1m` / `.tps_5m` / `.tps_15m` | tokens/s over an exponential kernel of the token **arrivals**, `∫ tokens(τ)·e^-(t-τ)/T dτ / T`, at T = 15 s / 1 m / 5 m / 15 m (top's load averages, for tokens). Fed the DELTA of each `EvRequestProgress` plus whatever `EvRequestDone` had not reached, so a token is counted once and a one-shot response that emits no progress still arrives whole. Three properties are why this shape and not a sampled ring: exact for a steady rate (the kernel's area is 1), decaying with no timer (it is a function of the instant read — there is no monitoring thread to tick), and linear (so `fleet` is the sum of the backends, exactly). The three are the page's `load 1 5 15`; `tps_now` remains the sum of per-request estimates and is kept beside them as "this instant". |
 | `backends[].tps_15s` | tokens/s **counted** over the last 15 *complete* seconds: `∑ tokens in those seconds / 15`, from a ring of absolute-second buckets. Beside `tps_smooth` rather than instead of it, because the two answer with different currencies: the kernel is memoryless and therefore answers for any instant ever, at the price of an asymptotic tail (37% of a stopped fleet at one τ, 5% at three, never 0 — which is what a load average is for, and what a plot of "what happened" is not); the window reads exactly 0 within 16 s of the fleet going quiet, is exact for a steady rate with no lump bias (the kernel reads ~3% under on its shortest window) and lags by up to a second. It is what the dashboard's headline tile and the rate graph plot. Linear like the kernels, because the bucket ids are absolute seconds: the sum of the backends' `tps_15s` IS `fleet.tps_15s`. What it does NOT have is a memory — 17 seconds of buckets, so a read of an older instant from a busy meter reads 0; the kernels are the figures to read history with. |
 | `backends[].tps_peak` | highest one-second bucket since process start. The divisor is the bucket's WIDTH, never the elapsed time the tokens took, because the claim is tokens-per-second. Buckets are closed by the next arrival at least a bucket later, so the newest bucket is a FLOOR: under-counting a peak needs a stream to stop mid-second, overstating one needs only a chunk flush, which is the common case. |
@@ -571,6 +583,21 @@ the epoch too — a backend answering 500 to a GET is a fact for this epoch, and
 re-reading every tick would hammer a wedged endpoint for identity that is not
 there; the retry waits for the next down→up. While down, the fetch is deferred,
 not consumed: the epoch starts when the backend is Healthy again.
+
+The scoreboard comes from `GET /metrics` — a VENDOR document, not a llama.cpp
+one — polled by the same thread at `--ui-backend-metrics-interval` (default 10 s,
+floor 5 s) and **only when `--ui-backend-metrics` is given**: the fleet's
+measured cost is one fresh connection and ~15 ungzipped KB per backend per poll
+(~478 MB/day across four boxes at 10 s), and that bill is worth what no llama.cpp
+endpoint says — liveness at backend granularity, the backend's own queue depth,
+and its KV-reuse ratio. The cadence is the `--ui-slots` discipline, not the
+`/props` one, because these are instantaneous values and freshness IS the value:
+healthy backends only, DEFERRED while down (a dead server's scoreboard can only
+fail, and the panel explains that row anyway), a FAILED read keeping the last
+good numbers with their real age — a scoreboard that blanks on one timeout reads
+like a restarted backend, which is different and louder news. It reaches this
+document through the same C18 gauge pull as the two above, so a wedged backend
+can age the panel and never make `/stats` slow.
 
 Query parameters, both optional and both **ignored rather than rejected** (an
 unknown `?view=` value yields the full document, never a 400 — `/stats` is a

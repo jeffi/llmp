@@ -54,6 +54,20 @@ knowledge of llama beyond its documented REST surface.
   prompt grammar is not something llmp copies into its caches or documents).
   `total_slots` — the slots the PROCESS started with — is the fact the read
   exists for: no other endpoint says what `-np` actually was.
+- `GET /metrics` is **neither a llama.cpp-standard route nor a standard shape**.
+  Stock llama.cpp without `--metrics` 404s it; stock llama.cpp WITH `--metrics`
+  answers **Prometheus text** (`text/plain`, `#`-first body); the live fleet
+  (measured 2026-12-08) answers a vendor JSON document of ~15 KB —
+  `{engine, live, requests, conversation_cache, requests_kept, totals, hardware,
+  hardware_static, history, time}`. Three consequences for the reader (§3): the
+  two "will never answer JSON here" witnesses both latch `Unsupported`; the
+  ~13 KB of `requests[]`/`history`/`hardware` is dropped at the parse boundary
+  (73% of the body churns per poll, so nothing above the parse keeps it); and
+  `live.slots[].state` is NOT read — measured to say `idle` on a box that was
+  mid-decode, the same blind word `/slots` gives, so a per-slot picture drawn
+  from it would launder a known-lie. What is kept is what no llama.cpp endpoint
+  says: `live.state` at BACKEND granularity, the backend's own queue depths, and
+  `totals.reused / prompt_tokens`, the box's own KV reuse.
 - Prompt caching on by default (`--cache-prompt`); slot selection by LCP prefix
   similarity with `-sps` threshold; `--cache-ram` (8 GiB default) +
   `--cache-idle-slots` move idle KV to a RAM cache with LRU. **llmp must never
@@ -194,6 +208,45 @@ cheaper than a flag, an explanation of the flag, and a panel that says
 "polling off"), and `pending` alone covers "no read yet" and "down, deferred
 until the next healthy epoch".
 
+### `<llmp/llamacpp/metrics.hpp>` (v0.4 — backend scoreboard cache)
+
+```cpp
+struct BeMetrics {                      // the ~1.8 KB kept of a measured ~15 KB
+  std::string live_state;               // body: "-1"/"" = "the backend did not
+  int64_t live_queued = -1, live_running = -1, live_waiting = -1,  // say", never
+          live_admitting = -1, live_outside_slots = -1;            // 0-invented
+  double live_tok_s = -1.0;
+  int64_t requests = -1, prompt_tokens = -1, reused = -1, output_tokens = -1;
+  double prompt_ms = -1.0, decode_ms = -1.0;
+  int64_t conv_requests_reused = -1, conv_reused_tokens = -1, conv_parks = -1,
+          conv_restores = -1, conv_evictions = -1, conv_bytes = -1,
+          conv_budget_mib = -1;
+  bool present() const;
+};
+class MetricsCache {                    // the SLOTS ladder, `Off` included:
+  enum class State { Ok, Off,           // this read has a flag, so "off" is a
+                     Unsupported,       // renderable answer a default build
+                     Unavailable, Pending };   // always gives
+  struct Entry { State state; util::TimePoint at; std::string note;
+                 BeMetrics metrics; };  // a Failed poll keeps the last good
+  void put(const std::string& backend, Entry e);
+  Entry get(const std::string& backend) const;   // unknown ⇒ State::Pending
+};
+// HealthPoller gains: void set_metrics_cache(MetricsCache*);  // unwired ⇒ no
+//   /metrics traffic, whatever the flag says
+// Adapter gains: MetricsRead read_metrics(BeMetrics& out, std::string& err);
+//   (MetricsRead::Ok|Unsupported|Failed; 404/501 latch AND a 200 that is
+//    Prometheus text latches — declared text/* or a '#' first char; garbage
+//    under a JSON content-type is Failed, never latched)
+```
+
+Keyed by backend NAME, same leaf-mutex copy-in/copy-out as the two caches above.
+The flat shape (three logical groups in one struct, names kept in the backend's
+own words — `reused`, `parks`) is deliberate: the `/stats` render prefixes them
+`live_*`/`conv_*` so a reader never mistakes `reused` for llmp's `cache_hit`, and
+nothing between the parse and the document wants a nested type it would have to
+invent sentinels for.
+
 ## 3. Behavior Notes
 
 - `probe_health` result feeds `Router::on_health` only — no other routing input.
@@ -289,6 +342,40 @@ until the next healthy epoch".
     process started with a different `-np` is an operator-facing surprise —
     and the console alert means a headless llmp sees it too. Routing is
     untouched: a panel fact is not a health fact.
+- **Backend scoreboard (`/metrics`, v0.4 — `--ui-backend-metrics`, DEFAULT
+  OFF).** `HealthPoller::set_metrics_cache()` gives a poller somewhere to put the
+  answer; `--ui-backend-metrics` is what makes it ask, at
+  `--ui-backend-metrics-interval` (default 10 s, floor 5 s). Unwired OR
+  flag-off ⇒ not one byte of `/metrics` traffic, which is the point: the measured
+  bill is one fresh stdlib connection and ~15 ungzipped KB per backend per poll
+  (~478 MB/day of loopback bytes across the four-box fleet at 10 s), and the
+  answer — backend-granularity liveness, the backend's own queue, its KV-reuse
+  ratio — is worth it to the operator who asks, not to every one.
+  - **Interval-paced, not once-per-epoch** — the `/slots` model, not the `/props`
+    one. These are instantaneous values, so freshness IS the value and the
+    interval is what the bytes pay for. `validate()` refuses a sub-5 s cadence:
+    "never at the 1–2 s tier" is a decision, and `validate()` is where decisions
+    bind.
+  - **Deferred while down** (a dead server's scoreboard can only fail and costs
+    the serial probe budget for a row the panel explains anyway), resuming the
+    interval after the backend is Healthy again. Unlike the `/props` epoch, a
+    failed read does not consume anything permanent — the next tick simply re-asks.
+  - **Three `Unsupported` witnesses, one latch**: `404`/`501` (no route — the
+    stock llama.cpp default), and a `200` whose body is Prometheus text (a stock
+    llama.cpp built `--metrics`), caught by the declared `text/*` or by the `#`
+    that is the format's own first character. One fetch ever, because each
+    unlatched retry is a fresh connection against a server that will never answer
+    differently. `500`/timeouts/plain-garbage-under-a-JSON-type are `Failed` and
+    never latch: those describe the last response, not the build.
+  - **A `Failed` read keeps the last good scoreboard with its real age**
+    (SlotsCache's rule): a panel that blanks on one timeout reads like the
+    backend restarted, which is different and much louder news.
+  - **The parse is a triage, not a copy**: `requests[]` and `history` (73% of the
+    body, churned every poll), `hardware`/`hardware_static` (another panel's
+    question) and `live.slots[]` (the blind `idle` word — llmp reads the backend's
+    state, never invents a slot's) are dropped at the boundary and appear in no
+    cache, document or log. `Adapter::metrics_unsupported_` is the latch, an
+    atomic for the same reason the slot and props latches are (spec §3).
   - Runs in BOTH `tick()` paths (trust mode `--health-interval 0` included —
     trusted-healthy backends still have an identity worth showing) and outside
     the `probe_iteration_overrun` latch, like the KV pass for the same reason.
@@ -375,6 +462,34 @@ http — instead test through mockllama on loopback).
   `test_props_unsupported_never_alerts` (no `total_slots` = no operand). Live
   leg: `test_props_live_mockllama` parses the real binary's
   `--props-shape strata` bytes and latches on `--no-props-endpoint`.
+- **Scoreboard polling (`test_llamacpp_metrics.cpp`, v0.4,
+  `--ui-backend-metrics`)** — parse: `test_metrics_parse_strata` (the captured
+  vendor document field-by-field — `live`/`totals`/`conversation_cache` — and
+  the `__DECORATION_MARKER__` bytes of `requests[]`/`hardware_static` in NO
+  output field, which is the parse-boundary proof rather than an assertion of
+  trust), `test_metrics_parse_idle_nulls_are_not_said` (an idle box's `"tok_s":
+  null` reads as unreported, never as a printed `0.0`), `test_metrics_parse_tolerant`
+  (empty object = `Ok` + nothing `present()`; wrong-typed fields = unreported;
+  garbage and `[1,2,3]` are `Failed`, NOT latched — a blip must not silence the
+  panel forever). Latching: `test_metrics_absent_endpoint_latches` (404 and 501,
+  one request ever each) and `test_metrics_prometheus_text_latches` (the third
+  witness: a 200 whose body starts with `#`) against
+  `test_metrics_500_never_latches` (asked again — 500 is a fact about now).
+  Cadence, on the fake clock: `test_metrics_off_is_silent_on_is_cadenced`
+  (flag off with the cache wired ⇒ ZERO `/metrics` bytes, the default's whole
+  promise; flag on ⇒ one read, nothing until the interval, then one more),
+  `test_metrics_down_defers_and_resumes` (no traffic while Unhealthy, the last
+  good read still in the cache, the first read after recovery stamped at the
+  recovery tick), `test_metrics_trust_mode_polls` (`--health-interval 0`: zero
+  `/health`, one `/metrics` — trust mode trusts the scoreboard too), and
+  `test_metrics_no_cache_no_traffic` (flag on, cache unwired ⇒ quiet). Failure
+  memory: `test_metrics_failed_keeps_last_good_read` (`Unavailable`, note set,
+  `requests` intact, `at` still the old instant) and
+  `test_metrics_unsupported_latches_in_poller` (the poller-side latch: three
+  ticks, one request, state and note from the latch). Live leg:
+  `test_metrics_live_mockllama` parses the real binary's `--metrics-shape strata`
+  bytes and latches once-ever on both stock realities (`none` ⇒ 404,
+  `prometheus` ⇒ text/plain).
 - **KV panel concurrency (`test_llamacpp_kv_concurrent.cpp`, v0.3, `concurrency`
   label ⇒ runs under TSan)** — `test_kv_reader_vs_writer` (the `/stats` gauge pull
   reads the cache while the poller writes it: an `Ok` entry is never a state/rows

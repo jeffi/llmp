@@ -50,6 +50,22 @@ Responsibilities (no logic, only assembly):
    the flag, the flag's help text, and the panel state explaining the flag —
    so there is no "off" default to keep: an unseen backend renders `pending`,
    the honest "not yet".
+2a″. **Scoreboard cache (v0.4, `--ui-backend-metrics` DEFAULT OFF)**: one
+   `llamacpp::MetricsCache` declared beside the gauge pull and handed to
+   `HealthPoller::set_metrics_cache()` where the poller is built — handed out
+   UNCONDITIONALLY, like the KV cache, because the gate lives in the poller
+   (`metrics_polling()` = cache AND flag) and a default build pays nothing for a
+   pointer it never writes. The pull, however, checks the flag itself before
+   consulting the cache: with `--no-ui-backend-metrics` every row keeps its
+   `off`/`-1` defaults, which is the answer rather than a lookup. With the flag
+   on, entries are copied out per backend into
+   `BackendSnap::metrics_state/metrics_age_s/metrics_note/metrics` via
+   `status_metrics_state()`, dating the age only for reads that produced (or
+   carried) facts — the age of a `404` would read like a live panel gone quiet.
+   `StatsMeta` carries both the flag and its cadence
+   (`ui_backend_metrics`/`ui_backend_metrics_interval_s`) so the page can say the
+   "backend says" line was never asked for, and age a stale scoreboard against
+   its own interval instead of a guess.
 2b. **Dashboard read credential (v0.3)**: mint `opts.ui_token =
    util::random_hex(16)` ONLY when `opts.ui && ui_token.empty() &&
    !api_keys.empty()`, and log it once at Info (`dashboard token (read-only:

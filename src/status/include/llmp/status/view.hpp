@@ -56,6 +56,12 @@ struct StatsMeta {
   // 9s ago" is only interpretable against the interval it should have been read
   // on, and --ui-slots-interval is an operator knob, so the page cannot assume 2.
   double ui_slots_interval_s = 0.0;
+  // The /metrics tier (v0.4): the flag ships OFF, and a page that silently
+  // omits the "backend says" line would read like the backends have nothing
+  // to say. meta says the polling was never asked for; metrics_state says it
+  // per backend, and this says it for the build.
+  bool ui_backend_metrics = false;
+  double ui_backend_metrics_interval_s = 0.0;
 };
 
 // What the caller asked for. Time arrives injected (00-infra §1.1): the

@@ -401,6 +401,11 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
     meta["ui_slots"] = json::Value(req.meta.ui_slots);
     meta["ui_interval_s"] = json::Value(req.meta.ui_interval_s);
     meta["ui_slots_interval_s"] = json::Value(req.meta.ui_slots_interval_s);
+    // The /metrics tier as a pair — flag then cadence, the shape the two
+    // tiers above it already have (§5.3).
+    meta["ui_backend_metrics"] = json::Value(req.meta.ui_backend_metrics);
+    meta["ui_backend_metrics_interval_s"] =
+        json::Value(req.meta.ui_backend_metrics_interval_s);
     // Every usd_priced in this document is those three numbers and nothing
     // else (aggregate.hpp). Sent with the identity because a dollar figure
     // without its rates is not a fact anyone can check.
@@ -500,6 +505,40 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
       p["vision"] = json::Value(b.props.vision);
       p["sleeping"] = json::Value(b.props.sleeping);
       e["props"] = std::move(p);
+    }
+    // Backend scoreboard (§5.3, v0.4, --ui-backend-metrics). The trio is
+    // always rendered — `off` is a state the page explains, not an absence —
+    // and the `metrics` object appears only when a read produced a fact.
+    // The numbers are the BACKEND's: `reused` is its KV reuse, not llmp's
+    // cache_hit; `live_state` is its own word about itself, which some
+    // vendors answer even when every slot they report says idle. -1 keeps
+    // meaning "not said".
+    e["metrics_state"] = json::Value(b.metrics_state);
+    e["metrics_age_s"] = json::Value(b.metrics_age_s);
+    e["metrics_note"] = json::Value(b.metrics_note);
+    if (b.metrics.present()) {
+      json::Value m = json::Value::object();
+      m["live_state"] = json::Value(b.metrics.live_state);
+      m["live_queued"] = json::Value(b.metrics.live_queued);
+      m["live_running"] = json::Value(b.metrics.live_running);
+      m["live_waiting"] = json::Value(b.metrics.live_waiting);
+      m["live_admitting"] = json::Value(b.metrics.live_admitting);
+      m["live_outside_slots"] = json::Value(b.metrics.live_outside_slots);
+      m["live_tok_s"] = json::Value(b.metrics.live_tok_s);
+      m["requests"] = json::Value(b.metrics.requests);
+      m["prompt_tokens"] = json::Value(b.metrics.prompt_tokens);
+      m["reused"] = json::Value(b.metrics.reused);
+      m["output_tokens"] = json::Value(b.metrics.output_tokens);
+      m["prompt_ms"] = json::Value(b.metrics.prompt_ms);
+      m["decode_ms"] = json::Value(b.metrics.decode_ms);
+      m["conv_requests_reused"] = json::Value(b.metrics.conv_requests_reused);
+      m["conv_reused_tokens"] = json::Value(b.metrics.conv_reused_tokens);
+      m["conv_parks"] = json::Value(b.metrics.conv_parks);
+      m["conv_restores"] = json::Value(b.metrics.conv_restores);
+      m["conv_evictions"] = json::Value(b.metrics.conv_evictions);
+      m["conv_bytes"] = json::Value(b.metrics.conv_bytes);
+      m["conv_budget_mib"] = json::Value(b.metrics.conv_budget_mib);
+      e["metrics"] = std::move(m);
     }
     e["totals"] = totals_json(b.totals);
     backends.push_back(std::move(e));
