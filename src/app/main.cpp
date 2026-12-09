@@ -998,7 +998,7 @@ int main(int argc, char** argv) {
           ? 0.0
           : static_cast<double>(opts.ui_slots_interval.count()) / 1000.0;
   // The /metrics tier (v0.4): meta carries the flag so the page can say the
-  // "backend says" line was never asked for, and the cadence so a stale
+  // scoreboard line was never asked for, and the cadence so a stale
   // scoreboard is measured against its own interval, not a guess.
   deps.meta.ui_backend_metrics = opts.ui_backend_metrics;
   deps.meta.ui_backend_metrics_interval_s =

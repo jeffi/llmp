@@ -243,7 +243,7 @@
       its slots and only llmp knows its requests. With the scoreboard on
       (<code>--ui-backend-metrics</code>) a third source can settle it: the
       backend’s own word about itself says <i>generating</i> while its slots all
-      say <i>idle</i>, so the line reads <i>llmp holds N · backend says
+      say <i>idle</i>, so the line reads <i>llmp holds N · backend
       generating</i> — not amber, because that gap is the decode phase neither
       side can see in a slot, now named by the only source that can name
       it.</dd>
@@ -268,8 +268,12 @@
       these facts do not move, so llmp does not keep asking). The slot count
       is why the line exists: every busy-bar denominator on this page follows
       the <i>config</i> (<code>slots=N</code>), and when the running process
-      disagrees the line goes amber — <i>config slots=2 · backend says 4</i> —
-      with both numbers printed, because only the backend knows how many slots
+      disagrees both numbers are printed — <i>config slots=2 · backend 4</i> —
+      deliberately <b>unhighlighted</b>: a config that caps concurrency below
+      the process’s slots is often a choice, not a mistake (compute scales
+      poorly with concurrency while the extra slots keep earning their keep as
+      cache for interleaved requests), so the drift is information, not an
+      alarm. Both numbers stay, because only the backend knows how many slots
       it made and only the config knows what llmp assumed. <i>no /props
       endpoint</i> is stock llama.cpp answering 404: nothing failed, it just
       never said. Amber after a fingerprint means the last read failed and the
@@ -282,7 +286,7 @@
       builds have no route, or answer Prometheus text — either way llmp notes it
       once and stops asking), and every poll costs that backend a fresh
       connection and ~15 KB. What it buys is the one thing no slot endpoint
-      says: <i>backend says generating</i> on a box whose every slot claims to
+      says: <i>backend generating</i> on a box whose every slot claims to
       be idle, plus <i>N queued</i> counted by the box rather than by llmp.
       <i>backend reuses 92.7% of prompt</i> is the backend’s own KV reuse since
       it started, measured over everything it has seen from every client; the

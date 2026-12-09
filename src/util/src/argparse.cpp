@@ -135,7 +135,7 @@ Dashboard (browser status page + JSON/SSE stats):
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)
   --ui-backend-metrics            poll the backend's vendor /metrics for the
-                                  "backend says" line (OFF by default): the
+                                  scoreboard line (OFF by default): the
                                   document is NOT llama.cpp-standard (stock
                                   builds 404 or answer Prometheus text — both
                                   are noted once, ever), and each poll costs

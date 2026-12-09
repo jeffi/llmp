@@ -105,16 +105,18 @@ It follows the OS light/dark theme.
 Under each backend, two lines are the backend speaking for itself. The
 **fingerprint** line is what it says it *is* — build, model, and the slots the
 process started with — read once from `/props` at first health and again on every
-recovery, amber when that number disagrees with the config the whole page counts
-against (`config slots=2 · backend says 4`). The **scoreboard** line is what it
-says it is *doing*: `backend says generating · 1 queued · 38.9 tok/s (backend) ·
+recovery, and when the slot count disagrees with the config the whole page
+counts against, both numbers sit on the line unhighlighted (`config slots=2 ·
+backend 4`) — capping concurrency below the process's slots is often a choice,
+not a mistake. The **scoreboard** line is what it
+says it is *doing*: `backend generating · 1 queued · 38.9 tok/s (backend) ·
 backend reuses 92.7% of prompt`, polled from `/metrics` at a slow cadence and
 **off until you ask** (`--ui-backend-metrics`) — the document is a vendor
 extension rather than a llama.cpp one, and every poll costs that backend a fresh
 connection and ~15 KB. What the bill buys is a fact no slot endpoint can give: a
 box whose entire slot vocabulary says `idle` will say `generating` here, so a KV
 strip that cannot see its own decoding stops being an amber contradiction and
-becomes `llmp holds 1 busy · backend says generating`. The reuse ratio is the
+becomes `llmp holds 1 busy · backend generating`. The reuse ratio is the
 backend's own since-start KV reuse, printed beside (never merged with) llmp's
 per-request `cache` figure, because they measure different things.
 
@@ -257,7 +259,7 @@ Dashboard (browser status page + JSON/SSE stats):
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)
   --ui-backend-metrics            poll the backend's vendor /metrics for the
-                                  "backend says" line (OFF by default): the
+                                  scoreboard line (OFF by default): the
                                   document is NOT llama.cpp-standard (stock
                                   builds 404 or answer Prometheus text — both
                                   are noted once, ever), and each poll costs
@@ -462,7 +464,7 @@ cost them the data they came for:
 | `props_state` | why the backend fingerprint shows what it shows: `ok`, `pending` (not read yet, or deferred while down), `unavailable` (read failed — the fingerprint may be a memory, see `props_age_s`), `unsupported` (this server has no `/props` — stock llama.cpp 404s it; asked once, ever). No `off`: identity is fetched unconditionally, one read per backend per healthy epoch | `"ok"` |
 | `props_age_s` | age of the last identity read; `-1` when there is none to date. It GROWS on a healthy backend on purpose — props are fetched at first health and again per down→up (a restart can change every field; uptime changes none), not on an interval — so the age answers "when did we ask this backend who it is" | `1240.6` |
 | `props_note` | the failure or reason, verbatim (`"props endpoint absent (HTTP 404)"`); empty when `ok` | `""` |
-| `props` | what the backend says it IS, from `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`; present only when the read said at least one fact; `-1` on the numbers means *not reported*, never 0. `total_slots` — slots the PROCESS started with — is why the read exists: every busy-bar denominator follows the CONFIG `slots=N`, and when the two disagree the dashboard goes amber and the console emits `slot_count_mismatch` once. The parse is tolerant of the non-standard shapes in the wild, and a backend's `chat_template` (~94% of its body) is dropped at the parse boundary — it appears nowhere in llmp | see above |
+| `props` | what the backend says it IS, from `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`; present only when the read said at least one fact; `-1` on the numbers means *not reported*, never 0. `total_slots` — slots the PROCESS started with — is why the read exists: every busy-bar denominator follows the CONFIG `slots=N`, and when the two disagree the dashboard prints both numbers **unhighlighted** (the drift is often a deliberate concurrency cap — poor compute scaling makes the extra concurrency worthless while the extra slots keep cache warm) and the console emits `slot_count_mismatch` once. The parse is tolerant of the non-standard shapes in the wild, and a backend's `chat_template` (~94% of its body) is dropped at the parse boundary — it appears nowhere in llmp | see above |
 | `metrics_state` | why the scoreboard shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (no `/metrics` route, or one that answers Prometheus text instead of JSON — stock llama.cpp either way; asked once, ever), **`off`** — the default, because this poll is opt-in (`--ui-backend-metrics`); `--no-ui` does not change it either way | `"ok"` |
 | `metrics_age_s` | age of the last read that produced (or carried) scoreboard numbers; `-1` when there is none. Unlike `props_age_s` this is a real poll age — these values move — so `meta.ui_backend_metrics_interval_s` ships beside it to say whether "read 26 s ago" is the cadence or a stalled poller | `3.4` |
 | `metrics_note` | the failure or reason, verbatim (`"metrics endpoint answers Prometheus text, not JSON"`, `"HTTP 500"`, `"ConnectTimeout"`); empty when `ok` | `""` |

@@ -342,9 +342,11 @@
   // started with. Everything else on this page counts against the CONFIG
   // (`slots=N` is the busy-bar denominator, the router's capacity, the bar
   // count); this line is the only place the process's own number appears, so
-  // it is where a config that drifted from the running fleet surfaces — as an
-  // amber disagreement printed with BOTH numbers, because only the backend
-  // knows how many slots it made and only the config knows what llmp assumed.
+  // it is where a config that drifted from the running fleet surfaces —
+  // printed with BOTH numbers and deliberately unhighlighted: the drift is
+  // information, not an alarm, because capping concurrency below the
+  // process's slots is a legitimate choice. Only the backend knows how many
+  // slots it made and only the config knows what llmp assumed.
   function props_line(b) {
     const st = b.props_state || 'pending';
     const p = b.props;
@@ -376,12 +378,16 @@
     if (p.vision) parts.push('vision');
     if (p.sleeping) parts.push('sleeping');
     host.append(parts.join(' · '));
-    // The disagreement, in both sources' words, amber: the config number the
-    // whole page counts against, next to the number the process reports.
+    // The disagreement, in both sources' words, printed and QUIET: capping
+    // the concurrency below the process's slot count is often DELIBERATE —
+    // compute scales badly under concurrency, while the backend's extra slots
+    // keep earning their keep as cache for interleaved requests (measured on
+    // the live fleet, 2026-12-09). So the drift is information, not an alarm:
+    // same faint tone as the identity itself, and the console keeps the
+    // once-per-disagreement event for anyone who wants the machine record.
     const cfg = b.slots || 0;
     if (p.total_slots >= 0 && cfg > 0 && p.total_slots !== cfg) {
-      host.append(' ', el('span', 'props-warn',
-        'config slots=' + cfg + ' · backend says ' + p.total_slots));
+      host.append(' · config slots=' + cfg + ' · backend ' + p.total_slots);
     }
     // A failed read does not delete the identity — the last good answer stays
     // on screen, dated, which is the difference between "this box lies quietly"
@@ -427,7 +433,7 @@
       return null;
     }
     const parts = [];
-    if (m.live_state) parts.push('backend says ' + m.live_state);
+    if (m.live_state) parts.push('backend ' + m.live_state);
     if (m.live_running > 0) parts.push(m.live_running + ' running');
     if (m.live_queued > 0) parts.push(m.live_queued + ' queued');
     if (m.live_waiting > 0) parts.push(m.live_waiting + ' waiting');
@@ -607,7 +613,7 @@
                ? ((b.metrics || {}).live_state || '') : '';
     if ((b.active || 0) > 0 && rows.length && !anyBusy) {
       if (says === 'generating') {
-        metric(foot, 'llmp holds', b.active + ' busy · backend says generating');
+        metric(foot, 'llmp holds', b.active + ' busy · backend generating');
       } else {
         metric(foot, 'llmp holds',
           seesPrefillOnly ? b.active + ' busy · strip sees prefill only'

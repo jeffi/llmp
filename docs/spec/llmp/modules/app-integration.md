@@ -64,7 +64,7 @@ Responsibilities (no logic, only assembly):
    carried) facts — the age of a `404` would read like a live panel gone quiet.
    `StatsMeta` carries both the flag and its cadence
    (`ui_backend_metrics`/`ui_backend_metrics_interval_s`) so the page can say the
-   "backend says" line was never asked for, and age a stale scoreboard against
+   scoreboard line was never asked for, and age a stale scoreboard against
    its own interval instead of a guess.
 2b. **Dashboard read credential (v0.3)**: mint `opts.ui_token =
    util::random_hex(16)` ONLY when `opts.ui && ui_token.empty() &&
