@@ -41,6 +41,19 @@ knowledge of llama beyond its documented REST surface.
 - `POST /slots/{id}?action=erase` clears that slot's cache; `action=save|restore`
   require `--slot-save-path` (we never use them). `--slots` disabled → 501.
 - `GET /v1/models` → `{"object":"list","data":[{"id":...,"object":"model",...}]}`.
+- `GET /props` is **NOT a llama.cpp-standard shape**. Stock llama.cpp answers it
+  with a small flat document (`build_info`, `model_path_aliases`, `n_ctx`, …) and
+  older builds 404 the route; the live fleet (measured 2026-12-08) answers it
+  from a rewritten wrapper with `{build_info: "Strata 0.1.69", model_alias,
+  model_path, total_slots, chat_template, chat_template_caps,
+  default_generation_settings: {n_ctx, ...}, modalities: {vision}, is_sleeping,
+  models_autoload}` — ~11 KB of which **94% is `chat_template`**. Two facts
+  follow for the reader (§3): it is TOLERANT (every field optional and untyped
+  until checked — an absent field stays unreported, a wrong-typed one reads the
+  same), and `chat_template` is dropped AT THE PARSE BOUNDARY (a document of
+  prompt grammar is not something llmp copies into its caches or documents).
+  `total_slots` — the slots the PROCESS started with — is the fact the read
+  exists for: no other endpoint says what `-np` actually was.
 - Prompt caching on by default (`--cache-prompt`); slot selection by LCP prefix
   similarity with `-sps` threshold; `--cache-ram` (8 GiB default) +
   `--cache-idle-slots` move idle KV to a RAM cache with LRU. **llmp must never
@@ -153,6 +166,34 @@ no slot endpoint" from "the read failed".
 `HealthPoller` gains `set_slots_cache()` (§3); `SlotsCache` lives in the app,
 which owns both threads.
 
+### `<llmp/llamacpp/props.hpp>` (v0.4 — backend identity cache)
+
+```cpp
+struct Props { std::string build_info, model_alias;   // whatever /props said;
+               int64_t total_slots = -1, n_ctx = -1;  // -1 = "not said",
+               bool vision = false, sleeping = false; };  // never 0-invented
+class PropsCache {                    // shared between the poller (writer) and
+  enum class State { Ok, Unsupported, // the /stats gauge pull. NO "off": the
+                     Unavailable, Pending };   // read has no flag to be off
+  struct Entry { State state; util::TimePoint at; std::string note;
+                 Props props; };
+  void put(const std::string& backend, Entry e);
+  Entry get(const std::string& backend) const;   // unknown ⇒ State::Pending
+};
+// HealthPoller gains: void set_props_cache(PropsCache*);  // unwired ⇒ no /props
+// Adapter gains: PropsRead read_props(Props& out, std::string& err);
+//   (PropsRead::Ok|Unsupported|Failed; 404 AND 501 latch Unsupported on the
+//    adapter — stock llama.cpp 404s the route, so the /slots 501-alone rule
+//    does not transfer)
+```
+
+Keyed by backend NAME like `SlotsCache`, same leaf-mutex copy-in/copy-out.
+The State vocabulary is `SlotsCache`'s minus `off` on purpose: props are
+fetched unconditionally (one ~600 B read per backend per healthy epoch is
+cheaper than a flag, an explanation of the flag, and a panel that says
+"polling off"), and `pending` alone covers "no read yet" and "down, deferred
+until the next healthy epoch".
+
 ## 3. Behavior Notes
 
 - `probe_health` result feeds `Router::on_health` only — no other routing input.
@@ -220,6 +261,40 @@ which owns both threads.
     never block behind a wedged backend — worst case it reports a stale row.
     `slots_state`/`slots_age_s`/`slots_note` are how that staleness is stated
     instead of implied (llmp-spec §5.3).
+- **Backend identity (`/props`, v0.4 — no flag).** `HealthPoller::set_props_cache()`
+  opts a poller into ONE `GET /props` per backend per healthy epoch — fetched at
+  first health and re-armed by every down→up transition — into a `PropsCache`
+  (header `<llmp/llamacpp/props.hpp>`). Unwired callers see no `/props` traffic.
+  The rules, and why each differs from the `/slots` poll above:
+  - **Once per epoch, not on an interval.** Props are static in anything llmp
+    reads: a restart can change every field, uptime changes none. A steady poll
+    (say 15 s) would re-pay the fleet's ~11 KB answer ~1 MB/day per backend for
+    identity facts nobody needs twice; the down→up re-arm keeps the restart case
+    — the only writer of these facts — exact.
+  - **Deferred, not consumed, while down** (a down `/props` can only fail, and
+    the epoch starts when the backend is Healthy), but **consumed even when the
+    fetch fails**: a backend answering 500 to a GET is a fact for this epoch,
+    and re-reading every tick would hammer a wedged endpoint. The retry waits
+    for the next down→up.
+  - **404 AND 501 latch Unsupported** (`Adapter::read_props`, one fetch ever,
+    the `slots_unsupported_` discipline): unlike `/slots` — where the route
+    exists and 501 says "flag off" — a stock llama.cpp 404s `/props` outright,
+    and reading only 501 would keep probing a server that has already told us
+    the answer. 500/timeouts never latch: that is a fact about right now.
+  - **A failed fetch keeps the last good read with its real age** (SlotsCache's
+    rule): "which build is this" is worth answering from a dated memory.
+  - **`EvAlert{slot_count_mismatch}` once per transition into disagreement**
+    between the backend's `total_slots` and the config's `slots=N`: every
+    busy-bar denominator on the dashboard follows the config number, so a
+    process started with a different `-np` is an operator-facing surprise —
+    and the console alert means a headless llmp sees it too. Routing is
+    untouched: a panel fact is not a health fact.
+  - Runs in BOTH `tick()` paths (trust mode `--health-interval 0` included —
+    trusted-healthy backends still have an identity worth showing) and outside
+    the `probe_iteration_overrun` latch, like the KV pass for the same reason.
+  - `chat_template` (~94% of the fleet's body) is never copied out of the
+    parse, so a reader of `/stats` cannot tell whether the backend sent 600 B
+    or 11 KB — only the ~600 B of facts exists past the adapter boundary.
 - Control-plane traffic uses dedicated **non-pooled** `probe`/`probe_post`
   conns (§2, bounded by `--probe-timeout`); only the request-path relay
   (proxy → pooled `http::Client`) uses keep-alive pooling. Nothing in this
@@ -274,6 +349,32 @@ http — instead test through mockllama on loopback).
   Driven by `CannedServer` + a FAKE clock: cadence is schedule logic, and the
   scripted responses (501, 500-after-success) are things live mockllama cannot
   be asked to do mid-case.
+- **Backend identity (`test_llamacpp_props.cpp`, v0.4)** — parse:
+  `test_props_parse_strata` (the captured live document field-by-field — nested
+  `default_generation_settings.n_ctx`, `total_slots`, `vision` — and the
+  10 KB `chat_template` marker in NO output field), `test_props_parse_stock`
+  (flat `n_ctx`, no `total_slots`: unreported keeps `-1`, never 0),
+  `test_props_parse_tolerant` (wrong-typed fields read as unreported, an empty
+  honest object is `Ok` with nothing `present()`, garbage and a non-object are
+  `Failed`, and a transport failure is `Failed` NOT `Unsupported` — the two
+  never share a code path), `test_props_absent_endpoint_latches` (404 AND 501
+  latch after exactly one request each) and
+  `test_props_500_is_failed_not_unsupported` (a flaky endpoint is asked again).
+  Cadence, on the fake clock: `test_props_fetched_once_per_healthy_epoch`
+  (first health fetches; ten thousand seconds of uptime fetch NOTHING more;
+  down→up re-fetches and re-dates; a down backend is DEFERRED not consumed; an
+  honest `{}` consumes the epoch so a {}-answering endpoint is not re-read
+  forever) and `test_props_trust_mode_fetches_without_probing`
+  (`--health-interval 0`: zero `/health`, exactly one `/props`). Failure
+  memory: `test_props_failed_keeps_last_good_read` (state `unavailable`, note
+  set, previous answer kept with its REAL age). Wiring:
+  `test_props_no_cache_no_traffic` (unwired ⇒ no `/props` on any tick). Alert:
+  `test_props_slot_mismatch_alert` (one alert per transition INTO disagreement,
+  silent while it persists across reboots, latch clears when the fleet agrees,
+  a NEW disagreement alerts again, routing untouched throughout) and
+  `test_props_unsupported_never_alerts` (no `total_slots` = no operand). Live
+  leg: `test_props_live_mockllama` parses the real binary's
+  `--props-shape strata` bytes and latches on `--no-props-endpoint`.
 - **KV panel concurrency (`test_llamacpp_kv_concurrent.cpp`, v0.3, `concurrency`
   label ⇒ runs under TSan)** — `test_kv_reader_vs_writer` (the `/stats` gauge pull
   reads the cache while the poller writes it: an `Ok` entry is never a state/rows

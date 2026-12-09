@@ -306,6 +306,9 @@ conversation, one taddy serving, one idle:
         { "id": 1, "state": "idle", "n_ctx": 8192, "n_prompt": 0,
           "n_cache": 6104, "n_predict": 0, "cache_prompt": true }
       ],
+      "props_state": "ok", "props_age_s": 1240.6, "props_note": "",
+      "props": { "build_info": "Strata 0.1.69", "model_alias": "qwen3-4b",
+        "total_slots": 4, "n_ctx": 262144, "vision": true, "sleeping": false },
       "totals": { "requests": 431, "requests_timed": 429, "tokens_in": 1180400,
         "tokens_out": 96120, "tokens_cached": 1092300, "cache_hit": 0.9254,
         "head_avg_s": 0.34, "usd_priced": 0.7766, "peak_active": 2 }
@@ -416,6 +419,10 @@ cost them the data they came for:
 | `slots_age_s` | age of the last good `/slots` read; `-1` when there is none to date. A polled value is only true of its own instant, so the age ships with it | `0.4` |
 | `slots_note` | the failure or reason, verbatim (`"slots endpoint disabled (HTTP 501)"`); empty when `ok` | `""` |
 | `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` (or `n_prompt == -1`) means the backend did not report it (not "empty") | see above |
+| `props_state` | why the backend fingerprint shows what it shows: `ok`, `pending` (not read yet, or deferred while down), `unavailable` (read failed — the fingerprint may be a memory, see `props_age_s`), `unsupported` (this server has no `/props` — stock llama.cpp 404s it; asked once, ever). No `off`: identity is fetched unconditionally, one read per backend per healthy epoch | `"ok"` |
+| `props_age_s` | age of the last identity read; `-1` when there is none to date. It GROWS on a healthy backend on purpose — props are fetched at first health and again per down→up (a restart can change every field; uptime changes none), not on an interval — so the age answers "when did we ask this backend who it is" | `1240.6` |
+| `props_note` | the failure or reason, verbatim (`"props endpoint absent (HTTP 404)"`); empty when `ok` | `""` |
+| `props` | what the backend says it IS, from `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`; present only when the read said at least one fact; `-1` on the numbers means *not reported*, never 0. `total_slots` — slots the PROCESS started with — is why the read exists: every busy-bar denominator follows the CONFIG `slots=N`, and when the two disagree the dashboard goes amber and the console emits `slot_count_mismatch` once. The parse is tolerant of the non-standard shapes in the wild, and a backend's `chat_template` (~94% of its body) is dropped at the parse boundary — it appears nowhere in llmp | see above |
 
 **Totals** (root):
 

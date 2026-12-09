@@ -643,6 +643,16 @@ TEST(test_render_stats) {
         0, "processing", 4096, 512, 900, 128, true, false});
     j.slots_detail.push_back(
         StatusModel::SlotSnap{1, "idle", 4096, 0, -1, 0, false, false});
+    // Identity read on ONE backend (v0.4): the golden pins the props object
+    // shape; the other backend stays "pending" with no object, pinning the
+    // vocabulary that explains an absent fingerprint.
+    j.props_state = "ok";
+    j.props_age_s = 1.5;
+    j.props.build_info = "Strata 0.1.69";
+    j.props.model_alias = "qwen3";
+    j.props.total_slots = 4;
+    j.props.n_ctx = 262144;
+    j.props.vision = true;
     s.backends.push_back(j);
     StatusModel::BackendSnap t{};
     t.name = "taddy-2";
@@ -698,7 +708,9 @@ TEST(test_render_stats) {
       "\"slots_detail\":[{\"id\":0,\"state\":\"processing\",\"n_ctx\":4096,\"n_prompt\":512,"
       "\"n_cache\":900,\"n_predict\":128,\"cache_prompt\":true},{\"id\":1,"
       "\"state\":\"idle\",\"n_ctx\":4096,\"n_prompt\":0,\"n_cache\":-1,\"n_predict\":0,"
-      "\"cache_prompt\":false}],\"totals\":{\"requests\":1,\"requests_timed\":0,"
+      "\"cache_prompt\":false}],\"props_state\":\"ok\",\"props_age_s\":1.5,\"props_note\":\"\","
+      "\"props\":{\"build_info\":\"Strata 0.1.69\",\"model_alias\":\"qwen3\",\"total_slots\":4,"
+      "\"n_ctx\":262144,\"vision\":true,\"sleeping\":false},\"totals\":{\"requests\":1,\"requests_timed\":0,"
       "\"tokens_in\":0,\"tokens_out\":80,\"tokens_cached\":0,\"cache_hit\":-1,"
       "\"head_avg_s\":0.5,\"usd_priced\":0.0004,\"peak_active\":1}},{\"name\":\"taddy-2\","
       "\"url\":\"http://127.0.0.1:18002\",\"slots\":1,\"active\":0,\"queued\":0,"
@@ -706,7 +718,8 @@ TEST(test_render_stats) {
       "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
       "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
       "\"erase_count\":0,\"oldest_lease_age_s\":0,\"slots_state\":\"off\","
-      "\"slots_age_s\":-1,\"slots_note\":\"\",\"totals\":{\"requests\":0,"
+      "\"slots_age_s\":-1,\"slots_note\":\"\",\"props_state\":\"pending\",\"props_age_s\":-1,"
+      "\"props_note\":\"\",\"totals\":{\"requests\":0,"
       "\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,\"tokens_cached\":0,"
       "\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_priced\":0,\"peak_active\":0}}],"
       "\"bindings\":1,\"queue_depth\":3,\"requests_in_flight\":1,\"clients_active\":4,"

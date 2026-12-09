@@ -287,7 +287,11 @@
       if (b.warm_holder) head.append(el('span', 'backend-url', 'warm ' + b.warm_holder));
       if (b.last_error) head.append(el('span', 'backend-err', b.last_error));
       box.append(head);
-
+      // The backend's own identity card (v0.4, GET /props): what it says it IS,
+      // in its own words. One quiet line under the head, absent until it has
+      // an answer — the steady state is facts, the transitions explain.
+      const ident = props_line(b);
+      if (ident) box.append(ident);
       const body = el('div', 'backend-body');
       const bar = el('div', 'slots');
       const n = Math.max(b.slots || 0, b.active || 0);
@@ -328,9 +332,65 @@
     return host;
   }
 
+  // ---- backend identity (/props, v0.4) ---------------------------------------
+  // What the backend says it IS: build, served model, and the slots the PROCESS
+  // started with. Everything else on this page counts against the CONFIG
+  // (`slots=N` is the busy-bar denominator, the router's capacity, the bar
+  // count); this line is the only place the process's own number appears, so
+  // it is where a config that drifted from the running fleet surfaces — as an
+  // amber disagreement printed with BOTH numbers, because only the backend
+  // knows how many slots it made and only the config knows what llmp assumed.
+  function props_line(b) {
+    const st = b.props_state || 'pending';
+    const p = b.props;
+    const hasFacts = p && (p.build_info || p.model_alias || p.total_slots >= 0 ||
+                           p.n_ctx >= 0 || p.vision || p.sleeping);
+    const host = el('div', 'props');
+    if (st === 'unsupported') {
+      // Not a failure: stock llama.cpp has no /props, so identity is simply
+      // unknown here, forever. Faint, because it explains an absence.
+      host.append('no /props endpoint — identity unknown');
+      return host;
+    }
+    if (!hasFacts) {
+      // pending (before the first fetch completes, or while DOWN — the fetch
+      // is deferred to the next healthy epoch) or an honest {} answer: nothing
+      // has been said yet. An absent fingerprint is temporary, so say nothing.
+      if (st === 'unavailable') {
+        host.append(el('span', 'props-warn', 'identity read failed' +
+          (b.props_note ? ' — ' + b.props_note : '')));
+        return host;
+      }
+      return null;
+    }
+    const parts = [];
+    if (p.build_info) parts.push(p.build_info);
+    if (p.model_alias) parts.push(p.model_alias);
+    if (p.total_slots >= 0) parts.push(p.total_slots + (p.total_slots === 1 ? ' slot' : ' slots'));
+    if (p.n_ctx > 0) parts.push(kfmt(p.n_ctx) + ' ctx');
+    if (p.vision) parts.push('vision');
+    if (p.sleeping) parts.push('sleeping');
+    host.append(parts.join(' · '));
+    // The disagreement, in both sources' words, amber: the config number the
+    // whole page counts against, next to the number the process reports.
+    const cfg = b.slots || 0;
+    if (p.total_slots >= 0 && cfg > 0 && p.total_slots !== cfg) {
+      host.append(' ', el('span', 'props-warn',
+        'config slots=' + cfg + ' · backend says ' + p.total_slots));
+    }
+    // A failed read does not delete the identity — the last good answer stays
+    // on screen, dated, which is the difference between "this box lies quietly"
+    // and "this box says how much it is a memory".
+    if (st === 'unavailable') {
+      host.append(' ', el('span', 'props-warn', 'read failed' +
+        (b.props_note ? ' — ' + b.props_note : '') +
+        (b.props_age_s >= 0 ? ' · last good ' + age(b.props_age_s) + ' ago' : '')));
+    }
+    return host;
+  }
+
   // One `label value` pair in a metric strip. `warn` marks the pair that means
-  // "this may be stale" — colour plus the label's own words, never colour alone.
-  // What a figure counts is the PANEL's ? to say, not this element's: an inline
+  // "this may be stale" — colour plus the label's own words, never colour alone.  // What a figure counts is the PANEL's ? to say, not this element's: an inline
   // explanation would need a hover target on every number, and the hover layer
   // is the thing this page just retired.
   function metric(host, label, value, warn) {

@@ -77,6 +77,20 @@ const char* status_slots_state(llamacpp::SlotsCache::State st) {
   return "pending";  // unreachable: every enumerator above is listed
 }
 
+// The /stats `props_state` vocabulary (llmp-spec §5.3, v0.4). Same ladder as
+// slots_state minus "off": /props is fetched unconditionally (one static read
+// per healthy epoch), so there is no flag that could be off.
+const char* status_props_state(llamacpp::PropsCache::State st) {
+  using S = llamacpp::PropsCache::State;
+  switch (st) {
+    case S::Ok: return "ok";
+    case S::Unsupported: return "unsupported";
+    case S::Unavailable: return "unavailable";
+    case S::Pending: return "pending";
+  }
+  return "pending";  // unreachable: every enumerator above is listed
+}
+
 std::string dur_str(util::Duration d) {
   if (util::is_indefinite(d)) return "inf";
   const double secs = static_cast<double>(d.count()) / 1000.0;
@@ -729,8 +743,15 @@ int main(int argc, char** argv) {
   // pull below is its reader; the health-poller thread is its only writer and
   // set_slots_cache() hands it out where the poller is built.
   llamacpp::SlotsCache slots_cache;
+  // The backend identity cache (v0.4, /props). Same reader/writer split as the
+  // KV cache — gauge pull reads, poller thread writes — but unconditional:
+  // one static fetch per backend per healthy epoch is cheap enough that no
+  // flag is needed, and the console alert it can raise (slot_count_mismatch)
+  // is worth having on a headless llmp too.
+  llamacpp::PropsCache props_cache;
   model.set_pull_gauges([&router, &affinity, &adapters_by_name, &server_gauge,
-                         &slots_cache, &opts](status::StatusModel::Snapshot& s) {
+                         &slots_cache, &props_cache, &opts](
+                            status::StatusModel::Snapshot& s) {
     const util::TimePoint now = util::now();
     for (const auto& b : router.snapshot(now)) {
       status::StatusModel::BackendSnap* row = nullptr;
@@ -778,6 +799,30 @@ int main(int argc, char** argv) {
               sl.cache_prompt, sl.prefill_only});
         }
       }
+    }
+    // §5.3 backend identity (v0.4) for EVERY row, filled from the cache the
+    // poller writes once per healthy epoch. Unconditional (no flag gates it):
+    // the leaf mutex is held only for the copy, so this costs two map lookups
+    // per row per pull and never waits on I/O. The age gets dated under the
+    // same rule as the KV rows: only a read that produced (or carried) facts
+    // has an age worth printing — the date of a 404 would read like a panel
+    // that has gone quiet.
+    for (auto& row : s.backends) {
+      const llamacpp::PropsCache::Entry p = props_cache.get(row.name);
+      row.props_state = status_props_state(p.state);
+      row.props_note = p.note;
+      const bool datable =
+          p.at != util::TimePoint{} &&
+          (p.state == llamacpp::PropsCache::State::Ok ||
+           p.state == llamacpp::PropsCache::State::Unavailable);
+      row.props_age_s =
+          datable ? std::chrono::duration<double>(now - p.at).count() : -1.0;
+      row.props.build_info = p.props.build_info;
+      row.props.model_alias = p.props.model_alias;
+      row.props.total_slots = p.props.total_slots;
+      row.props.n_ctx = p.props.n_ctx;
+      row.props.vision = p.props.vision;
+      row.props.sleeping = p.props.sleeping;
     }
     s.queue_depth = router.queued_total();
     s.bindings_total = static_cast<int>(affinity.size());
@@ -828,6 +873,9 @@ int main(int argc, char** argv) {
   // BEFORE the poller thread starts, so no tick can run without a place to put
   // what it reads.
   poller.set_slots_cache(&slots_cache);
+  // Identity rides the same handout (v0.4): the poller is the only writer and
+  // gets its place to put the answer before the poller thread starts.
+  poller.set_props_cache(&props_cache);
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();

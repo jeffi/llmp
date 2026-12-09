@@ -140,6 +140,13 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .backend-metrics b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
 .backend-err { color: var(--err); }
 
+/* The identity line (/props, v0.4): the backend's own words about what it IS, so
+   it is quieter than the live metrics — those move every second, this moved at
+   last restart. Amber is reserved for the two states that need an operator:
+   the config/process slot-count disagreement and the failed identity read. */
+.props { color: var(--fg-faint); font-size: 11px; }
+.props .props-warn { color: var(--warn); }
+
 /* One backend's since-start ledger: counts, not rates, so it is quieter than the
    metrics above it — those change every second, this only changes when a request
    finishes. */

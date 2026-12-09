@@ -47,7 +47,8 @@ struct EvAlert         { std::string code /* all_backends_down|erase_failed|
                                            slots_unsupported|evict_queue_overflow|
                                            probe_iteration_overrun|
                                            state_write_failed|
-                                           perf_drift_suspect */,
+                                           perf_drift_suspect|
+                                           slot_count_mismatch */,
                          util::LogLevel severity; std::string detail; };
                          // code list is SHARED across llmp variants (additive);
                          // the poll variant additionally produces loop_exception,
@@ -465,7 +466,12 @@ dashboard label now say `usd_priced` because that is what it is: the older
   and `slots_detail` present only when rows exist and carrying the `-1`
   "backend did not say" `n_cache` sentinel as a number, plus `prefill_only`
   emitted only when `true` (a state word read off the prefill-phase
-  `is_processing` vocabulary — modules/llamacpp.md §2). Plus the `?view=core`
+  `is_processing` vocabulary — modules/llamacpp.md §2); and the **identity
+  trio (v0.4)**: `props_state` on EVERY backend from the fixed ladder
+  `pending|unsupported|unavailable|ok` (`slots_state`'s ladder minus `off` —
+  there is no props flag to be off), `props_age_s` at `-1` when no read is
+  datable, and `props` present only when the read produced at least one fact,
+  numbers carrying the same `-1` "did not say" sentinel. Plus the `?view=core`
   document, whose golden asserts the volatile sections are present and the ones
   that do not move are ABSENT. `render_event`'s entry is golden-compared against
   the same record inside `events[]`, which is what keeps the two envelopes from

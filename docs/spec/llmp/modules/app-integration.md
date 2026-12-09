@@ -39,6 +39,17 @@ Responsibilities (no logic, only assembly):
    defaults, which is the honest answer rather than a lookup. The cache's mutex
    is a leaf held only for a copy, so this stays inside the C18 contract: a
    wedged backend can make the panel stale, never make a reader wait.
+2a′. **Identity cache (v0.4, unconditional)**: one `llamacpp::PropsCache`
+   declared beside the gauge pull and handed to
+   `HealthPoller::set_props_cache()` where the poller is built, same
+   before-the-thread-starts rule. The pull copies entries out per backend into
+   `BackendSnap::props_state/props_age_s/props_note/props`, translating the
+   cache's enum to the §5.3 string vocabulary via `status_props_state()` and
+   dating the age only for reads that produced (or carried) facts. Unconditional
+   by decision — one ~600 B fetch per backend per healthy epoch is cheaper than
+   the flag, the flag's help text, and the panel state explaining the flag —
+   so there is no "off" default to keep: an unseen backend renders `pending`,
+   the honest "not yet".
 2b. **Dashboard read credential (v0.3)**: mint `opts.ui_token =
    util::random_hex(16)` ONLY when `opts.ui && ui_token.empty() &&
    !api_keys.empty()`, and log it once at Info (`dashboard token (read-only:

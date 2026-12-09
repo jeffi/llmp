@@ -74,6 +74,35 @@ class StatusModel : public StatusSink {          // thread-safe
                        double slots_age_s = -1.0;
                        std::string slots_note;
                        std::vector<SlotSnap> slots_detail;
+                       // ---- backend identity (v0.4, /props at first health +
+                       // on every down→up). A poll like the KV rows — its
+                       // freshness IS part of the value — but with its own
+                       // cadence story: fetched ONCE per healthy epoch, so
+                       // `props_age_s` answers "when did we ask this backend
+                       // who it is", and a growing age on `unavailable` says
+                       // the identity on screen is a memory. props_state is
+                       // the same vocabulary ladder as slots_state MINUS
+                       // "off" (there is no props flag to be off); "pending"
+                       // means healthy-but-not-yet-read. The struct carries
+                       // strings and sentinels only: status must not learn
+                       // llamacpp's types to render a panel.
+                       std::string props_state = "pending";
+                       double props_age_s = -1.0;
+                       std::string props_note;
+                       struct PropsSnap {
+                         std::string build_info, model_alias;
+                         int64_t total_slots = -1;  // -1 = the backend did not
+                         int64_t n_ctx = -1;        //    say, never 0
+                         bool vision = false;
+                         bool sleeping = false;
+                         bool present() const {
+                           return !build_info.empty() || !model_alias.empty() ||
+                                  total_slots >= 0 || n_ctx >= 0 || vision ||
+                                  sleeping;
+                         }
+                       };
+                       PropsSnap props;
+
                        // ---- load and the ledger (v0.3 dashboard). Event-fed,
                        // unlike the polled KV rows: every number below came from
                        // an arrival this model was told about. ----

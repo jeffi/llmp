@@ -171,9 +171,10 @@ set `stop_requested` → wake (pipe + notify) → ordered joins → exit code.
 | L7 | `llamacpp::ModelRegistry` `mtx_` | model id lists + rendered doc | **leaf** — written by poller (C15), read by one request worker (C16), never holding any other lock |
 | L9 | `perf::PerfModel::mtx_` | per-backend EWMA stats + bins (modules/perf.md) | **leaf** — ingest from workers via the status fan-out (C22, L3-free like L4), snapshot from `/stats` workers, hot-bin reads from `score()` under L3 (M6c §7.1 — short read, never re-enters core); never calls out while held |
 | L10 | `llamacpp::SlotsCache::mtx_` (v0.3, `--ui-slots`) | the KV panel map: per-backend `{state, rows, note, instant}` (modules/llamacpp.md §3) | **leaf** — ONE writer (the health poller, T4, after its socket read completes; no read is in flight while held), many readers (the `/stats` gauge pull on T2, C18). Copy-in/copy-out with nothing called under it, so a wedged backend can age the panel but never make a reader wait behind I/O |
+| L11 | `llamacpp::PropsCache::mtx_` (v0.4) | the backend identity map: per-backend `{state, at, note, props}` (§5.3 `props`) | **leaf** — same shape as L10 by design: ONE writer (the health poller, T4, after its `/props` read completes), many readers (the `/stats` gauge pull on T2, C18). Copy-in/copy-out with nothing called under it; the fetch itself happens at most once per backend per healthy epoch, so the lock's write rate is a restart counter, not a poll rate |
 
 **Acquisition order (acyclic ⇒ deadlock-free by construction):** leaves
-(L1, L2, L4, L5, L7, L8, L9, L10) are never held while acquiring anything else; legal
+(L1, L2, L4, L5, L7, L8, L9, L10, L11) are never held while acquiring anything else; legal
 nesting is **L3 → {L4, L6}** and **L6 → L4**. L8 never nests with anything
 (including L3): the kernel's resolution path releases L3 *first*, then takes
 the ticket's L8 to store the outcome and notify. Consequences, pinned by
@@ -247,11 +248,16 @@ tests:
   `--ui-slots`): the 501 latch, written by both the erase path (T3) and the KV
   poll (T4). One bit, one legal transition, and nothing else is published with
   it — which is the distinction the rule below draws.
+- `Adapter::props_unsupported_` — `std::atomic<bool>`, relaxed (v0.4): the
+  `/props` 404/501 latch. One writer today (the health poller, T4), made
+  atomic for the same reason the slot latch was — a second owner only has to
+  appear for the bit to be a race, and a missed sighting costs at most one
+  fetch per process life.
 
-  These three are the permitted shape: a single-word fact whose stale value is
+  These four are the permitted shape: a single-word fact whose stale value is
   itself a legitimate answer. No other cross-thread atomics, no double-checked
   locking, no relaxed flags guarding structured data — anything else shared goes
-  behind L1–L10.
+  behind L1–L11.
 
 #### Data-race hygiene
 
@@ -536,6 +542,10 @@ did, in the same positions):**
 | `backends[].slots_state` | why the per-slot KV panel is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported` \| `off`. **Always a string, in every build** — including one that never polls — because an absent field makes an operator guess between "idle fleet", "old llama-server" and "flag is off", and those are three different problems. `off` means `--no-ui-slots` and nothing else: `--no-ui` removes the page and the stream, not the polling that feeds this document (§9). |
 | `backends[].slots_age_s` | age of the last *good* `/slots` read, in `t` units; `-1` when there is none to date (never polled, no endpoint, or nothing read yet). A polled value is only ever true of its own instant, so the age is part of the value rather than a footnote. One pass stamps every backend, so healthy rows agree to a millisecond and only a backend that is DOWN (not polled: its `/slots` can only fail), slow, or failing drifts apart — which is why `meta.ui_slots_interval_s` ships beside it: an age the cadence explains is the poller breathing, and the page prints the label only when it cannot (more than two passes late), because a per-row "read 0.4s ago" that reads the same on every row describes the poller and not the fleet. |
 | `backends[].slots_note` | the failure or reason, verbatim from the poller (`slots endpoint disabled (HTTP 501)`, `ConnectRefused`, …); empty when `slots_state == "ok"`. |
+| `backends[].props_state` | why the backend fingerprint (line below) is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported`. **Always a string, in every build** — the same ladder as `slots_state` MINUS `off`, because `/props` has no flag: it is fetched unconditionally, once per healthy epoch. `unsupported` means the backend answered 404/501 — a stock llama.cpp has no `/props` at all, so this is the honest word for "will never answer", not an error. |
+| `backends[].props_age_s` | age of the last read that produced (or carried) identity, in `t` units; `-1` when there is none to date. Grows freely on a healthy backend ON PURPOSE: props are fetched once at first health and again per down→up (a restart can change every field; a steady poll would re-pay ~11 KB for facts that do not move), so the age answers "when did we ask this backend who it is", and a growing age under `unavailable` says the fingerprint on screen is a memory. |
+| `backends[].props_note` | the failure or reason, verbatim from the poller (`props endpoint absent (HTTP 404)`, `ConnectTimeout`, …); empty when `props_state == "ok"`. |
+| `backends[].props` | the backend's own identity card, as reported by `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`. Present only when the read produced at least one fact — a backend that answered 200 with an empty object said nothing, which `props_state` states instead of an invented fingerprint. `total_slots` is the slots the PROCESS started with (`-1` = not reported: stock llama.cpp does not report it), the one fact no other endpoint reveals and the reason the read exists — every busy-bar denominator in the dashboard follows the CONFIG `slots=N`, and a disagreement between the two is an operator-facing surprise, not a curiosity: the poller emits one `EvAlert{slot_count_mismatch}` per backend per transition into disagreement. The document is NOT llama.cpp-standard (measured 2026-12-08: the live fleet answers it from a rewritten wrapper, 94% of the body `chat_template`), so the parse is tolerant — fields are read only when present and well-typed, wrong-typed reads as unreported, and `chat_template` is dropped AT THE PARSE BOUNDARY and never reaches a document, a log or the cache. |
 | `backends[].tps_smooth` / `.tps_1m` / `.tps_5m` / `.tps_15m` | tokens/s over an exponential kernel of the token **arrivals**, `∫ tokens(τ)·e^-(t-τ)/T dτ / T`, at T = 15 s / 1 m / 5 m / 15 m (top's load averages, for tokens). Fed the DELTA of each `EvRequestProgress` plus whatever `EvRequestDone` had not reached, so a token is counted once and a one-shot response that emits no progress still arrives whole. Three properties are why this shape and not a sampled ring: exact for a steady rate (the kernel's area is 1), decaying with no timer (it is a function of the instant read — there is no monitoring thread to tick), and linear (so `fleet` is the sum of the backends, exactly). The three are the page's `load 1 5 15`; `tps_now` remains the sum of per-request estimates and is kept beside them as "this instant". |
 | `backends[].tps_15s` | tokens/s **counted** over the last 15 *complete* seconds: `∑ tokens in those seconds / 15`, from a ring of absolute-second buckets. Beside `tps_smooth` rather than instead of it, because the two answer with different currencies: the kernel is memoryless and therefore answers for any instant ever, at the price of an asymptotic tail (37% of a stopped fleet at one τ, 5% at three, never 0 — which is what a load average is for, and what a plot of "what happened" is not); the window reads exactly 0 within 16 s of the fleet going quiet, is exact for a steady rate with no lump bias (the kernel reads ~3% under on its shortest window) and lags by up to a second. It is what the dashboard's headline tile and the rate graph plot. Linear like the kernels, because the bucket ids are absolute seconds: the sum of the backends' `tps_15s` IS `fleet.tps_15s`. What it does NOT have is a memory — 17 seconds of buckets, so a read of an older instant from a busy meter reads 0; the kernels are the figures to read history with. |
 | `backends[].tps_peak` | highest one-second bucket since process start. The divisor is the bucket's WIDTH, never the elapsed time the tokens took, because the claim is tokens-per-second. Buckets are closed by the next arrival at least a bucket later, so the newest bucket is a FLOOR: under-counting a peak needs a stream to stop mid-second, overstating one needs only a chunk flush, which is the common case. |
@@ -550,6 +560,17 @@ reaches the document through the C18 gauge pull — never through a fetch on the
 read path, so a wedged backend can make the panel stale but never make `/stats`
 slow. A `501` is latched per backend: no slot endpoint is a fact about the build,
 so it is asked once, ever.
+
+Identity comes from `GET /props` on the backend, fetched by the same thread
+ONCE per healthy epoch — at first health and again on every down→up, because a
+restart can change every field while uptime changes none — and reaches the
+document through the same C18 gauge pull. A `404`/`501` is latched per backend
+the same way: no props endpoint is a fact about the build (stock llama.cpp has
+no `/props` route at all), so it is asked once, ever. A FAILED fetch consumes
+the epoch too — a backend answering 500 to a GET is a fact for this epoch, and
+re-reading every tick would hammer a wedged endpoint for identity that is not
+there; the retry waits for the next down→up. While down, the fetch is deferred,
+not consumed: the epoch starts when the backend is Healthy again.
 
 Query parameters, both optional and both **ignored rather than rejected** (an
 unknown `?view=` value yields the full document, never a 400 — `/stats` is a
@@ -588,7 +609,10 @@ using StatusEvent = std::variant<
                      //  all_backends_down, erase_failed, slots_unsupported,
                      //  evict_queue_overflow, probe_iteration_overrun,
                      //  state_write_failed (M6b §5.6), perf_drift_suspect
-                     //  (M6c perf.md §3: Warn rising edge, Info recovery)
+                     //  (M6c perf.md §3: Warn rising edge, Info recovery),
+                     //  slot_count_mismatch (v0.4: backend's /props total_slots
+                     //  disagrees with config slots, once per transition into
+                     //  disagreement — the busy-bar denominators follow config)
                      //  (from Router/adapters/ticker/HealthPoller/app)
   EvSessionBound,    // {session, backend, reason: prefix|load|spill}
   EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}

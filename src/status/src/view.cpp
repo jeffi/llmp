@@ -480,6 +480,27 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
       }
       e["slots_detail"] = array_of(rows);
     }
+    // Backend identity (§5.3, v0.4). `props_state` is ALWAYS a string from the
+    // fixed ladder (pending|unsupported|unavailable|ok), same contract as
+    // slots_state: the page explains an absent fingerprint without special-
+    // casing missing fields. The `props` object appears only when the read
+    // produced a fact — a backend that answered 200 with an empty object is
+    // "said nothing", which the page states, and a stock server that 404s has
+    // no object to carry. Numbers keep the -1 "not said" sentinel so one type
+    // reaches the reader either way.
+    e["props_state"] = json::Value(b.props_state);
+    e["props_age_s"] = json::Value(b.props_age_s);
+    e["props_note"] = json::Value(b.props_note);
+    if (b.props.present()) {
+      json::Value p = json::Value::object();
+      p["build_info"] = json::Value(b.props.build_info);
+      p["model_alias"] = json::Value(b.props.model_alias);
+      p["total_slots"] = json::Value(b.props.total_slots);
+      p["n_ctx"] = json::Value(b.props.n_ctx);
+      p["vision"] = json::Value(b.props.vision);
+      p["sleeping"] = json::Value(b.props.sleeping);
+      e["props"] = std::move(p);
+    }
     e["totals"] = totals_json(b.totals);
     backends.push_back(std::move(e));
   }

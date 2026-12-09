@@ -255,6 +255,19 @@
       read: the difference between "never worked" and "worked until a minute
       ago". <i>waiting for first KV poll</i> — nothing is missing, it is
       early.</dd>
+    <dt>the fingerprint line</dt><dd>what the backend says it <i>is</i> — its
+      build, the model it serves, and the slots the <i>process</i> started
+      with, read once from <code>GET /props</code> at first health and again on
+      every recovery (a restart can change all of it; while a backend stays up
+      these facts do not move, so llmp does not keep asking). The slot count
+      is why the line exists: every busy-bar denominator on this page follows
+      the <i>config</i> (<code>slots=N</code>), and when the running process
+      disagrees the line goes amber — <i>config slots=2 · backend says 4</i> —
+      with both numbers printed, because only the backend knows how many slots
+      it made and only the config knows what llmp assumed. <i>no /props
+      endpoint</i> is stock llama.cpp answering 404: nothing failed, it just
+      never said. Amber after a fingerprint means the last read failed and the
+      line on screen is the previous answer, dated.</dd>
   </dl>
 </template>
 
