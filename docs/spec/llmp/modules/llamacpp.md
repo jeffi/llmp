@@ -501,6 +501,13 @@ http — instead test through mockllama on loopback).
   per thread and then silence forever). The second case's assertions pass whether
   the latch is atomic or not; it is there for the TSan report, so it depends on
   the phase failing on reports (§4.4 Verification).
+- **Scoreboard concurrency (`test_llamacpp_kv_concurrent.cpp`, v0.4, same
+  `concurrency` label)** — `test_metrics_reader_vs_writer`: L12 carries 21 numbers
+  and a string through one copy-out, so the payload is built INTERNALLY COHERENT
+  (`prompt_tokens` exactly 10× `requests`, `reused` 9×, and an idle answer
+  carrying no `tok_s` at all — the vendor's own null), which turns a torn read
+  into an arithmetic mismatch instead of a shrug. Same shape as the KV case above
+  including the second-key put/get, because the map races and not just one entry.
 
 ## 5. Agent Brief
 
