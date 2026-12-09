@@ -213,6 +213,17 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
    an invisible sliver. */
 .kvslot.busy .kv-cache { background: var(--busy); }
 .kvslot.paused .kv-cache { background: color-mix(in srgb, var(--warn) 70%, var(--bg-raise)); }
+/* llmp's inference from two consecutive reads (v0.4), not the backend's word:
+   a resident count that GREW is work in progress whatever the state word
+   claims — the fill takes the busy colour and a caret rides the word, so the
+   claim is never colour alone. A count that SHRANK (unmatched by llmp's own
+   erase counter) is KV the backend released: a ▼ and an outlined bar, dated
+   in the footer. The help panel owns the sentence about both being inferred. */
+.kvslot.live .kv-cache, .kvslot.live .kv-prompt { background: var(--busy); }
+.kvslot.live .kv-state { color: var(--busy); }
+.kv-act.live { color: var(--busy); }
+.kv-act.freed { color: var(--warn); }
+.kvslot.freed .kv-bar { box-shadow: inset 0 0 0 1px var(--warn); }
 .kv-unknown {
   position: absolute; inset: 0;
   background: repeating-linear-gradient(135deg, var(--grid) 0 2px, transparent 2px 5px);

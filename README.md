@@ -93,7 +93,15 @@ thing that matters: a slot can be idle while carrying someone's 6 000-token
 session, which is why their next request is fast and why you should not restart
 that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
 default) and says how old the read is, and when there is nothing to show it says
-why (`--no-ui-slots`, or a llama-server with no slot endpoint). The polling feeds
+why (`--no-ui-slots`, or a llama-server with no slot endpoint). Two of the
+strip's marks are llmp's own inference rather than the backend's words: a slot
+whose resident token count **grew** since the previous read is drawn busy —
+that count climbs with every decoded token, which is precisely the phase the
+older slot vocabulary cannot see — and a slot whose count **shrank** carries a
+▼ and a dated footer count (`kv released 1 slot · 6.1k tok`): the backend
+released that KV, unless llmp's own erase counter proves the drop was
+intentional. Both marks are stats-grade heuristics — they color the strip and
+never route. The polling feeds
 `/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
 is the flag that stops the backend traffic. Plus: in-flight
 and fleet tok/s graphs, the requests in flight with their live token counts,

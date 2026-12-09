@@ -240,13 +240,34 @@
       prefill only</i> (or <i>strip says idle</i> on a backend whose state does
       cover decoding, where all-idle under a lease is a real contradiction):
       both sources printed, neither promoted, because only the backend knows
-      its slots and only llmp knows its requests. With the scoreboard on
+      its slots and only llmp knows its requests. What settles it first is
+      llmp's own two looks: a column whose number is <i>climbing</i> is doing
+      work (below), and then the line reads <i>llmp holds N · strip sees
+      growth</i> in plain voice. With the scoreboard on
       (<code>--ui-backend-metrics</code>) a third source can settle it: the
       backend’s own word about itself says <i>generating</i> while its slots all
       say <i>idle</i>, so the line reads <i>llmp holds N · backend
       generating</i> — not amber, because that gap is the decode phase neither
       side can see in a slot, now named by the only source that can name
       it.</dd>
+    <dt>columns that light up</dt><dd>a column turns busy when its <i>resident
+      token count grew</i> between two slot reads, whatever its state word
+      says — that number only grows while a slot works: every cached prompt
+      token and every decoded token makes it bigger. It is the signal the
+      older slot vocabulary cannot report (the blind spot above), inferred by
+      llmp comparing two consecutive reads by slot id. A <b>▼</b> and an
+      outlined bar mean the opposite happened: the count <i>shrank</i> between
+      two looks, so the backend <b>released that KV</b> — cache pressure, an
+      idle-slot eviction, a reset — and whoever held it re-prefills next time;
+      the footer counts what the last look saw (<i>kv released 1 slot · 6.1k
+      tok</i>) unless llmp itself asked for the drop, which the backend’s
+      erase counter proves. Both marks are llmp’s inference, not the
+      backend’s claim, and both can be wrong where two looks are ambiguous: a
+      slot refilled with someone else’s prompt in between reads as a release,
+      and a box that does not report the cache counter gets no marks at all
+      (a prompt count cannot see decoding). A pause or a lost stream longer
+      than a minute re-baselines instead of guessing. This colors a stat; it
+      never routes.</dd>
     <dt>a stale KV read</dt><dd>a KV strip older than two poll passes
       (<code>--ui-slots-interval</code>, server panel) is labelled amber —
       usually this backend went down or its <code>/slots</code> started failing,

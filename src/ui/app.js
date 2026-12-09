@@ -503,10 +503,93 @@
     if (s.n_prompt >= 0) return { n: s.n_prompt, src: 'prompt' };
     return { n: -1, src: null };   // neither counter was reported: unknown, not 0
   }
+
+  // ---- heuristic tie of llmp's looks to the backend's slots (v0.4) ----------
+  // A slot's resident token count moves in ONE direction while the slot works:
+  // every cached prompt token and every decoded token makes it bigger. So
+  // comparing two consecutive FRESH /slots reads by slot id hands the page the
+  // liveness the older slot vocabulary cannot say — a GROWING column is a
+  // WORKING column whatever its state word, which is exactly what the
+  // prefill-only blind spot is missing (measured live: `is_processing` held a
+  // slot through a 16 s prefill and never flipped for a 6 s decode; the
+  // resident count grew the whole way). The same comparison reads a SHRINK as
+  // a release — the backend handed that KV back (cache pressure, an idle-slot
+  // eviction, a reset), the one event that makes someone's next request slow
+  // and that no other line on this page announces.
+  //
+  // Honest limits (the help panel says so in public): only boxes reporting the
+  // cache counter get marks — n_prompt does not move during decode, so its
+  // diff would be a liar; a slot refilled with someone else's prompt between
+  // two looks misreads as a release; and a gap longer than a minute (pause,
+  // lost stream, restart) re-baselines instead of diffing, because too much
+  // happened unseen. It colors a stat and never routes: wrongness costs an
+  // amber glance, not a request.
+  const slotMem = new Map();   // backend name -> {stamp, slots: Map(id -> rec)}
+  function kv_tie(b, doc, rows) {
+    const out = { flags: new Map(), releasedN: 0, releasedTok: 0, setChanged: false };
+    const wall = typeof doc.wall_t === 'number' ? doc.wall_t : 0;
+    let mem = slotMem.get(b.name);
+    if (!mem) { mem = { stamp: 0, slots: new Map() }; slotMem.set(b.name, mem); }
+    // WHEN the read happened, not when the document was built: a document
+    // arrives every second and a slot poll every two, so half the renders
+    // re-draw the SAME poll — and diffing a poll against itself would wipe the
+    // marks every other second. Same stamp (within a tenth) means same read:
+    // carry the previous verdicts, compute nothing.
+    const stamp = wall > 0 && b.slots_age_s >= 0 ? wall - b.slots_age_s : 0;
+    const gap = stamp > 0 && mem.stamp > 0 ? stamp - mem.stamp : 0;
+    const same = stamp > 0 && mem.stamp > 0 && Math.abs(gap) <= 0.05;
+    const diffed = stamp > 0 && !same && gap > 0.05 && gap <= 60;
+    if (same) { for (const [id, rec] of mem.slots) out.flags.set(id, rec); return out; }
+    if (stamp > 0) mem.stamp = stamp;
+    const er = ((b.totals || {}).erase_count);
+    if (!diffed) {
+      // First read of this backend, or a resume after a gap too long to
+      // diff: rebuild the baseline from scratch — entries kept across the gap
+      // would turn the next poll into a set-change that never happened.
+      mem.slots = new Map();
+      if (typeof er === 'number') mem.erase = er;   // anchor it: no phantom
+      for (const s of rows) if (s.n_cache >= 0) mem.slots.set(s.id, { res: s.n_cache, grew: false, freed: null });
+      return out;
+    }
+    const prevIds = new Set(mem.slots.keys());
+    const seen = new Set();
+    // llmp itself is one legitimate source of a shrink: erase-on-completion
+    // (and explicit erases) hand a finished request's KV back, and the
+    // backend counts every one it was told to do. A release matched 1:1 by
+    // that counter's movement is the intentional kind — not news, not ▼.
+    const erDelta = typeof er === 'number' && typeof mem.erase === 'number' && er >= mem.erase
+      ? er - mem.erase : 0;
+    if (typeof er === 'number') mem.erase = er;
+    let budget = erDelta;
+    for (const s of rows) {
+      if (s.n_cache < 0) continue;  // no diffable counter: the tie keeps quiet
+      seen.add(s.id);
+      const prev = mem.slots.get(s.id);
+      const grew = !!prev && s.n_cache > prev.res;
+      const shrink = prev ? prev.res - s.n_cache : 0;
+      // A release is a NEW event the poll that saw it announces; it keeps its
+      // ▼ for 30 s (fifteen renders) so the eye can catch it, and the first
+      // growth after it dismisses the claim — the slot is evidently working
+      // again, whatever briefly happened in between.
+      const backendFreed = shrink >= 64 && budget-- <= 0;
+      const freed = grew ? null
+        : backendFreed ? { tok: shrink, at: wall }
+        : prev && prev.freed && wall - prev.freed.at < 30 ? prev.freed : null;
+      if (backendFreed) { out.releasedN++; out.releasedTok += shrink; }
+      mem.slots.set(s.id, { res: s.n_cache, grew, freed });
+      out.flags.set(s.id, mem.slots.get(s.id));
+    }
+    let changed = 0;
+    for (const id of seen) if (!prevIds.has(id)) changed++;
+    for (const id of prevIds) if (!seen.has(id)) { changed++; mem.slots.delete(id); }
+    out.setChanged = changed > 0;
+    return out;
+  }
+
   // One column per slot: id + state, the bar, then the token count. Columns are
   // equal width on purpose — a capacity-scaled strip would make the bars
   // impossible to compare, and the capacity is printed right there.
-  function kv_slot(s) {
+  function kv_slot(s, tie) {
     const cls = KV_STATE[s.state] || 'unknown';
     // A prefill-only vocabulary's "processing" means "mid-PROMPT" (it goes
     // false the moment decoding starts), so the column prints the word the
@@ -515,9 +598,17 @@
     const word = s.prefill_only && s.state === 'processing' ? 'prefill'
                : s.state || 'unknown';
     const wrap = el('div', 'kvslot ' + cls);
+    // llmp's own inference from two looks (kv_tie): GREW is drawn busy because
+    // a growing resident count IS work no matter what the state word says, and
+    // the caret rides the word so the claim is never colour alone. SHRANK gets
+    // an outline and a ▼: the backend released that KV.
+    if (tie && tie.grew) wrap.classList.add('live');
+    if (tie && tie.freed) wrap.classList.add('freed');
     const head = el('div', 'kv-head');
     head.append(el('span', 'kv-id', '#' + s.id),
       el('span', 'kv-state ' + cls, word));
+    if (tie && tie.grew) head.append(el('span', 'kv-act live', '▲'));
+    else if (tie && tie.freed) head.append(el('span', 'kv-act freed', '▼'));
     wrap.append(head);
     const used = kv_used(s);
     const bar = el('div', 'kv-bar');
@@ -560,13 +651,19 @@
         : st === 'unavailable' ? 'KV read failed' + (b.slots_note ? ' — ' + b.slots_note : '') +
             (b.slots_age_s >= 0 ? ' (last good read ' + age(b.slots_age_s) + ' ago)' : '')
         : 'waiting for first KV poll';
+      // A strip that cannot be drawn has no baseline worth keeping: the next
+      // healthy epoch re-baselines rather than diffing across the gap.
+      slotMem.delete(b.name);
       host.append(el('div', 'kv-none ' + st, why));
       return host;
     }
     const rows = b.slots_detail || [];
-    if (!rows.length) { host.append(el('div', 'kv-none', 'backend reports no slots')); return host; }
+    if (!rows.length) { slotMem.delete(b.name); host.append(el('div', 'kv-none', 'backend reports no slots')); return host; }
+    // llmp's own before/after across fresh reads (kv_tie): which columns are
+    // working because their count is climbing, which just lost KV.
+    const tie = kv_tie(b, doc, rows);
     const strip = el('div', 'kv-strip');
-    for (const s of rows) strip.append(kv_slot(s));
+    for (const s of rows) strip.append(kv_slot(s, tie.flags.get(s.id)));
     host.append(strip);
     const foot = el('div', 'kv-foot');
     // Sum the number each bar actually drew. With no counter reported at all the
@@ -584,6 +681,15 @@
     metric(foot, anyKnown ? (allCache ? 'cache' : 'resident') : 'cache',
            anyKnown ? kfmt(held) + ' tok' : 'unknown');
     if (cap) metric(foot, 'of', kfmt(cap) + ' tok');
+    // What the last fresh look CHANGED (kv_tie): releases counted as they are
+    // seen, so the footer carries the news once and the columns keep the ▼
+    // for a while. Amber is honest here: released KV is a cache miss someone
+    // is about to pay for in prefill.
+    if (tie.releasedN) {
+      metric(foot, 'kv released', tie.releasedN + (tie.releasedN === 1 ? ' slot · ' : ' slots · ') +
+        kfmt(tie.releasedTok) + ' tok', true);
+    }
+    if (tie.setChanged) metric(foot, 'slot set', 'changed', true);
     // Two truths that only look like one: the busy/idle bar ABOVE counts llmp's
     // own leases — requests it is holding on this backend right now — while the
     // strip's per-slot state is what the backend CLAIMS about its slots. And
@@ -598,6 +704,11 @@
     // read idle while llmp holds one still gets the plain contradiction.
     const seesPrefillOnly = rows.every((r) => r.prefill_only);
     const anyBusy = rows.some((r) => KV_STATE[r.state] === 'busy');
+    // Before either source's WORD about work, llmp's own two LOOKS can settle
+    // it: a column whose resident count climbed since the previous fresh read
+    // is provably doing something, whatever its state word says. Then the
+    // hedge has nothing to hedge — say so in plain voice.
+    const anyGrew = rows.some((r) => { const f = tie.flags.get(r.id); return f && f.grew; });
     // The blind spot, witnessed (v0.4, --ui-backend-metrics): the box's own
     // `live.state` is the one liveness word that covers the whole backend
     // instead of one slot, measured to answer "generating" on boxes whose
@@ -612,7 +723,9 @@
                   (cadence_s <= 0 || b.metrics_age_s <= 2 * cadence_s))
                ? ((b.metrics || {}).live_state || '') : '';
     if ((b.active || 0) > 0 && rows.length && !anyBusy) {
-      if (says === 'generating') {
+      if (anyGrew) {
+        metric(foot, 'llmp holds', b.active + ' busy · strip sees growth');
+      } else if (says === 'generating') {
         metric(foot, 'llmp holds', b.active + ' busy · backend generating');
       } else {
         metric(foot, 'llmp holds',
