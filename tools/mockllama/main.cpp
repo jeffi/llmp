@@ -6,7 +6,8 @@
 //
 // Endpoints (main port):
 //   GET|HEAD /health                     200 {"status":"ok"} | 503 (--fail-health)
-//   GET|HEAD /props                      llama.cpp-style properties
+//   GET|HEAD /props                      properties (v0.4: --props-shape
+//                                        modern|strata, --no-props-endpoint ⇒ 404)
 //   GET|HEAD /v1/models                  OpenAI model list (--model NAMES)
 //   GET|HEAD /slots                      live slot array (501 --no-slots-endpoint)
 //   POST     /slots/{id}?action=erase    clear slot cache (+erase_count)
@@ -105,6 +106,21 @@ struct Cfg {
                                        // covers the prefill phase
   int64_t prefill_ms = 400;         // --prefill-ms: how long --slots-shape
                                     // strata keeps is_processing true per slot
+  // /props identity document (v0.4). "modern" (default) keeps the fields a
+  // stock llama-server answers (n_ctx, model_path_aliases, build_info=
+  // mockllama-0.0.0) — every pre-v0.4 expectation holds. "strata" replays the
+  // shape captured live 2026-12-08: model_alias, total_slots, a nested
+  // default_generation_settings.n_ctx, modalities.vision, is_sleeping, and a
+  // chat_template big enough (10 KB) that a reader which copies it is caught
+  // putting decoration in its documents. --no-props-endpoint answers 404 (the
+  // stock llama.cpp reality the findings measured).
+  bool no_props_endpoint = false;
+  std::string props_shape = "modern";
+  std::string props_build;          // --props-build override (else per shape)
+  int64_t props_total_slots = -1;   // -1 = report the --slots count
+  bool props_vision = true;         // modalities.vision in the strata shape
+  bool props_sleeping = false;      // is_sleeping
+
   bool fail_hang = false;
   int64_t fail_after = 0;         // 0 = disabled
   bool echo_session = false;
@@ -525,8 +541,45 @@ void handle_health(Sink& sink) {
 }
 
 void handle_props(Sink& sink) {
+  if (g_cfg.no_props_endpoint) {
+    // The stock-llama.cpp reality (llamacpp §1): there is no /props route.
+    send_json(sink, 404, error_body(404, "not found (mock: --no-props-endpoint)"));
+    return;
+  }
   json::Value v = json::Value::object();
-  v["build_info"] = json::Value(std::string("mockllama-0.0.0"));
+  if (g_cfg.props_shape == "strata") {
+    // Shape captured verbatim from the live fleet 2026-12-08: the operational
+    // core (~600 B) wrapped in a ~10 KB chat_template (94% of the real body),
+    // so a reader that copies the whole document into its own pays — and a
+    // reader that copies it into a test-visible field is caught by the marker.
+    v["build_info"] = json::Value(
+        std::string(g_cfg.props_build.empty() ? "Strata-mock 0.1.69"
+                                              : g_cfg.props_build));
+    v["model_alias"] = json::Value(g_cfg.models.empty() ? std::string("mock-model")
+                                                        : g_cfg.models.front());
+    v["model_path"] = json::Value(std::string("/var/lib/llama/models/mock.gguf"));
+    v["total_slots"] = json::Value(g_cfg.props_total_slots >= 0
+                                       ? g_cfg.props_total_slots
+                                       : static_cast<int64_t>(g_cfg.slots));
+    v["chat_template"] = json::Value(std::string("__CHAT_TEMPLATE_MARKER__") +
+                                     std::string(10000, 'x'));
+    json::Value caps = json::Value::object();
+    caps["supports_tools"] = json::Value(true);
+    v["chat_template_caps"] = std::move(caps);
+    json::Value gen = json::Value::object();
+    gen["n_ctx"] = json::Value(kSlotCtx);
+    gen["temperature"] = json::Value(1.0);
+    v["default_generation_settings"] = std::move(gen);
+    json::Value mods = json::Value::object();
+    mods["vision"] = json::Value(g_cfg.props_vision);
+    v["modalities"] = std::move(mods);
+    v["models_autoload"] = json::Value(true);
+    v["is_sleeping"] = json::Value(g_cfg.props_sleeping);
+    send_json(sink, 200, v);
+    return;
+  }
+  v["build_info"] = json::Value(std::string(
+      g_cfg.props_build.empty() ? "mockllama-0.0.0" : g_cfg.props_build));
   v["model_path"] = json::Value(std::string("mock.gguf"));
   v["model_path_aliases"] = json_array([] {
     std::vector<json::Value> out;
@@ -908,6 +961,12 @@ void usage() {
       "                  n_prompt_tokens; strata: same fields, is_processing only\n"
       "                  true for --prefill-ms per request = prompt-processing)\n"
       "                 [--prefill-ms MS]  prefill window for --slots-shape strata\n"
+      "                 [--no-props-endpoint]  /props answers 404 (stock llama.cpp)\n"
+      "                 [--props-shape modern|strata]  identity document shape\n"
+      "                  (strata: model_alias, total_slots, nested n_ctx, vision,\n"
+      "                  is_sleeping, a 10 KB chat_template)\n"
+      "                 [--props-build STR] [--props-total-slots N]\n"
+      "                 [--props-no-vision] [--props-sleeping]\n"
       "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
       "                 [--state-file PATH] [--sse-ping-interval MS]\n"
       "                 [--log-level L] [--help]\n");
@@ -1054,6 +1113,31 @@ bool parse_args(int argc, char** argv) {
         return false;
       }
       g_cfg.prefill_ms = v;
+    } else if (key == "--no-props-endpoint") {
+      g_cfg.no_props_endpoint = true;
+    } else if (key == "--props-shape") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val != "modern" && val != "strata") {
+        std::fprintf(stderr, "mockllama: --props-shape must be modern or strata\n");
+        return false;
+      }
+      g_cfg.props_shape = val;
+    } else if (key == "--props-build") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      g_cfg.props_build = val;
+    } else if (key == "--props-total-slots") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      char* end = nullptr;
+      const long v = std::strtol(val.c_str(), &end, 10);
+      if (!end || *end != '\0' || v < 0) {
+        std::fprintf(stderr, "mockllama: --props-total-slots needs a non-negative integer\n");
+        return false;
+      }
+      g_cfg.props_total_slots = v;
+    } else if (key == "--props-no-vision") {
+      g_cfg.props_vision = false;
+    } else if (key == "--props-sleeping") {
+      g_cfg.props_sleeping = true;
     } else if (key == "--fail-hang") {
       g_cfg.fail_hang = true;
     } else if (key == "--echo-session") {

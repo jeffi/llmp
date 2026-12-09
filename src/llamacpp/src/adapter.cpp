@@ -287,4 +287,73 @@ int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
 uint64_t Adapter::erase_count() const { return erase_count_; }
 util::TimePoint Adapter::last_erase() const { return last_erase_; }
 
+Adapter::PropsRead Adapter::read_props(Props& out, std::string& err) {
+  // A server that has already answered 404/501 is not asked again (same
+  // discipline as the /slots 501 latch): the answer is a fact about the
+  // backend, not about right now.
+  if (props_unsupported()) {
+    err = "props endpoint absent (HTTP 404)";
+    return PropsRead::Unsupported;
+  }
+  err.clear();
+  const auto res = client_.probe("/props", http::Headers{});
+  const auto* resp = std::get_if<http::Response>(&res);
+  if (!resp) {
+    err = client_error_name(std::get<http::Client::Error>(res));
+    return PropsRead::Failed;
+  }
+  // 404: stock llama.cpp has no /props at all. 501: a server that knows the
+  // route and refuses it. Both mean "this backend will never answer this
+  // question" — latch, and let the panel say so.
+  if (resp->status == 404 || resp->status == 501) {
+    err = status_text(resp->status, resp->body);
+    note_props_unsupported();
+    return PropsRead::Unsupported;
+  }
+  if (resp->status != 200) {
+    err = status_text(resp->status, resp->body);
+    return PropsRead::Failed;
+  }
+  const auto parsed = json::parse(bytes_to_string(resp->body));
+  const json::Value* root = std::get_if<json::Value>(&parsed);
+  if (!root || !root->is_object()) {
+    err = "malformed /props payload (not an object)";
+    return PropsRead::Failed;
+  }
+  // Tolerant by doctrine: /props has no llama.cpp-standard shape (measured
+  // 2026-12-08 — the live fleet answers it from a rewritten wrapper). Every
+  // field is read ONLY when present and of the right kind; an absent field
+  // keeps its sentinel, so the panel prints "not reported" instead of a
+  // number the backend never gave. `chat_template` (94% of the measured body)
+  // is deliberately not looked at: parsing keeps no reference into the
+  // document, so what is never copied out costs nothing to receive once.
+  const json::Value& v = *root;
+  if (v.has("build_info") && v.at("build_info").is_string())
+    out.build_info = std::string(v.at("build_info").as_string());
+  if (v.has("model_alias") && v.at("model_alias").is_string())
+    out.model_alias = std::string(v.at("model_alias").as_string());
+  if (v.has("total_slots") && v.at("total_slots").is_number())
+    out.total_slots = v.at("total_slots").as_int();
+  // The context capacity lives one level down in the measured shape; reading
+  // the top-level `n_ctx` too costs one branch and covers a server that
+  // spells it flat (stock llama.cpp does).
+  const json::Value& gen = v.at("default_generation_settings");
+  if (gen.is_object() && gen.has("n_ctx") && gen.at("n_ctx").is_number())
+    out.n_ctx = gen.at("n_ctx").as_int();
+  else if (v.has("n_ctx") && v.at("n_ctx").is_number())
+    out.n_ctx = v.at("n_ctx").as_int();
+  const json::Value& mod = v.at("modalities");
+  if (mod.is_object() && mod.has("vision"))
+    out.vision = mod.at("vision").as_bool(false);
+  if (v.has("is_sleeping")) out.sleeping = v.at("is_sleeping").as_bool(false);
+  if (!out.present()) {
+    // 200 with an object that carries none of the fields we read: nothing to
+    // render. Not Unsupported (the endpoint exists and answered) and not a
+    // keep-the-last-good Failed — an Ok whose Props says nothing, which the
+    // panel renders as "backend said nothing".
+    err = "props carried no known fields";
+  }
+  return PropsRead::Ok;
+}
+
 }  // namespace llmp::llamacpp
