@@ -95,13 +95,17 @@ that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
 default) and says how old the read is, and when there is nothing to show it says
 why (`--no-ui-slots`, or a llama-server with no slot endpoint). Two of the
 strip's marks are llmp's own inference rather than the backend's words: a slot
-whose resident token count **grew** since the previous read is drawn busy —
-that count climbs with every decoded token, which is precisely the phase the
-older slot vocabulary cannot see — and a slot whose count **shrank** carries a
+whose resident token count **grew** since the previous read is drawn busy with
+a ▲ — that count climbs as the slot takes content in, which is the phase
+slot state words routinely miss — and a slot whose count **shrank** carries a
 ▼ and a dated footer count (`kv released 1 slot · 6.1k tok`): the backend
 released that KV, unless llmp's own erase counter proves the drop was
-intentional. Both marks are stats-grade heuristics — they color the strip and
-never route. The polling feeds
+intentional. The diffed number is whatever per-slot count the box publishes:
+a cache count sees every phase; the prompt count (the only one some vendors
+expose, counting the conversation resident on a parked slot) lights on
+arrivals and on conversations dying, and stays quiet through pure decode.
+Both marks are stats-grade heuristics — they color the strip and never route.
+The polling feeds
 `/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
 is the flag that stops the backend traffic. Plus: in-flight
 and fleet tok/s graphs, the requests in flight with their live token counts,

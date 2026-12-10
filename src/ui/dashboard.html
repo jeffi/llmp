@@ -258,14 +258,19 @@
       llmp comparing two consecutive reads by slot id. A <b>▼</b> and an
       outlined bar mean the opposite happened: the count <i>shrank</i> between
       two looks, so the backend <b>released that KV</b> — cache pressure, an
-      idle-slot eviction, a reset — and whoever held it re-prefills next time;
+      eviction, a park-and-drop, a reset — and whoever held it re-prefills
+      next time;
       the footer counts what the last look saw (<i>kv released 1 slot · 6.1k
       tok</i>) unless llmp itself asked for the drop, which the backend’s
       erase counter proves. Both marks are llmp’s inference, not the
-      backend’s claim, and both can be wrong where two looks are ambiguous: a
-      slot refilled with someone else’s prompt in between reads as a release,
-      and a box that does not report the cache counter gets no marks at all
-      (a prompt count cannot see decoding). A pause or a lost stream longer
+      backend’s claim, and both can be wrong where two looks are ambiguous.
+      The signal is whatever per-slot count the box publishes: a cache count
+      sees every phase, while the prompt count — all some vendors expose, and
+      on parked boxes it counts the <i>conversation resident</i> on the slot,
+      which is why an idle slot can read 112k — lights when a prompt arrives
+      and when a parked conversation changes or dies, staying quiet through
+      pure decode unless the box counts generated tokens into it. Quiet means
+      blind, never a fake mark. A pause or a lost stream longer
       than a minute re-baselines instead of guessing. This colors a stat; it
       never routes.</dd>
     <dt>a stale KV read</dt><dd>a KV strip older than two poll passes

@@ -505,25 +505,30 @@
   }
 
   // ---- heuristic tie of llmp's looks to the backend's slots (v0.4) ----------
-  // A slot's resident token count moves in ONE direction while the slot works:
-  // every cached prompt token and every decoded token makes it bigger. So
-  // comparing two consecutive FRESH /slots reads by slot id hands the page the
-  // liveness the older slot vocabulary cannot say — a GROWING column is a
-  // WORKING column whatever its state word, which is exactly what the
-  // prefill-only blind spot is missing (measured live: `is_processing` held a
-  // slot through a 16 s prefill and never flipped for a 6 s decode; the
-  // resident count grew the whole way). The same comparison reads a SHRINK as
-  // a release — the backend handed that KV back (cache pressure, an idle-slot
-  // eviction, a reset), the one event that makes someone's next request slow
-  // and that no other line on this page announces.
+  // A slot's resident token count moves in ONE direction while the slot takes
+  // on work: every cached prompt token (and, on boxes whose count covers the
+  // whole conversation, every decoded token) makes it bigger. So comparing two
+  // consecutive FRESH /slots reads by slot id hands the page the liveness the
+  // slot vocabulary often cannot say — a GROWING column is a column that just
+  // took something on, whatever its state word. The same comparison reads a
+  // SHRINK as a release — the backend handed that KV back (cache pressure, an
+  // eviction, a reset, a park-and-drop), the one event that makes someone's
+  // next request slow and that no other line on this page announces.
   //
-  // Honest limits (the help panel says so in public): only boxes reporting the
-  // cache counter get marks — n_prompt does not move during decode, so its
-  // diff would be a liar; a slot refilled with someone else's prompt between
-  // two looks misreads as a release; and a gap longer than a minute (pause,
-  // lost stream, restart) re-baselines instead of diffing, because too much
-  // happened unseen. It colors a stat and never routes: wrongness costs an
-  // amber glance, not a request.
+  // Which counter is diffed matters, and both kinds ship (measured on the live
+  // fleet, 2026-12-09: the vendor boxes expose NO n_cache at all — their
+  // /slots `n_prompt_tokens` is the same quantity as /metrics `held_tokens`,
+  // the conversation resident on the parked slot, 112k tokens sitting on an
+  // idle slot right now). A cache count sees every phase; a prompt count
+  // lights when a new prompt arrives and when a parked conversation changes
+  // or dies, and stays blind through pure decode unless the box counts
+  // generated tokens into it. Blind is quiet — no mark — never a lie.
+  //
+  // Honest limits (the help panel says so in public): a slot refilled with
+  // someone else's prompt between two looks misreads as a release; a gap
+  // longer than a minute (pause, lost stream, restart) re-baselines instead
+  // of diffing, because too much happened unseen. It colors a stat and never
+  // routes: wrongness costs an amber glance, not a request.
   const slotMem = new Map();   // backend name -> {stamp, slots: Map(id -> rec)}
   function kv_tie(b, doc, rows) {
     const out = { flags: new Map(), releasedN: 0, releasedTok: 0, setChanged: false };
@@ -548,7 +553,10 @@
       // would turn the next poll into a set-change that never happened.
       mem.slots = new Map();
       if (typeof er === 'number') mem.erase = er;   // anchor it: no phantom
-      for (const s of rows) if (s.n_cache >= 0) mem.slots.set(s.id, { res: s.n_cache, grew: false, freed: null });
+      for (const s of rows) {
+        const u = kv_used(s);
+        if (u.n >= 0) mem.slots.set(s.id, { res: u.n, src: u.src, grew: false, freed: null });
+      }
       return out;
     }
     const prevIds = new Set(mem.slots.keys());
@@ -562,11 +570,16 @@
     if (typeof er === 'number') mem.erase = er;
     let budget = erDelta;
     for (const s of rows) {
-      if (s.n_cache < 0) continue;  // no diffable counter: the tie keeps quiet
+      const u = kv_used(s);                // cache count if the box has one,
+      if (u.n < 0) continue;               // else the resident prompt count
       seen.add(s.id);
       const prev = mem.slots.get(s.id);
-      const grew = !!prev && s.n_cache > prev.res;
-      const shrink = prev ? prev.res - s.n_cache : 0;
+      // Only the SAME counter over two looks is the same quantity: a box
+      // that starts (or stops) reporting n_cache between polls changes what
+      // the number MEANS, and re-baselines rather than calling that a jump.
+      const sameKind = !!prev && prev.src === u.src;
+      const grew = sameKind && u.n > prev.res;
+      const shrink = sameKind ? prev.res - u.n : 0;
       // A release is a NEW event the poll that saw it announces; it keeps its
       // ▼ for 30 s (fifteen renders) so the eye can catch it, and the first
       // growth after it dismisses the claim — the slot is evidently working
@@ -576,7 +589,7 @@
         : backendFreed ? { tok: shrink, at: wall }
         : prev && prev.freed && wall - prev.freed.at < 30 ? prev.freed : null;
       if (backendFreed) { out.releasedN++; out.releasedTok += shrink; }
-      mem.slots.set(s.id, { res: s.n_cache, grew, freed });
+      mem.slots.set(s.id, { res: u.n, src: u.src, grew, freed });
       out.flags.set(s.id, mem.slots.get(s.id));
     }
     let changed = 0;
