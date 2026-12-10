@@ -93,19 +93,19 @@ thing that matters: a slot can be idle while carrying someone's 6 000-token
 session, which is why their next request is fast and why you should not restart
 that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
 default) and says how old the read is, and when there is nothing to show it says
-why (`--no-ui-slots`, or a llama-server with no slot endpoint). Two of the
-strip's marks are llmp's own inference rather than the backend's words: a slot
-whose resident token count **grew** since the previous read is drawn busy with
-a ▲ — that count climbs as the slot takes content in, which is the phase
-slot state words routinely miss — and a slot whose count **shrank** carries a
-▼ and a dated footer count (`kv released 1 slot · 6.1k tok`): the backend
-released that KV, unless llmp's own erase counter proves the drop was
-intentional. The diffed number is whatever per-slot count the box publishes:
-a cache count sees every phase; the prompt count (the only one some vendors
-expose, counting the conversation resident on a parked slot) lights on
-arrivals and on conversations dying, and stays quiet through pure decode.
-Both marks are stats-grade heuristics — they color the strip and never route.
-The polling feeds
+why (`--no-ui-slots`, or a llama-server with no slot endpoint). On the Strata
+builds `/slots` is an **event view**, not an activity feed (source-read
+2026-12-10: the wrapper's counts move at admission, park and erase, never
+mid-decode, and a lone request never occupies a slot at all — it runs on the
+engine's solo path). So llmp's own two chips mark what consecutive reads
+honestly establish: `parked` (an idle slot's resident conversation was
+retained or refreshed — cache doing its job) and `released` (an idle slot's KV
+fell to zero unexplained — counted once in the footer as `kv released 1 slot ·
+6.1k tok`; erases llmp itself ordered stay quiet). Live activity is what the
+**backend's scoreboard line** (`backend generating`, `--ui-backend-metrics`)
+and llmp's own leases assert; the box-level KV-swap news is the conversation
+cache's movement (`conv cache +2 parks +1 evicts`, amber on eviction). The
+chips color a stat and never route. The polling feeds
 `/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
 is the flag that stops the backend traffic. Plus: in-flight
 and fleet tok/s graphs, the requests in flight with their live token counts,

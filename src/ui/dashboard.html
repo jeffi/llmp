@@ -240,39 +240,41 @@
       prefill only</i> (or <i>strip says idle</i> on a backend whose state does
       cover decoding, where all-idle under a lease is a real contradiction):
       both sources printed, neither promoted, because only the backend knows
-      its slots and only llmp knows its requests. What settles it first is
-      llmp's own two looks: a column whose number is <i>climbing</i> is doing
-      work (below), and then the line reads <i>llmp holds N · strip sees
-      growth</i> in plain voice. With the scoreboard on
+      its slots and only llmp knows its requests. With the scoreboard on
       (<code>--ui-backend-metrics</code>) a third source can settle it: the
       backend’s own word about itself says <i>generating</i> while its slots all
       say <i>idle</i>, so the line reads <i>llmp holds N · backend
       generating</i> — not amber, because that gap is the decode phase neither
       side can see in a slot, now named by the only source that can name
       it.</dd>
-    <dt>columns that light up</dt><dd>a column turns busy when its <i>resident
-      token count grew</i> between two slot reads, whatever its state word
-      says — that number only grows while a slot works: every cached prompt
-      token and every decoded token makes it bigger. It is the signal the
-      older slot vocabulary cannot report (the blind spot above), inferred by
-      llmp comparing two consecutive reads by slot id. A <b>▼</b> and an
-      outlined bar mean the opposite happened: the count <i>shrank</i> between
-      two looks, so the backend <b>released that KV</b> — cache pressure, an
-      eviction, a park-and-drop, a reset — and whoever held it re-prefills
-      next time;
-      the footer counts what the last look saw (<i>kv released 1 slot · 6.1k
-      tok</i>) unless llmp itself asked for the drop, which the backend’s
-      erase counter proves. Both marks are llmp’s inference, not the
-      backend’s claim, and both can be wrong where two looks are ambiguous.
-      The signal is whatever per-slot count the box publishes: a cache count
-      sees every phase, while the prompt count — all some vendors expose, and
-      on parked boxes it counts the <i>conversation resident</i> on the slot,
-      which is why an idle slot can read 112k — lights when a prompt arrives
-      and when a parked conversation changes or dies, staying quiet through
-      pure decode unless the box counts generated tokens into it. Quiet means
-      blind, never a fake mark. A pause or a lost stream longer
-      than a minute re-baselines instead of guessing. This colors a stat; it
-      never routes.</dd>
+    <dt>the parked / released chips</dt><dd>occasionally a column's state word
+      is briefly replaced by one of llmp's own — because on these backends
+      <code>/slots</code> is an <i>event view</i>: its numbers move at
+      admission, park and erase, never during decode, and a request running
+      <i>alone</i> never occupies a slot at all (the engine's solo path — most
+      single-request traffic; read the source, 2026-12-10). So two
+      consecutive looks by slot id claim exactly two things:
+      <i>parked</i> — an idle slot whose resident count <i>changed</i>: the
+      box retained or refreshed a conversation here (cache doing its job,
+      warm colour). <i>released</i> — an idle slot whose count fell to
+      <i>zero</i> unexplained: someone's KV died here and their next request
+      re-prefills (warning colour, outlined bar, counted once in the footer
+      as <i>kv released 1 slot · 6.1k tok</i>; drops llmp itself ordered are
+      matched against the backend's erase counter and stay quiet). Chips
+      last 30 s and die on the slot's next change; they can misread where
+      two looks are ambiguous, they color a stat and never route. The
+      backend's own word about itself — the scoreboard's <i>backend
+      generating</i> — remains the live-activity claim, with llmp's leases
+      above; per-slot decode progress exists only inside the box's batch
+      path and no endpoint llmp reads forwards it.</dd>
+    <dt>conv cache +parks +evicts</dt><dd>movement in the vendor's
+      conversation-cache counters since the previous scoreboard read: this
+      is the box-level truth about KV being swapped out, which the per-slot
+      view cannot see for solo requests. Parks and restores are the cache
+      working (<i>+2 parks</i> is two conversations kept warm); an eviction
+      is a conversation dropped from it, so the line goes amber the moment
+      <i>+evicts</i> appears. Needs <code>--ui-backend-metrics</code> and a
+      fresh read — a stale scoreboard says nothing.</dd>
     <dt>a stale KV read</dt><dd>a KV strip older than two poll passes
       (<code>--ui-slots-interval</code>, server panel) is labelled amber —
       usually this backend went down or its <code>/slots</code> started failing,

@@ -504,31 +504,32 @@
     return { n: -1, src: null };   // neither counter was reported: unknown, not 0
   }
 
-  // ---- heuristic tie of llmp's looks to the backend's slots (v0.4) ----------
-  // A slot's resident token count moves in ONE direction while the slot takes
-  // on work: every cached prompt token (and, on boxes whose count covers the
-  // whole conversation, every decoded token) makes it bigger. So comparing two
-  // consecutive FRESH /slots reads by slot id hands the page the liveness the
-  // slot vocabulary often cannot say — a GROWING column is a column that just
-  // took something on, whatever its state word. The same comparison reads a
-  // SHRINK as a release — the backend handed that KV back (cache pressure, an
-  // eviction, a reset, a park-and-drop), the one event that makes someone's
-  // next request slow and that no other line on this page announces.
+  // ---- per-slot EVENT chips from consecutive looks (v0.4) --------------------
+  // What /slots MEANS on the live fleet (docs/findings-20261210-slots-semantics.
+  // md, source-read 2026-12-10): on the Strata boxes it is a PYTHON endpoint
+  // synthesized from two wrapper-side lists, and every field moves only at
+  // EVENTS — admission, takeover, BDONE park, erase — never during decode. A
+  // request running ALONE executes on the engine's solo path and never occupies
+  // a batch slot at all, so per-slot liveness is structurally absent there, and
+  // a rising count means "a conversation just LANDED or was RETAINED", not
+  // "this slot is generating". (A first version of this code colored growth as
+  // work; the findings doc is its obituary.) Boxes that DO report a live cache
+  // count — stock llama.cpp — already say `processing` in their state word
+  // while working, so no diff is needed for liveness anywhere either.
   //
-  // Which counter is diffed matters, and both kinds ship (measured on the live
-  // fleet, 2026-12-09: the vendor boxes expose NO n_cache at all — their
-  // /slots `n_prompt_tokens` is the same quantity as /metrics `held_tokens`,
-  // the conversation resident on the parked slot, 112k tokens sitting on an
-  // idle slot right now). A cache count sees every phase; a prompt count
-  // lights when a new prompt arrives and when a parked conversation changes
-  // or dies, and stays blind through pure decode unless the box counts
-  // generated tokens into it. Blind is quiet — no mark — never a lie.
-  //
-  // Honest limits (the help panel says so in public): a slot refilled with
-  // someone else's prompt between two looks misreads as a release; a gap
-  // longer than a minute (pause, lost stream, restart) re-baselines instead
-  // of diffing, because too much happened unseen. It colors a stat and never
-  // routes: wrongness costs an amber glance, not a request.
+  // What two consecutive fresh reads genuinely establish, by slot id:
+  //   parked   — an IDLE slot whose resident count CHANGED between reads. On
+  //              the vendor boxes that is a park/mirror update: the engine
+  //              retained (or refreshed) someone's conversation here. Good
+  //              news: it renders cool, not warning.
+  //   released — an IDLE slot whose count fell to ZERO unexplained. Someone's
+  //              KV died here and their next request re-prefills. llmp's own
+  //              erases are absorbed 1:1 by the backend's erase counter;
+  //              the residue is the vendor's (disconnect, eviction, drop).
+  // Everything else two looks could claim is wrong in ways the findings doc
+  // enumerates (go-back-to-solo shrinks without releasing; BCO admission reads
+  // as zero), so nothing else is claimed. Chips last 30 s, die on the next
+  // change, and NEVER route: wrongness costs an amber glance, not a request.
   const slotMem = new Map();   // backend name -> {stamp, slots: Map(id -> rec)}
   function kv_tie(b, doc, rows) {
     const out = { flags: new Map(), releasedN: 0, releasedTok: 0, setChanged: false };
@@ -555,7 +556,7 @@
       if (typeof er === 'number') mem.erase = er;   // anchor it: no phantom
       for (const s of rows) {
         const u = kv_used(s);
-        if (u.n >= 0) mem.slots.set(s.id, { res: u.n, src: u.src, grew: false, freed: null });
+        if (u.n >= 0) mem.slots.set(s.id, { res: u.n, src: u.src, parked: null, freed: null });
       }
       return out;
     }
@@ -578,18 +579,22 @@
       // that starts (or stops) reporting n_cache between polls changes what
       // the number MEANS, and re-baselines rather than calling that a jump.
       const sameKind = !!prev && prev.src === u.src;
-      const grew = sameKind && u.n > prev.res;
-      const shrink = sameKind ? prev.res - u.n : 0;
-      // A release is a NEW event the poll that saw it announces; it keeps its
-      // ▼ for 30 s (fifteen renders) so the eye can catch it, and the first
-      // growth after it dismisses the claim — the slot is evidently working
-      // again, whatever briefly happened in between.
-      const backendFreed = shrink >= 64 && budget-- <= 0;
-      const freed = grew ? null
-        : backendFreed ? { tok: shrink, at: wall }
-        : prev && prev.freed && wall - prev.freed.at < 30 ? prev.freed : null;
-      if (backendFreed) { out.releasedN++; out.releasedTok += shrink; }
-      mem.slots.set(s.id, { res: u.n, src: u.src, grew, freed });
+      const changed = sameKind && u.n !== prev.res;
+      const proc = KV_STATE[s.state] === 'busy';   // backend's word: in a slot NOW
+      const toZero = sameKind && u.n === 0 && prev.res >= 64;
+      // llmp's own intentional erases are matched 1:1 against the backend's
+      // erase counter; what the budget cannot absorb is the vendor's doing.
+      const absorbed = toZero && budget-- > 0;
+      // Chips: PARKED = an idle slot's mirror updated (conversation retained
+      // or refreshed); RELEASED = an idle slot's KV dropped to nothing.
+      // Both live 30 s and die on the slot's next change; anything while the
+      // backend says `processing` is the backend's own story, not ours.
+      const parked = changed && u.n > 0 && !toZero && !proc ? { at: wall }
+        : prev && prev.parked && !changed && wall - prev.parked.at < 30 ? prev.parked : null;
+      const freed = toZero && !proc && !absorbed ? { tok: prev.res, at: wall }
+        : prev && prev.freed && !changed && wall - prev.freed.at < 30 ? prev.freed : null;
+      if (toZero && !proc && !absorbed) { out.releasedN++; out.releasedTok += prev.res; }
+      mem.slots.set(s.id, { res: u.n, src: u.src, parked, freed });
       out.flags.set(s.id, mem.slots.get(s.id));
     }
     let changed = 0;
@@ -597,6 +602,35 @@
     for (const id of prevIds) if (!seen.has(id)) { changed++; mem.slots.delete(id); }
     out.setChanged = changed > 0;
     return out;
+  }
+
+  // Conversation-cache deltas (v0.4): the box-level truth about KV being
+  // swapped, the reliable sibling of the per-slot chips — which on the vendor
+  // boxes cannot see solo requests AT ALL (findings doc: alone = engine's solo
+  // path, no batch slot ever assigned). parks/restores/evictions are the
+  // vendor's own monotonic counters, already shipped on /metrics; their
+  // MOVEMENT between fresh reads is the news. Amber only when the cache
+  // evicted — a park is the cache doing its job, an eviction is someone's
+  // next request re-prefilling a whole conversation.
+  const convMem = new Map();
+  function conv_delta(b, doc) {
+    if ((b.metrics_state || 'off') !== 'ok' || !b.metrics) { convMem.delete(b.name); return null; }
+    const cadence = ((doc || {}).meta || {}).ui_backend_metrics_interval_s || 0;
+    if (!(b.metrics_age_s >= 0) || (cadence > 0 && b.metrics_age_s > 2 * cadence)) return null;
+    const m = b.metrics;
+    if (m.conv_parks < 0 && m.conv_restores < 0 && m.conv_evictions < 0) return null; // not said
+    const cur = { p: m.conv_parks, r: m.conv_restores, e: m.conv_evictions, age: b.metrics_age_s };
+    const prev = convMem.get(b.name);
+    convMem.set(b.name, cur);
+    // A NEWER read only: renders of the same 10 s poll carry no news, and a
+    // counter going backwards means the backend restarted — a reset is not a
+    // delta. (Backend down clears the entry through the slots panel; the age
+    // guard above already stays quiet on a stale scoreboard.)
+    if (!prev || !(cur.age < prev.age - 0.05)) return null;
+    if (cur.p < prev.p || cur.r < prev.r || cur.e < prev.e) return null;
+    const dp = cur.p - prev.p, dr = cur.r - prev.r, de = cur.e - prev.e;
+    if (!dp && !dr && !de) return null;
+    return { dp, dr, de };
   }
 
   // One column per slot: id + state, the bar, then the token count. Columns are
@@ -611,17 +645,18 @@
     const word = s.prefill_only && s.state === 'processing' ? 'prefill'
                : s.state || 'unknown';
     const wrap = el('div', 'kvslot ' + cls);
-    // llmp's own inference from two looks (kv_tie): GREW is drawn busy because
-    // a growing resident count IS work no matter what the state word says, and
-    // the caret rides the word so the claim is never colour alone. SHRANK gets
-    // an outline and a ▼: the backend released that KV.
-    if (tie && tie.grew) wrap.classList.add('live');
+    // llmp's own EVENT chips from two looks (kv_tie): a chip briefly REPLACES
+    // the state word, because "idle" describing a slot whose KV just arrived
+    // or just died is the least useful word available at that moment. The
+    // chip is llmp's claim about an interval; the returned word is the
+    // backend's claim about now. The help panel keeps them on leashes.
+    const evt = tie && tie.freed ? 'released' : tie && tie.parked ? 'parked' : null;
     if (tie && tie.freed) wrap.classList.add('freed');
+    if (tie && tie.parked) wrap.classList.add('parked');
     const head = el('div', 'kv-head');
     head.append(el('span', 'kv-id', '#' + s.id),
-      el('span', 'kv-state ' + cls, word));
-    if (tie && tie.grew) head.append(el('span', 'kv-act live', '▲'));
-    else if (tie && tie.freed) head.append(el('span', 'kv-act freed', '▼'));
+      el('span', evt ? 'kv-state evt ' + (tie.freed ? 'freed' : 'parked') : 'kv-state ' + cls,
+        evt || word));
     wrap.append(head);
     const used = kv_used(s);
     const bar = el('div', 'kv-bar');
@@ -703,6 +738,16 @@
         kfmt(tie.releasedTok) + ' tok', true);
     }
     if (tie.setChanged) metric(foot, 'slot set', 'changed', true);
+    // Movement in the vendor's conversation-cache counters since the previous
+    // /metrics read — the box-level KV-swap news the per-slot view cannot see.
+    const cd = conv_delta(b, doc);
+    if (cd) {
+      const bits = [];
+      if (cd.dp) bits.push('+' + cd.dp + (cd.dp === 1 ? ' park' : ' parks'));
+      if (cd.dr) bits.push('+' + cd.dr + (cd.dr === 1 ? ' restore' : ' restores'));
+      if (cd.de) bits.push('+' + cd.de + (cd.de === 1 ? ' evict' : ' evicts'));
+      metric(foot, 'conv cache', bits.join(' '), cd.de > 0);
+    }
     // Two truths that only look like one: the busy/idle bar ABOVE counts llmp's
     // own leases — requests it is holding on this backend right now — while the
     // strip's per-slot state is what the backend CLAIMS about its slots. And
@@ -717,11 +762,6 @@
     // read idle while llmp holds one still gets the plain contradiction.
     const seesPrefillOnly = rows.every((r) => r.prefill_only);
     const anyBusy = rows.some((r) => KV_STATE[r.state] === 'busy');
-    // Before either source's WORD about work, llmp's own two LOOKS can settle
-    // it: a column whose resident count climbed since the previous fresh read
-    // is provably doing something, whatever its state word says. Then the
-    // hedge has nothing to hedge — say so in plain voice.
-    const anyGrew = rows.some((r) => { const f = tie.flags.get(r.id); return f && f.grew; });
     // The blind spot, witnessed (v0.4, --ui-backend-metrics): the box's own
     // `live.state` is the one liveness word that covers the whole backend
     // instead of one slot, measured to answer "generating" on boxes whose
@@ -736,9 +776,7 @@
                   (cadence_s <= 0 || b.metrics_age_s <= 2 * cadence_s))
                ? ((b.metrics || {}).live_state || '') : '';
     if ((b.active || 0) > 0 && rows.length && !anyBusy) {
-      if (anyGrew) {
-        metric(foot, 'llmp holds', b.active + ' busy · strip sees growth');
-      } else if (says === 'generating') {
+      if (says === 'generating') {
         metric(foot, 'llmp holds', b.active + ' busy · backend generating');
       } else {
         metric(foot, 'llmp holds',
