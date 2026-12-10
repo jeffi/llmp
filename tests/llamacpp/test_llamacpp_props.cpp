@@ -28,7 +28,7 @@ void require_binary() {
   REQUIRE_MSG(!mtest::g_binary.empty(), "mockllama binary not found (set LLMP_MOCKLLAMA)");
 }
 
-// The shape captured verbatim from the live fleet (docs/findings-20261208):
+// The shape captured verbatim from the live fleet (measured 2026-12-08):
 // an operationally useful core of ~600 B wrapped in a chat_template that is
 // 94% of the body. The marker inside the template catches any reader that
 // copies decoration out of the document.

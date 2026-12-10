@@ -510,8 +510,9 @@
   // wrapper-side EVENT view (the counts move at admission/park/erase, never
   // mid-decode) and a request running alone never occupies a batch slot at
   // all — so the columns spent their height printing "idle" over a zero the
-  // engine had never touched
-  // (docs/findings-20261210-slots-semantics.md). What survives is what the
+  // engine had never touched (the vendor source read is dated 2026-12-10;
+  // its findings note names fleet hosts, so it lives outside this repo).
+  // What survives is what the
   // data can actually carry: how much context is resident (the warmth worth
   // not-restarting-for), how many slots hold it, and the two event counts two
   // consecutive reads honestly establish. A curve over the resident total

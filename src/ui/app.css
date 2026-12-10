@@ -179,8 +179,8 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
    tier as the fingerprint and the scoreboard, so the three polled lines of a
    backend card scan alike. Amber spans inside it (released, evicts, stale)
    carry their own words; colour is never the message. The per-slot columns
-   that preceded this line were retired once its endpoint was source-read:
-   docs/findings-20261210-slots-semantics.md. The gap is small because the text
+   that preceded this line were retired once its endpoint was source-read on
+   the live fleet (2026-12-10). The gap is small because the text
    carries its own ` · ` separators — flex spacing between text runs is the
    only way this line could look loose. */
 .kvline { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
