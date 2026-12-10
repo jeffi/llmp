@@ -200,8 +200,18 @@ TEST(test_metrics_absent_endpoint_latches) {
   CannedServer refused([](const std::string&, const std::string&) {
     return CannedServer::Resp{501, "{\"error\":\"no metrics\"}"};
   });
-  REQUIRE(not_found.started() && refused.started());
-  PollerEnv env({not_found.port(), refused.port()});
+  // The measured 0.1.57 witness (jaguar, 2026-12-10): an older wrapper with no
+  // /metrics route answers the Express DEFAULT — a whole HTML page for what
+  // the panel must render as one line. The note goes through the shared
+  // body_snippet, so /props and /slots error notes get the same treatment.
+  CannedServer html([](const std::string&, const std::string&) {
+    return CannedServer::Resp{404,
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+        "<title>Error</title>\n</head>\n<body>\n<pre>Cannot GET /metrics</pre>\n"
+        "</body>\n</html>\n"};
+  });
+  REQUIRE(not_found.started() && refused.started() && html.started());
+  PollerEnv env({not_found.port(), refused.port(), html.port()});
   std::string err;
   BeMetrics m;
   CHECK(env.ptrs[0]->read_metrics(m, err) == Adapter::MetricsRead::Unsupported);
@@ -210,6 +220,16 @@ TEST(test_metrics_absent_endpoint_latches) {
 
   CHECK(env.ptrs[1]->read_metrics(m, err) == Adapter::MetricsRead::Unsupported);
   CHECK_EQ(refused.count("GET /metrics"), std::size_t{1});
+
+  CHECK(env.ptrs[2]->read_metrics(m, err) == Adapter::MetricsRead::Unsupported);
+  CHECK_EQ(html.count("GET /metrics"), std::size_t{1});
+  // One LINE that says why: the page's own sentence survives, its markup does
+  // not, and nothing in it can wrap the dashboard line into a paragraph.
+  CHECK_CONTAINS(err, "404");
+  CHECK_CONTAINS(err, "Cannot GET /metrics");
+  CHECK(err.find('<') == std::string::npos);
+  CHECK(err.find('\n') == std::string::npos);
+  CHECK(err.size() < 180);
 }
 
 TEST(test_metrics_prometheus_text_latches) {

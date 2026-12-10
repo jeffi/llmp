@@ -253,6 +253,12 @@
     if (!list.length) { host.replaceChildren(el('div', 'empty', 'no backends configured')); return; }
     const now = clock.now();
     const frag = document.createDocumentFragment();
+    // Canvases cannot be painted from inside a fragment: an element that is
+    // not in the document has NO layout, so its clientWidth is 0 and the
+    // drawing lands in a box of no width — which is to say nowhere. Every
+    // curve this render builds is therefore collected here and painted once,
+    // after the fragment has been swapped into the page.
+    const sparks = [];
     for (const b of list) {
       let hist = state.backends.get(b.name);
       if (!hist) { hist = { ring: [], lastActive: null, lastT: 0, kv: null }; state.backends.set(b.name, hist); }
@@ -301,7 +307,7 @@
       // count, the read that saw events, 15 minutes of history. The per-slot
       // columns were retired — on these backends /slots is an event view and
       // solo requests never appear in it (kv_line's comment carries the story).
-      const kvl = kv_line(b, doc, hist);
+      const kvl = kv_line(b, doc, hist, sparks);
       if (kvl) box.append(kvl);
       const body = el('div', 'backend-body');
       const bar = el('div', 'slots');
@@ -313,13 +319,15 @@
       const spark = document.createElement('canvas');
       spark.className = 'spark';
       spark.width = 240; spark.height = 26;
-      draw_spark(spark, hist.ring, b.slots || 1, b.healthy);
+      sparks.push([spark, hist.ring, b.slots || 1, b.healthy, null]);
       body.append(bar, spark);
       box.append(body);
       box.append(ledger_line(b.totals));
       frag.append(box);
     }
     host.replaceChildren(frag);
+    // The geometry exists now: same frame, so nothing flashes empty.
+    for (const [c, pts, max, up, tint] of sparks) draw_spark(c, pts, max, up, tint);
   }
   // One backend's since-start ledger. These are COUNTS over completed requests, not
   // estimates: Done is exactly one event per request (pipeline §7.3) and the prompt
@@ -656,7 +664,7 @@
     : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
 
   const KV_WINDOW_S = 900;   // 15 minutes of sparkline: long enough to see what a box keeps
-  function kv_line(b, doc, hist) {
+  function kv_line(b, doc, hist, sparks) {
     const st = b.slots_state || 'off';
     if (st !== 'ok') {
       // off is a decision the operator made with a flag, not an absence worth
@@ -700,19 +708,23 @@
       while (k.ring.length > 2 && k.ring[0][0] < now - KV_WINDOW_S) k.ring.shift();
     }
     const host = el('div', 'props kvline');
-    // The sparkline appears once it has two points to connect — a blank 66px
-    // in front of the first-ever read (or of a box that reports no counts at
-    // all) is exactly the dead space the line replaced the strip for. Its
-    // scale is the window's own maximum, NOT the summed capacity: 1.2k tok on
-    // a 524k box is 0.2% of the height against capacity, so capacity-scaled
-    // this drawing would be a flat baseline whatever the cache did. The line
-    // is therefore about SHAPE — is this box keeping more or less than it was
-    // — and the words beside it carry the level.
-    if (k.ring.length > 1) {
+    // The curve's box is reserved from the FIRST render whenever there are
+    // counts to plot: a 66px element appearing between the words and the
+    // left margin at the second sample (about ten seconds in) shoves the
+    // whole line right, and a line that moves on its own reads as a bug in
+    // the page rather than a fact about the backend. It stays empty until
+    // there are two points to connect — draw_spark says so itself.
+    //
+    // Its scale is the window's OWN maximum, not the summed capacity: 1.2k
+    // tok on a 524k box is 0.2% of the height against capacity, so a
+    // capacity-scaled curve would sit flat on the baseline whatever the cache
+    // did. The line is therefore about SHAPE — is this box keeping more or
+    // less than it was — and the words beside it carry the level.
+    if (anyKnown) {
       const spark = document.createElement('canvas');
       spark.className = 'kvspark';
       spark.width = 132; spark.height = 13;
-      draw_spark(spark, k.ring, Math.max(1, ...k.ring.map((p) => p[1])), b.healthy, '--accent');
+      sparks.push([spark, k.ring, Math.max(1, ...k.ring.map((p) => p[1])), b.healthy, '--accent']);
       host.append(spark);
     }
     // The first word names the source the number supports — cache where the
@@ -977,7 +989,15 @@
   function draw_spark(canvas, pts, max, healthy, tint) {
     const g = canvas.getContext('2d');
     if (!g || !canvas.clientWidth) return;  // 0 width: nothing to draw into
-    const w = canvas.width, h = canvas.height;
+    // The backing store follows the box layout actually gave the element,
+    // times the device pixel ratio. The width/height ATTRIBUTES are what a
+    // canvas without layout would draw into; stretched to a different CSS
+    // width they resample the curve, and a 1.5px line becomes a blur — the
+    // price of a drawing that had never been visible enough to notice.
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.round((canvas.clientHeight || canvas.height) * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     g.clearRect(0, 0, w, h);
     if (pts.length < 2) return;
     const line = cssvar(healthy ? (tint || '--busy') : '--err');
@@ -994,7 +1014,7 @@
     g.beginPath();
     pts.forEach(([t, v], i) => (i ? g.lineTo(sx(t), sy(v)) : g.moveTo(sx(t), sy(v))));
     g.strokeStyle = line;
-    g.lineWidth = 1.5;
+    g.lineWidth = 1.5 * dpr;   // 1.5 CSS px, whatever the device's pixels are
     g.stroke();
   }
 

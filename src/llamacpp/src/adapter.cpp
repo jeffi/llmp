@@ -8,6 +8,7 @@
 // Router::on_health.
 #include <llmp/llamacpp/adapter.hpp>
 
+#include <cctype>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -40,9 +41,71 @@ std::string bytes_to_string(const llmp::http::Bytes& b) {
   return std::string(reinterpret_cast<const char*>(b.data()), b.size());  // NOLINT
 }
 
+// Whitespace is what HTML is mostly MADE of: a collapsed run is one space, and
+// a note has to fit on a line.
+std::string collapse_ws(const std::string& in) {
+  std::string out;
+  bool pending_space = false;
+  for (const char c : in) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+      pending_space = !out.empty();
+      continue;
+    }
+    if (pending_space) out.push_back(' ');
+    pending_space = false;
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string strip_tags(const std::string& in) {
+  std::string out;
+  bool in_tag = false;
+  for (const char c : in) {
+    if (c == '<') in_tag = true;
+    else if (c == '>') in_tag = false;
+    else if (!in_tag) out.push_back(c);
+  }
+  return out;
+}
+
+// A body that is a WEB PAGE is not a message. An Express-style 404 arrives as
+// a whole HTML document — `<!DOCTYPE html>…<title>Error</title>…<pre>Cannot
+// GET /metrics</pre>…` — and this text is what the operator sees on one line
+// of the dashboard and in every /stats consumer. So HTML is reduced to the
+// line it is hiding: prefer the first <pre> (where these servers put the
+// actual sentence), else the tag-stripped document, with whitespace collapsed.
+// Only the head of the body is examined: a proxy's error page is informative
+// at the top and the note is capped anyway.
+std::string html_snippet(const std::string& text) {
+  constexpr size_t kHead = 4096;
+  const std::string head = text.size() > kHead ? text.substr(0, kHead) : text;
+  std::string lower;
+  lower.reserve(head.size());
+  for (const char c : head)
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  const size_t pre = lower.find("<pre");
+  if (pre != std::string::npos) {
+    const size_t gt = lower.find('>', pre);
+    const size_t close = gt == std::string::npos ? std::string::npos
+                                                 : lower.find("</pre", gt);
+    if (gt != std::string::npos && close != std::string::npos && close > gt)
+      return collapse_ws(strip_tags(head.substr(gt + 1, close - gt - 1)));
+  }
+  return collapse_ws(strip_tags(head));
+}
+
+bool looks_like_html(const std::string& text) {
+  for (const char c : text) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+    return c == '<';
+  }
+  return false;
+}
+
 // Body snippet for error strings: prefer {"error":{"message":...}} (llama.cpp
-// shape, llamacpp §1), else the raw body; capped so a wedged proxy can never
-// blow up a log line.
+// shape, llamacpp §1), then a web page's own sentence, else the raw body;
+// capped so a wedged proxy can never blow up a log line.
 std::string body_snippet(const llmp::http::Bytes& body) {
   std::string text = bytes_to_string(body);
   const auto parsed = json::parse(text);
@@ -51,6 +114,8 @@ std::string body_snippet(const llmp::http::Bytes& body) {
     if (err.is_object() && err.at("message").is_string()) {
       text = std::string(err.at("message").as_string());
     }
+  } else if (looks_like_html(text)) {
+    text = html_snippet(text);
   }
   if (text.size() > 160) text.resize(160);
   return text;
