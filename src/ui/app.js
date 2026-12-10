@@ -5,8 +5,8 @@
 // Shape of it:
 //   · one document source: GET /stats (full) then GET /stats/stream (SSE) for
 //     deltas — snapshot (whole doc), tick (volatile subset), event (one record).
-//   · the client owns ALL history: llmp keeps no time series, so the sparklines
-//     and graphs are rings built here from successive documents.
+//   · the client owns ALL history: llmp keeps no time series, so the load
+//     graphs are rings built here from successive documents.
 //   · ages are computed against the server's clock, not the browser's (see
 //     Clock): /stats timestamps are llmp's monotonic uptime seconds.
 (function () {
@@ -133,8 +133,11 @@
   const clock = new Clock();
 
   // ------------------------------------------------------------- history --
-  // The rings the server deliberately does not keep. `load` samples the fleet
-  // totals; each backend keeps its own active-slot history for its sparkline.
+  // The rings the server deliberately does not keep: the two load graphs,
+  // both sampling FLEET totals. Nothing keeps a per-backend series — the
+  // per-backend curves that used to sit under the slot bars plotted the same
+  // instantaneous number against time, and on an idle fleet that is a line
+  // that never stops scrolling; see kv_line and the slot bar for what stayed.
   const WINDOW_S = [30, 120, 600, 3600];
   class Ring {
     constructor() { this.pts = []; }
@@ -155,7 +158,6 @@
     window: 1,          // index into WINDOW_S
     paused: false,
     events: [],         // rendered event log (client-side cap, newest first)
-    backends: new Map(),// name → {ring:[t,active][], lastActive, lastT}
     via: null,          // 'stream' | 'poll'
     lastFrame: 0,       // last byte of stream data seen → the stale watchdog
     stop: null,         // AbortController for the live stream
@@ -251,25 +253,8 @@
     const host = $('backend-rows');
     const list = doc.backends || [];
     if (!list.length) { host.replaceChildren(el('div', 'empty', 'no backends configured')); return; }
-    const now = clock.now();
     const frag = document.createDocumentFragment();
-    // Canvases cannot be painted from inside a fragment: an element that is
-    // not in the document has NO layout, so its clientWidth is 0 and the
-    // drawing lands in a box of no width — which is to say nowhere. Every
-    // curve this render builds is therefore collected here and painted once,
-    // after the fragment has been swapped into the page.
-    const sparks = [];
     for (const b of list) {
-      let hist = state.backends.get(b.name);
-      if (!hist) { hist = { ring: [], lastActive: null, lastT: 0, kv: null }; state.backends.set(b.name, hist); }
-      if (hist.lastActive !== b.active || now - hist.lastT > 2) {
-        hist.ring.push([now, b.active]);
-        const cutoff = now - WINDOW_S[state.window];
-        while (hist.ring.length > 2 && hist.ring[0][0] < cutoff) hist.ring.shift();
-        hist.lastActive = b.active;
-        hist.lastT = now;
-      }
-
       const box = el('div', 'backend');
       const head = el('div', 'backend-head');
       head.append(el('span', 'backend-name', b.name),
@@ -304,11 +289,18 @@
       const says = says_line(b, doc);
       if (says) box.append(says);
       // What the slot poll says about the BACKEND (v0.4): resident KV, warm
-      // count, the read that saw events, 15 minutes of history. The per-slot
-      // columns were retired — on these backends /slots is an event view and
-      // solo requests never appear in it (kv_line's comment carries the story).
-      const kvl = kv_line(b, doc, hist, sparks);
+      // count, capacity fill, and the event counts two consecutive reads
+      // establish. The per-slot columns were retired — on these backends
+      // /slots is an event view and solo requests never appear in it
+      // (kv_line's comment carries the story).
+      const kvl = kv_line(b, doc);
       if (kvl) box.append(kvl);
+      // The slot bar on its own: it counts llmp's leases, one cell per slot,
+      // which is the card's whole claim about NOW. A curve under it would plot
+      // the same sample against time — and a curve that is flat because
+      // nothing is happening is still a line that MOVES leftward, so the eye
+      // reads traffic where there is none. History that earns its space is in
+      // the load panel, where the y-axis has units.
       const body = el('div', 'backend-body');
       const bar = el('div', 'slots');
       const n = Math.max(b.slots || 0, b.active || 0);
@@ -316,19 +308,12 @@
         const cls = !b.healthy ? 'slot down' : i < (b.active || 0) ? 'slot busy' : 'slot';
         bar.append(el('div', cls));
       }
-      const spark = document.createElement('canvas');
-      spark.className = 'spark';
-      spark.width = 240; spark.height = 26;
-      sparks.push([spark, hist.ring, b.slots || 1, b.healthy,
-        { fill: true, window: WINDOW_S[state.window] }]);
-      body.append(bar, spark);
+      body.append(bar);
       box.append(body);
       box.append(ledger_line(b.totals));
       frag.append(box);
     }
     host.replaceChildren(frag);
-    // The geometry exists now: same frame, so nothing flashes empty.
-    for (const [c, pts, max, up, o] of sparks) draw_spark(c, pts, max, up, o);
   }
   // One backend's since-start ledger. These are COUNTS over completed requests, not
   // estimates: Done is exactly one event per request (pipeline §7.3) and the prompt
@@ -528,10 +513,13 @@
   // engine had never touched
   // (docs/findings-20261210-slots-semantics.md). What survives is what the
   // data can actually carry: how much context is resident (the warmth worth
-  // not-restarting-for), how many slots hold it, the two event counts two
-  // consecutive reads honestly establish, and a 15-minute sparkline of the
-  // resident total — the long-term view, which lives in the browser because
-  // llmp deliberately keeps no time series.
+  // not-restarting-for), how many slots hold it, and the two event counts two
+  // consecutive reads honestly establish. A curve over the resident total
+  // lived at the head of this line for exactly one release: even drawn as a
+  // hairline, a flat series still scrolls leftward, so it read as activity in
+  // a box doing nothing — and the level it plotted is the first two words of
+  // this line. The per-backend activity sparkline next to the slot bar went
+  // the same way for the same reason.
   const KV_STATE = {
     processing: 'busy', idle: 'idle', paused: 'paused', active: 'busy',
   };
@@ -664,8 +652,7 @@
   function kfmt(n) { return n >= 1000000 ? (n / 1000000).toFixed(1) + 'M'
     : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
 
-  const KV_WINDOW_S = 900;   // 15 minutes of sparkline: long enough to see what a box keeps
-  function kv_line(b, doc, hist, sparks) {
+  function kv_line(b, doc) {
     const st = b.slots_state || 'off';
     if (st !== 'ok') {
       // off is a decision the operator made with a flag, not an absence worth
@@ -694,44 +681,7 @@
     const cap = rows.reduce((a, r) => a + (r.n_ctx || 0), 0);
     const warm = useds.filter((u) => u.n >= KV_MIN_TOK).length;
     const ev = kv_tie(b, doc, rows);
-    // The resident total, sampled per poll that moved it (and at least every
-    // 10 s, so a flat warm box still ages instead of freezing the line). The
-    // stamps are the CLIENT's clock, like every other ring on this page: the
-    // history is the browser's, and draw_spark measures its right edge against
-    // the same clock, so the curve cannot drift out of the frame it draws in.
-    // (kv_tie stamps with doc.wall_t on purpose — that diff is about WHEN THE
-    // BACKEND WAS READ, not when this frame was painted.)
-    const now = clock.now();
-    if (!hist.kv) hist.kv = { ring: [], lastV: null, lastT: 0 };
-    const k = hist.kv;
-    if (anyKnown && (k.lastV !== held || now - k.lastT > 10)) {
-      k.ring.push([now, held]); k.lastV = held; k.lastT = now;
-      while (k.ring.length > 2 && k.ring[0][0] < now - KV_WINDOW_S) k.ring.shift();
-    }
     const host = el('div', 'props kvline');
-    // The curve's box is reserved from the FIRST render whenever there are
-    // counts to plot: a 66px element appearing between the words and the
-    // left margin at the second sample (about ten seconds in) shoves the
-    // whole line right, and a line that moves on its own reads as a bug in
-    // the page rather than a fact about the backend. It stays empty until
-    // there are two points to connect — draw_spark says so itself.
-    //
-    // It is a LINE, not an area: the shade under a curve is what turns a
-    // steady cache into a solid block, and a block at 13px tall reads as
-    // activity. Its y-scale is the window's own maximum snapped to a round
-    // number (against summed capacity, 1.2k tok on a 524k box is 0.2% of the
-    // height, so capacity-scaled the cache could empty out without the line
-    // moving), and its x-scale is the 15 minutes themselves — so the shape
-    // says SHAPE (is this box holding more than it was) while the words
-    // beside it carry the level. A box holding nothing draws nothing.
-    if (anyKnown) {
-      const spark = document.createElement('canvas');
-      spark.className = 'kvspark';
-      spark.width = 132; spark.height = 13;
-      sparks.push([spark, k.ring, Math.max(1, ...k.ring.map((p) => p[1])), b.healthy,
-        { tint: '--accent', window: KV_WINDOW_S }]);
-      host.append(spark);
-    }
     // The first word names the source the number supports — cache where the
     // box counts cache, resident where it only counts prompts — and unknown
     // keeps its own word: "cache 0" above an unreported box is a claim the
@@ -984,79 +934,6 @@
   // erroring. Everything that touches a 2D context reads the palette through
   // this.
   const cssvar = (name) => getComputedStyle(document.body).getPropertyValue(name).trim();
-  // Round a maximum UP to 1, 2 or 5 times a power of ten: the same convention
-  // that puts sensible numbers on a chart axis, used here because a scale that
-  // equals the data re-snaps on every sample and the whole curve visibly
-  // rescales itself twice a second. Snapped, the curve keeps its shape until
-  // the data genuinely crosses a decade of magnitude.
-  const nice_scale = (v) => {
-    if (!(v > 0)) return 1;
-    const e = Math.pow(10, Math.floor(Math.log10(v)));
-    for (const m of [1, 2, 2.5, 5, 10]) if (v <= m * e) return m * e;
-    return 10 * e;
-  };
-  // `opts` says what this particular curve is: `tint` (the css variable the
-  // healthy curve uses — the slot sparkline is ABOUT activity and keeps
-  // --busy, while the KV curve plots what the box is RETAINING and takes
-  // --accent, the page's conversation colour, which the affinity panel wears
-  // too and which stays legible as a 1.5px line in both schemes), `fill`
-  // (whether the area under the curve means anything), and `window` (the
-  // seconds of time the box spans, which makes the x-scale a FACT about the
-  // clock rather than a property of the data). A dead backend is --err either
-  // way: that is not a calm shade of anything.
-  //
-  // The ink stays proportional to the information, because a curve that is
-  // always drawn loudly is a curve that lies about an idle backend:
-  //   · an ALL-ZERO series draws nothing at all. Stroking zeros puts a
-  //     full-width line along the baseline, and a long horizontal line is
-  //     exactly what "steady activity" looks like — the one thing an idle
-  //     box must not be made to say;
-  //   · a series that never varies gets the hairline and no fill: shade the
-  //     area under a plateau and a steady value becomes a solid block whose
-  //     edges move;
-  //   · the y-scale snaps to 1, 2 or 5 times a power of ten instead of
-  //     tracking the maximum, so the shape does not get re-laid-out every
-  //     sample; the x-scale is fixed to `window`, so it does not compress
-  //     and jump either. A picture that moves on its own reads as motion.
-  function draw_spark(canvas, pts, max, healthy, opts) {
-    const o = opts || {};
-    const g = canvas.getContext('2d');
-    if (!g || !canvas.clientWidth) return;  // 0 width: nothing to draw into
-    // The backing store follows the box layout actually gave the element,
-    // times the device pixel ratio. The width/height ATTRIBUTES are what a
-    // canvas without layout would draw into; stretched to a different CSS
-    // width they resample the curve, and a 1.5px line becomes a blur — the
-    // price of a drawing that had never been visible enough to notice.
-    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-    const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.round((canvas.clientHeight || canvas.height) * dpr));
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    g.clearRect(0, 0, w, h);
-    if (pts.length < 2) return;
-    let lo = Infinity, hi = -Infinity;
-    for (const [, v] of pts) { if (v < lo) lo = v; if (v > hi) hi = v; }
-    if (hi <= 0) return;                  // nothing happened: draw nothing
-    const scale = nice_scale(Math.max(max, hi, 1));
-    const line = cssvar(healthy ? (o.tint || '--busy') : '--err');
-    const t2 = clock.now();
-    const t1 = o.window > 0 ? t2 - o.window : Math.min(pts[0][0], t2 - 1);
-    const sx = (t) => ((t - t1) / (t2 - t1)) * w;
-    const sy = (v) => h - 1 - (Math.min(v, scale) / scale) * (h - 3);
-    if (o.fill && hi > lo) {              // an area only when there IS an area
-      g.beginPath();
-      g.moveTo(sx(pts[0][0]), h);
-      for (const [t, v] of pts) g.lineTo(sx(t), sy(v));
-      g.lineTo(sx(pts[pts.length - 1][0]), h);
-      g.closePath();
-      g.fillStyle = line + '3a';
-      g.fill();
-    }
-    g.beginPath();
-    pts.forEach(([t, v], i) => (i ? g.lineTo(sx(t), sy(v)) : g.moveTo(sx(t), sy(v))));
-    g.strokeStyle = line;
-    g.lineWidth = 1.5 * dpr;   // 1.5 CSS px, whatever the device's pixels are
-    g.stroke();
-  }
 
   function draw_graph(canvas, ring, opts) {
     const g = canvas.getContext('2d');
@@ -1344,7 +1221,6 @@
     } else if (k >= '1' && k <= '4') {
       state.window = Number(k) - 1;
       load_ring.pts = []; rate_ring.pts = [];
-      for (const v of state.backends.values()) { v.ring = []; v.kv = null; }
       if (state.doc) render_all(state.doc);
     }
   });

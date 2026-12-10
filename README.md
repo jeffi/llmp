@@ -86,12 +86,11 @@ alive. Remote? The same ssh tunnel that carries the API carries the page:
 ssh -L 8108:localhost:8108 host   # then browse http://127.0.0.1:8108/ui
 ```
 
-What it shows: per-backend slot bars (one cell per KV slot, htop-style) with an
-activity sparkline, and the **KV line** — how much context the backend is
-actually *holding* (`cache 233k tok resident · 3 of 4 slots warm · 22% of
-1.05M`) with a 15-minute sparkline of that total, because "3/8 busy" hides the
-thing that matters: a backend full of idle warm sessions is why the next
-request is fast and why you should not restart it. The numbers come from
+What it shows: per-backend slot bars (one cell per KV slot, htop-style) and the
+**KV line** — how much context the backend is actually *holding*
+(`cache 233k tok resident · 3 of 4 slots warm · 22% of 1.05M`), because "3/8
+busy" hides the thing that matters: a backend full of idle warm sessions is why
+the next request is fast and why you should not restart it. The numbers come from
 llama-server's `/slots` (`--ui-slots`, on by default), dated and explained when
 they are not fresh. Read the line as *holding*, never as *doing*: on the Strata
 builds `/slots` is a wrapper-side **event view** — its counts move at

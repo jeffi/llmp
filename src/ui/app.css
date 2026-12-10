@@ -160,27 +160,30 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
   font-size: 11px; margin-top: 4px; }
 .ledger b { color: var(--fg-dim); font-weight: 500; font-variant-numeric: tabular-nums; }
 
-.backend-body { display: flex; gap: 14px; align-items: flex-end; margin-top: 6px; }
-.slots { display: flex; gap: 2px; flex: 0 1 auto; }
+/* The slot bar and nothing else beside it. A per-backend sparkline used to
+   fill the remaining width here, and a second one opened the KV line: both
+   plotted an instantaneous number against time, so on an idle fleet they were
+   flat lines that still SCROLLED — motion the eye reads as traffic. Anything
+   with a y-axis worth reading has units on it, which is the load panel. */
+.backend-body { margin-top: 6px; }
+.slots { display: flex; gap: 2px; }
 .slot {
   width: 9px; height: 20px; border-radius: 1px;
   background: var(--idle);
 }
 .slot.busy { background: var(--busy); }
 .slot.down { background: color-mix(in srgb, var(--err) 55%, var(--bg-raise)); }
-.spark { flex: 1 1 160px; height: 26px; min-width: 80px; display: block; }
 
 /* ------------------------------------------------------- the KV line ------ */
-/* What the slot poll says about the BACKEND, in one line: the resident-total
-   sparkline, then the words. Same quiet tier as the fingerprint and the
-   scoreboard, so the three polled lines of a backend card scan alike. Amber
-   spans inside it (released, evicts, stale) carry their own words; colour is
-   never the message. The per-slot columns that preceded this line were retired
-   once its endpoint was source-read: docs/findings-20261210-slots-semantics.md.
-   The gap is small because the text carries its own ` · ` separators — flex
-   spacing between text runs is the only way this line could look loose. */
+/* What the slot poll says about the BACKEND, in one line of words. Same quiet
+   tier as the fingerprint and the scoreboard, so the three polled lines of a
+   backend card scan alike. Amber spans inside it (released, evicts, stale)
+   carry their own words; colour is never the message. The per-slot columns
+   that preceded this line were retired once its endpoint was source-read:
+   docs/findings-20261210-slots-semantics.md. The gap is small because the text
+   carries its own ` · ` separators — flex spacing between text runs is the
+   only way this line could look loose. */
 .kvline { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
-.kvspark { width: 66px; height: 13px; display: block; flex: none; }
 
 /* --------------------------------------------------------------- graphs -- */
 .graph-pair { display: grid; grid-template-columns: 1fr; gap: 8px; }
