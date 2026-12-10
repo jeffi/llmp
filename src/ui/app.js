@@ -319,7 +319,8 @@
       const spark = document.createElement('canvas');
       spark.className = 'spark';
       spark.width = 240; spark.height = 26;
-      sparks.push([spark, hist.ring, b.slots || 1, b.healthy, null]);
+      sparks.push([spark, hist.ring, b.slots || 1, b.healthy,
+        { fill: true, window: WINDOW_S[state.window] }]);
       body.append(bar, spark);
       box.append(body);
       box.append(ledger_line(b.totals));
@@ -327,7 +328,7 @@
     }
     host.replaceChildren(frag);
     // The geometry exists now: same frame, so nothing flashes empty.
-    for (const [c, pts, max, up, tint] of sparks) draw_spark(c, pts, max, up, tint);
+    for (const [c, pts, max, up, o] of sparks) draw_spark(c, pts, max, up, o);
   }
   // One backend's since-start ledger. These are COUNTS over completed requests, not
   // estimates: Done is exactly one event per request (pipeline §7.3) and the prompt
@@ -715,16 +716,20 @@
     // the page rather than a fact about the backend. It stays empty until
     // there are two points to connect — draw_spark says so itself.
     //
-    // Its scale is the window's OWN maximum, not the summed capacity: 1.2k
-    // tok on a 524k box is 0.2% of the height against capacity, so a
-    // capacity-scaled curve would sit flat on the baseline whatever the cache
-    // did. The line is therefore about SHAPE — is this box keeping more or
-    // less than it was — and the words beside it carry the level.
+    // It is a LINE, not an area: the shade under a curve is what turns a
+    // steady cache into a solid block, and a block at 13px tall reads as
+    // activity. Its y-scale is the window's own maximum snapped to a round
+    // number (against summed capacity, 1.2k tok on a 524k box is 0.2% of the
+    // height, so capacity-scaled the cache could empty out without the line
+    // moving), and its x-scale is the 15 minutes themselves — so the shape
+    // says SHAPE (is this box holding more than it was) while the words
+    // beside it carry the level. A box holding nothing draws nothing.
     if (anyKnown) {
       const spark = document.createElement('canvas');
       spark.className = 'kvspark';
       spark.width = 132; spark.height = 13;
-      sparks.push([spark, k.ring, Math.max(1, ...k.ring.map((p) => p[1])), b.healthy, '--accent']);
+      sparks.push([spark, k.ring, Math.max(1, ...k.ring.map((p) => p[1])), b.healthy,
+        { tint: '--accent', window: KV_WINDOW_S }]);
       host.append(spark);
     }
     // The first word names the source the number supports — cache where the
@@ -979,14 +984,42 @@
   // erroring. Everything that touches a 2D context reads the palette through
   // this.
   const cssvar = (name) => getComputedStyle(document.body).getPropertyValue(name).trim();
-  // `tint` names the css variable the curve uses when the thing it plots is
-  // healthy: the slot sparkline is ABOUT activity and keeps --busy, while the
-  // KV curve plots what the box is RETAINING and takes --accent — the page's
-  // conversation colour (the affinity panel's session keys wear it too), and
-  // the one variable legible as a 1.5px line in both colour schemes, which
-  // --idle is not. A dead backend is --err either way: that is not a calm
-  // shade of anything.
-  function draw_spark(canvas, pts, max, healthy, tint) {
+  // Round a maximum UP to 1, 2 or 5 times a power of ten: the same convention
+  // that puts sensible numbers on a chart axis, used here because a scale that
+  // equals the data re-snaps on every sample and the whole curve visibly
+  // rescales itself twice a second. Snapped, the curve keeps its shape until
+  // the data genuinely crosses a decade of magnitude.
+  const nice_scale = (v) => {
+    if (!(v > 0)) return 1;
+    const e = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const m of [1, 2, 2.5, 5, 10]) if (v <= m * e) return m * e;
+    return 10 * e;
+  };
+  // `opts` says what this particular curve is: `tint` (the css variable the
+  // healthy curve uses — the slot sparkline is ABOUT activity and keeps
+  // --busy, while the KV curve plots what the box is RETAINING and takes
+  // --accent, the page's conversation colour, which the affinity panel wears
+  // too and which stays legible as a 1.5px line in both schemes), `fill`
+  // (whether the area under the curve means anything), and `window` (the
+  // seconds of time the box spans, which makes the x-scale a FACT about the
+  // clock rather than a property of the data). A dead backend is --err either
+  // way: that is not a calm shade of anything.
+  //
+  // The ink stays proportional to the information, because a curve that is
+  // always drawn loudly is a curve that lies about an idle backend:
+  //   · an ALL-ZERO series draws nothing at all. Stroking zeros puts a
+  //     full-width line along the baseline, and a long horizontal line is
+  //     exactly what "steady activity" looks like — the one thing an idle
+  //     box must not be made to say;
+  //   · a series that never varies gets the hairline and no fill: shade the
+  //     area under a plateau and a steady value becomes a solid block whose
+  //     edges move;
+  //   · the y-scale snaps to 1, 2 or 5 times a power of ten instead of
+  //     tracking the maximum, so the shape does not get re-laid-out every
+  //     sample; the x-scale is fixed to `window`, so it does not compress
+  //     and jump either. A picture that moves on its own reads as motion.
+  function draw_spark(canvas, pts, max, healthy, opts) {
+    const o = opts || {};
     const g = canvas.getContext('2d');
     if (!g || !canvas.clientWidth) return;  // 0 width: nothing to draw into
     // The backing store follows the box layout actually gave the element,
@@ -1000,17 +1033,24 @@
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     g.clearRect(0, 0, w, h);
     if (pts.length < 2) return;
-    const line = cssvar(healthy ? (tint || '--busy') : '--err');
-    const t1 = pts[0][0], t2 = Math.max(clock.now(), t1 + 1);
+    let lo = Infinity, hi = -Infinity;
+    for (const [, v] of pts) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    if (hi <= 0) return;                  // nothing happened: draw nothing
+    const scale = nice_scale(Math.max(max, hi, 1));
+    const line = cssvar(healthy ? (o.tint || '--busy') : '--err');
+    const t2 = clock.now();
+    const t1 = o.window > 0 ? t2 - o.window : Math.min(pts[0][0], t2 - 1);
     const sx = (t) => ((t - t1) / (t2 - t1)) * w;
-    const sy = (v) => h - 1 - (Math.min(v, max) / Math.max(max, 1)) * (h - 3);
-    g.beginPath();
-    g.moveTo(sx(pts[0][0]), h);
-    for (const [t, v] of pts) g.lineTo(sx(t), sy(v));
-    g.lineTo(sx(pts[pts.length - 1][0]), h);
-    g.closePath();
-    g.fillStyle = line + '44';
-    g.fill();
+    const sy = (v) => h - 1 - (Math.min(v, scale) / scale) * (h - 3);
+    if (o.fill && hi > lo) {              // an area only when there IS an area
+      g.beginPath();
+      g.moveTo(sx(pts[0][0]), h);
+      for (const [t, v] of pts) g.lineTo(sx(t), sy(v));
+      g.lineTo(sx(pts[pts.length - 1][0]), h);
+      g.closePath();
+      g.fillStyle = line + '3a';
+      g.fill();
+    }
     g.beginPath();
     pts.forEach(([t, v], i) => (i ? g.lineTo(sx(t), sy(v)) : g.moveTo(sx(t), sy(v))));
     g.strokeStyle = line;

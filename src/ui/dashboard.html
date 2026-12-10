@@ -223,7 +223,13 @@
       <code>--ui-slots</code>) says about the <i>backend</i>: how much context
       is resident, in how many slots, against how much capacity — with a
       15-minute sparkline of the resident total at the line's head (this
-      browser keeps that history; llmp keeps no time series). The first word
+      browser keeps that history; llmp keeps no time series). Both curves are
+      drawn only when there is something to say: a backend holding nothing
+      draws no purple line, and the activity curve above draws no blue area
+      while nothing is running — an empty sparkline IS the idle picture, not a
+      missing one. A steady value is a flat line, never a filled block, and
+      neither curve rescales itself as the numbers drift, so a shape that
+      moves is a backend that changed. The first word
       names the source the number supports: <i>cache</i> (the backend reports
       n_cache), <i>resident</i> (only n_prompt exists), <i>unknown</i>
       (neither — not the same claim as 0 tokens). Read it as what the box is
