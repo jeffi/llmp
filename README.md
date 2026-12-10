@@ -87,25 +87,26 @@ ssh -L 8108:localhost:8108 host   # then browse http://127.0.0.1:8108/ui
 ```
 
 What it shows: per-backend slot bars (one cell per KV slot, htop-style) with an
-activity sparkline, and below them the **KV strip** — one column per slot filled
-by how much context that slot is actually holding, because "3/8 busy" hides the
-thing that matters: a slot can be idle while carrying someone's 6 000-token
-session, which is why their next request is fast and why you should not restart
-that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
-default) and says how old the read is, and when there is nothing to show it says
-why (`--no-ui-slots`, or a llama-server with no slot endpoint). On the Strata
-builds `/slots` is an **event view**, not an activity feed (source-read
-2026-12-10: the wrapper's counts move at admission, park and erase, never
-mid-decode, and a lone request never occupies a slot at all — it runs on the
-engine's solo path). So llmp's own two chips mark what consecutive reads
-honestly establish: `parked` (an idle slot's resident conversation was
-retained or refreshed — cache doing its job) and `released` (an idle slot's KV
-fell to zero unexplained — counted once in the footer as `kv released 1 slot ·
-6.1k tok`; erases llmp itself ordered stay quiet). Live activity is what the
-**backend's scoreboard line** (`backend generating`, `--ui-backend-metrics`)
-and llmp's own leases assert; the box-level KV-swap news is the conversation
-cache's movement (`conv cache +2 parks +1 evicts`, amber on eviction). The
-chips color a stat and never route. The polling feeds
+activity sparkline, and the **KV line** — how much context the backend is
+actually *holding* (`cache 233k tok resident · 3 of 4 slots warm · 22% of
+1.05M`) with a 15-minute sparkline of that total, because "3/8 busy" hides the
+thing that matters: a backend full of idle warm sessions is why the next
+request is fast and why you should not restart it. The numbers come from
+llama-server's `/slots` (`--ui-slots`, on by default), dated and explained when
+they are not fresh. Read the line as *holding*, never as *doing*: on the Strata
+builds `/slots` is a wrapper-side **event view** — its counts move at
+admission, park and erase, never mid-decode, and a request running alone never
+occupies a batch slot at all (the engine's solo path; source-read 2026-12-10) —
+so the per-slot columns that used to live there were retired: they printed
+confident `idle`s over zeros the engine had never touched. What two
+consecutive reads honestly establish prints as event counts (`2 parked`,
+`released 1 slot · 6.1k tok`; erases llmp itself ordered stay quiet). The
+box-level KV-swap news is the conversation cache's movement —
+`+2 parks +1 evicts since last read`, on the scoreboard line, amber on
+eviction, and still printed with `--no-ui-slots` because it is a `/metrics`
+quantity. Live activity is what
+llmp's leases and the **backend's scoreboard line** (`backend generating`,
+`--ui-backend-metrics`) assert. The polling feeds
 `/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
 is the flag that stops the backend traffic. Plus: in-flight
 and fleet tok/s graphs, the requests in flight with their live token counts,
@@ -125,10 +126,10 @@ says it is *doing*: `backend generating · 1 queued · 38.9 tok/s (backend) ·
 backend reuses 92.7% of prompt`, polled from `/metrics` at a slow cadence and
 **off until you ask** (`--ui-backend-metrics`) — the document is a vendor
 extension rather than a llama.cpp one, and every poll costs that backend a fresh
-connection and ~15 KB. What the bill buys is a fact no slot endpoint can give: a
-box whose entire slot vocabulary says `idle` will say `generating` here, so a KV
-strip that cannot see its own decoding stops being an amber contradiction and
-becomes `llmp holds 1 busy · backend generating`. The reuse ratio is the
+connection and ~15 KB. What the bill buys is a fact no slot endpoint can give:
+a box whose entire slot view says `idle` while it decodes will say
+`generating` here — the page's only live-activity claim about the backend
+itself, at the granularity where these engines actually report it. The reuse ratio is the
 backend's own since-start KV reuse, printed beside (never merged with) llmp's
 per-request `cache` figure, because they measure different things.
 
