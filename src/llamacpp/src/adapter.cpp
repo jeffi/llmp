@@ -8,6 +8,7 @@
 // Router::on_health.
 #include <llmp/llamacpp/adapter.hpp>
 
+#include <cctype>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -40,9 +41,71 @@ std::string bytes_to_string(const llmp::http::Bytes& b) {
   return std::string(reinterpret_cast<const char*>(b.data()), b.size());  // NOLINT
 }
 
+// Whitespace is what HTML is mostly MADE of: a collapsed run is one space, and
+// a note has to fit on a line.
+std::string collapse_ws(const std::string& in) {
+  std::string out;
+  bool pending_space = false;
+  for (const char c : in) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+      pending_space = !out.empty();
+      continue;
+    }
+    if (pending_space) out.push_back(' ');
+    pending_space = false;
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string strip_tags(const std::string& in) {
+  std::string out;
+  bool in_tag = false;
+  for (const char c : in) {
+    if (c == '<') in_tag = true;
+    else if (c == '>') in_tag = false;
+    else if (!in_tag) out.push_back(c);
+  }
+  return out;
+}
+
+// A body that is a WEB PAGE is not a message. An Express-style 404 arrives as
+// a whole HTML document — `<!DOCTYPE html>…<title>Error</title>…<pre>Cannot
+// GET /metrics</pre>…` — and this text is what the operator sees on one line
+// of the dashboard and in every /stats consumer. So HTML is reduced to the
+// line it is hiding: prefer the first <pre> (where these servers put the
+// actual sentence), else the tag-stripped document, with whitespace collapsed.
+// Only the head of the body is examined: a proxy's error page is informative
+// at the top and the note is capped anyway.
+std::string html_snippet(const std::string& text) {
+  constexpr size_t kHead = 4096;
+  const std::string head = text.size() > kHead ? text.substr(0, kHead) : text;
+  std::string lower;
+  lower.reserve(head.size());
+  for (const char c : head)
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  const size_t pre = lower.find("<pre");
+  if (pre != std::string::npos) {
+    const size_t gt = lower.find('>', pre);
+    const size_t close = gt == std::string::npos ? std::string::npos
+                                                 : lower.find("</pre", gt);
+    if (gt != std::string::npos && close != std::string::npos && close > gt)
+      return collapse_ws(strip_tags(head.substr(gt + 1, close - gt - 1)));
+  }
+  return collapse_ws(strip_tags(head));
+}
+
+bool looks_like_html(const std::string& text) {
+  for (const char c : text) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+    return c == '<';
+  }
+  return false;
+}
+
 // Body snippet for error strings: prefer {"error":{"message":...}} (llama.cpp
-// shape, llamacpp §1), else the raw body; capped so a wedged proxy can never
-// blow up a log line.
+// shape, llamacpp §1), then a web page's own sentence, else the raw body;
+// capped so a wedged proxy can never blow up a log line.
 std::string body_snippet(const llmp::http::Bytes& body) {
   std::string text = bytes_to_string(body);
   const auto parsed = json::parse(text);
@@ -51,6 +114,8 @@ std::string body_snippet(const llmp::http::Bytes& body) {
     if (err.is_object() && err.at("message").is_string()) {
       text = std::string(err.at("message").as_string());
     }
+  } else if (looks_like_html(text)) {
+    text = html_snippet(text);
   }
   if (text.size() > 160) text.resize(160);
   return text;
@@ -286,5 +351,179 @@ int Adapter::erase_idle_slots(std::string& err, util::TimePoint now) {
 
 uint64_t Adapter::erase_count() const { return erase_count_; }
 util::TimePoint Adapter::last_erase() const { return last_erase_; }
+
+Adapter::PropsRead Adapter::read_props(Props& out, std::string& err) {
+  // A server that has already answered 404/501 is not asked again (same
+  // discipline as the /slots 501 latch): the answer is a fact about the
+  // backend, not about right now.
+  if (props_unsupported()) {
+    err = "props endpoint absent (HTTP 404)";
+    return PropsRead::Unsupported;
+  }
+  err.clear();
+  const auto res = client_.probe("/props", http::Headers{});
+  const auto* resp = std::get_if<http::Response>(&res);
+  if (!resp) {
+    err = client_error_name(std::get<http::Client::Error>(res));
+    return PropsRead::Failed;
+  }
+  // 404: stock llama.cpp has no /props at all. 501: a server that knows the
+  // route and refuses it. Both mean "this backend will never answer this
+  // question" — latch, and let the panel say so.
+  if (resp->status == 404 || resp->status == 501) {
+    err = status_text(resp->status, resp->body);
+    note_props_unsupported();
+    return PropsRead::Unsupported;
+  }
+  if (resp->status != 200) {
+    err = status_text(resp->status, resp->body);
+    return PropsRead::Failed;
+  }
+  const auto parsed = json::parse(bytes_to_string(resp->body));
+  const json::Value* root = std::get_if<json::Value>(&parsed);
+  if (!root || !root->is_object()) {
+    err = "malformed /props payload (not an object)";
+    return PropsRead::Failed;
+  }
+  // Tolerant by doctrine: /props has no llama.cpp-standard shape (measured
+  // 2026-12-08 — the live fleet answers it from a rewritten wrapper). Every
+  // field is read ONLY when present and of the right kind; an absent field
+  // keeps its sentinel, so the panel prints "not reported" instead of a
+  // number the backend never gave. `chat_template` (94% of the measured body)
+  // is deliberately not looked at: parsing keeps no reference into the
+  // document, so what is never copied out costs nothing to receive once.
+  const json::Value& v = *root;
+  if (v.has("build_info") && v.at("build_info").is_string())
+    out.build_info = std::string(v.at("build_info").as_string());
+  if (v.has("model_alias") && v.at("model_alias").is_string())
+    out.model_alias = std::string(v.at("model_alias").as_string());
+  if (v.has("total_slots") && v.at("total_slots").is_number())
+    out.total_slots = v.at("total_slots").as_int();
+  // The context capacity lives one level down in the measured shape; reading
+  // the top-level `n_ctx` too costs one branch and covers a server that
+  // spells it flat (stock llama.cpp does).
+  const json::Value& gen = v.at("default_generation_settings");
+  if (gen.is_object() && gen.has("n_ctx") && gen.at("n_ctx").is_number())
+    out.n_ctx = gen.at("n_ctx").as_int();
+  else if (v.has("n_ctx") && v.at("n_ctx").is_number())
+    out.n_ctx = v.at("n_ctx").as_int();
+  const json::Value& mod = v.at("modalities");
+  if (mod.is_object() && mod.has("vision"))
+    out.vision = mod.at("vision").as_bool(false);
+  if (v.has("is_sleeping")) out.sleeping = v.at("is_sleeping").as_bool(false);
+  if (!out.present()) {
+    // 200 with an object that carries none of the fields we read: nothing to
+    // render. Not Unsupported (the endpoint exists and answered) and not a
+    // keep-the-last-good Failed — an Ok whose Props says nothing, which the
+    // panel renders as "backend said nothing".
+    err = "props carried no known fields";
+  }
+  return PropsRead::Ok;
+}
+
+Adapter::MetricsRead Adapter::read_metrics(BeMetrics& out, std::string& err) {
+  // A backend that answered "I do not speak JSON metrics" once will not
+  // change its answer between polls (one fetch EVER — the slot/props latch
+  // discipline; here the fleet's cost model makes it more than tidiness: an
+  // unlatched retry is a fresh stdlib connection per interval, forever).
+  if (metrics_unsupported()) {
+    err = "metrics endpoint is not a JSON document";
+    return MetricsRead::Unsupported;
+  }
+  err.clear();
+  const auto res = client_.probe("/metrics", http::Headers{});
+  const auto* resp = std::get_if<http::Response>(&res);
+  if (!resp) {
+    err = client_error_name(std::get<http::Client::Error>(res));
+    return MetricsRead::Failed;
+  }
+  if (resp->status == 404 || resp->status == 501) {
+    err = status_text(resp->status, resp->body);
+    note_metrics_unsupported();
+    return MetricsRead::Unsupported;
+  }
+  if (resp->status != 200) {
+    err = status_text(resp->status, resp->body);
+    return MetricsRead::Failed;
+  }
+  const auto parsed = json::parse(bytes_to_string(resp->body));
+  const json::Value* root = std::get_if<json::Value>(&parsed);
+  if (!root || !root->is_object()) {
+    // The third "will never answer" witness: a stock llama.cpp built
+    // --metrics answers this route in PROMETHEUS TEXT. Two independent
+    // tells (declared text/*, or a '#' comment line — the format's own
+    // first char) latch; plain garbage under a JSON content-type does not,
+    // because garbage describes the last response and not the backend.
+    const bool declared_text =
+        resp->headers.get("Content-Type")
+            .value_or(std::string_view{})
+            .starts_with("text/");
+    std::string_view body(reinterpret_cast<const char*>(resp->body.data()),
+                          resp->body.size());
+    const size_t first = body.find_first_not_of(" \t\r\n");
+    const bool prometheus = first != std::string_view::npos && body[first] == '#';
+    if (declared_text || prometheus) {
+      err = "metrics endpoint answers Prometheus text, not JSON";
+      note_metrics_unsupported();
+      return MetricsRead::Unsupported;
+    }
+    err = "malformed /metrics payload (not an object)";
+    return MetricsRead::Failed;
+  }
+  // The kept ~1.8 KB of a measured ~15 KB body (metrics.hpp states each
+  // field's claim and the case for dropping the rest). Tolerant per field:
+  // Strata sends nulls for the live per-request fields while idle, and a
+  // null is exactly "not said" here — the same -1/"" sentinel a missing
+  // field gets, never a fabricated 0 or "idle".
+  const json::Value& v = *root;
+  const auto grab_i = [](const json::Value& obj, std::string_view key,
+                         int64_t& dst) {
+    if (obj.has(key) && obj.at(key).is_number()) dst = obj.at(key).as_int();
+  };
+  const auto grab_d = [](const json::Value& obj, std::string_view key,
+                         double& dst) {
+    if (obj.has(key) && obj.at(key).is_number()) dst = obj.at(key).as_double();
+  };
+  const json::Value& live = v.at("live");
+  if (live.is_object()) {
+    if (live.has("state") && live.at("state").is_string())
+      out.live_state = std::string(live.at("state").as_string());
+    grab_i(live, "queued", out.live_queued);
+    grab_i(live, "running", out.live_running);
+    grab_i(live, "waiting", out.live_waiting);
+    grab_i(live, "admitting", out.live_admitting);
+    grab_i(live, "outside_slots", out.live_outside_slots);
+    grab_d(live, "tok_s", out.live_tok_s);
+    // live.slots[] is NOT read: the same blind "idle" word /slots was
+    // measured giving mid-decode (docs findings 2026-12-08, third sighting),
+    // and a per-slot heatmap drawn from it would launder that into a
+    // picture. llmp reads the backend's state, never invents a slot's.
+  }
+  const json::Value& totals = v.at("totals");
+  if (totals.is_object()) {
+    grab_i(totals, "requests", out.requests);
+    grab_i(totals, "prompt_tokens", out.prompt_tokens);
+    grab_i(totals, "reused", out.reused);
+    grab_i(totals, "output_tokens", out.output_tokens);
+    grab_d(totals, "prompt_ms", out.prompt_ms);
+    grab_d(totals, "decode_ms", out.decode_ms);
+  }
+  const json::Value& conv = v.at("conversation_cache");
+  if (conv.is_object()) {
+    grab_i(conv, "requests_reused", out.conv_requests_reused);
+    grab_i(conv, "reused_tokens", out.conv_reused_tokens);
+    grab_i(conv, "parks", out.conv_parks);
+    grab_i(conv, "restores", out.conv_restores);
+    grab_i(conv, "evictions", out.conv_evictions);
+    grab_i(conv, "bytes", out.conv_bytes);
+    grab_i(conv, "budget_mib", out.conv_budget_mib);
+  }
+  // requests[] / history / hardware / live.slots[] / phase / per-request
+  // live fields: never even copied, which is the whole point of parsing
+  // instead of proxying — 73% of the body churns per poll, so the wire pays
+  // but nothing above this function does.
+  if (!out.present()) err = "metrics carried no known fields";
+  return MetricsRead::Ok;
+}
 
 }  // namespace llmp::llamacpp

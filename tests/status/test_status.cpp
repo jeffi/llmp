@@ -643,6 +643,30 @@ TEST(test_render_stats) {
         0, "processing", 4096, 512, 900, 128, true, false});
     j.slots_detail.push_back(
         StatusModel::SlotSnap{1, "idle", 4096, 0, -1, 0, false, false});
+    // Identity read on ONE backend (v0.4): the golden pins the props object
+    // shape; the other backend stays "pending" with no object, pinning the
+    // vocabulary that explains an absent fingerprint.
+    j.props_state = "ok";
+    j.props_age_s = 1.5;
+    j.props.build_info = "Strata 0.1.69";
+    j.props.model_alias = "qwen3";
+    j.props.total_slots = 4;
+    j.props.n_ctx = 262144;
+    j.props.vision = true;
+    // Scoreboard read on the SAME backend (v0.4), and nothing on the other:
+    // the golden then pins the metrics object's field list and order, the -1
+    // "not said" sentinels INSIDE a present read (an idle box says tok_s and
+    // nothing else — the gaps must render, not vanish), and the "off" word
+    // with no object beside it.
+    j.metrics_state = "ok";
+    j.metrics_age_s = 3.0;
+    j.metrics.live_state = "generating";
+    j.metrics.live_queued = 0;
+    j.metrics.live_running = 1;
+    j.metrics.live_tok_s = 38.9;
+    j.metrics.requests = 3127;
+    j.metrics.reused = 385970102;
+    j.metrics.conv_parks = 446;
     s.backends.push_back(j);
     StatusModel::BackendSnap t{};
     t.name = "taddy-2";
@@ -676,8 +700,10 @@ TEST(test_render_stats) {
   req.meta.started = util::TimePoint{Duration{234567}};  // uptime 1000s
   req.meta.ui = true;
   req.meta.ui_slots = false;
+  req.meta.ui_backend_metrics = true;  // a flag-on build showing a read
   req.meta.ui_interval_s = 1.0;
   req.meta.ui_slots_interval_s = 2.0;
+  req.meta.ui_backend_metrics_interval_s = 10.0;
   req.events = m.events_since(0);  // the whole delivery ring, as ?since=0 asks
   const std::string body =
         norm_rates(norm_times(json::dump(render_stats(snap, req))));
@@ -685,7 +711,8 @@ TEST(test_render_stats) {
       "{\"schema\":1,\"t\":TIME,\"wall_t\":1700000000.25,\"meta\":{\"version\":\"9.9.9\","
       "\"build\":\"Debug\",\"listen\":\"127.0.0.1:8108\",\"tune\":\"observe\","
       "\"uptime_s\":1000,\"ui\":true,\"ui_slots\":false,\"ui_interval_s\":1,"
-      "\"ui_slots_interval_s\":2,\"cost\":{\"usd_per_m_prompt\":1.5,"
+      "\"ui_slots_interval_s\":2,\"ui_backend_metrics\":true,"
+      "\"ui_backend_metrics_interval_s\":10,\"cost\":{\"usd_per_m_prompt\":1.5,"
       "\"usd_per_m_completion\":5,\"usd_per_m_cache_read\":0.15,"
       "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, "
       "$0.15/M cache read, $5.00/M completion)\"}},"
@@ -698,7 +725,15 @@ TEST(test_render_stats) {
       "\"slots_detail\":[{\"id\":0,\"state\":\"processing\",\"n_ctx\":4096,\"n_prompt\":512,"
       "\"n_cache\":900,\"n_predict\":128,\"cache_prompt\":true},{\"id\":1,"
       "\"state\":\"idle\",\"n_ctx\":4096,\"n_prompt\":0,\"n_cache\":-1,\"n_predict\":0,"
-      "\"cache_prompt\":false}],\"totals\":{\"requests\":1,\"requests_timed\":0,"
+      "\"cache_prompt\":false}],\"props_state\":\"ok\",\"props_age_s\":1.5,\"props_note\":\"\","
+      "\"props\":{\"build_info\":\"Strata 0.1.69\",\"model_alias\":\"qwen3\",\"total_slots\":4,"
+      "\"n_ctx\":262144,\"vision\":true,\"sleeping\":false},\"metrics_state\":\"ok\",\"metrics_age_s\":3,"
+      "\"metrics_note\":\"\",\"metrics\":{\"live_state\":\"generating\",\"live_queued\":0,"
+      "\"live_running\":1,\"live_waiting\":-1,\"live_admitting\":-1,\"live_outside_slots\":-1,"
+      "\"live_tok_s\":38.9,\"requests\":3127,\"prompt_tokens\":-1,\"reused\":385970102,"
+      "\"output_tokens\":-1,\"prompt_ms\":-1,\"decode_ms\":-1,\"conv_requests_reused\":-1,"
+      "\"conv_reused_tokens\":-1,\"conv_parks\":446,\"conv_restores\":-1,\"conv_evictions\":-1,"
+      "\"conv_bytes\":-1,\"conv_budget_mib\":-1},\"totals\":{\"requests\":1,\"requests_timed\":0,"
       "\"tokens_in\":0,\"tokens_out\":80,\"tokens_cached\":0,\"cache_hit\":-1,"
       "\"head_avg_s\":0.5,\"usd_priced\":0.0004,\"peak_active\":1}},{\"name\":\"taddy-2\","
       "\"url\":\"http://127.0.0.1:18002\",\"slots\":1,\"active\":0,\"queued\":0,"
@@ -706,7 +741,9 @@ TEST(test_render_stats) {
       "\"down_since\":TIME,\"tps_now\":0,\"tok_per_s_ewma\":0,\"tps_smooth\":RATE,\"tps_15s\":RATE,"
       "\"tps_1m\":RATE,\"tps_5m\":RATE,\"tps_15m\":RATE,\"tps_peak\":RATE,"
       "\"erase_count\":0,\"oldest_lease_age_s\":0,\"slots_state\":\"off\","
-      "\"slots_age_s\":-1,\"slots_note\":\"\",\"totals\":{\"requests\":0,"
+      "\"slots_age_s\":-1,\"slots_note\":\"\",\"props_state\":\"pending\",\"props_age_s\":-1,"
+      "\"props_note\":\"\",\"metrics_state\":\"off\",\"metrics_age_s\":-1,\"metrics_note\":\"\","
+      "\"totals\":{\"requests\":0,"
       "\"requests_timed\":0,\"tokens_in\":0,\"tokens_out\":0,\"tokens_cached\":0,"
       "\"cache_hit\":-1,\"head_avg_s\":-1,\"usd_priced\":0,\"peak_active\":0}}],"
       "\"bindings\":1,\"queue_depth\":3,\"requests_in_flight\":1,\"clients_active\":4,"
@@ -750,7 +787,8 @@ TEST(test_render_stats) {
     CHECK_EQ(empty,
              std::string("{\"schema\":1,\"t\":0,\"wall_t\":0,\"meta\":{\"version\":\"\",\"build\":\"\",\"listen\":\"\","
                          "\"tune\":\"\",\"uptime_s\":0,\"ui\":false,\"ui_slots\":false,\"ui_interval_s\":0,"
-                         "\"ui_slots_interval_s\":0,\"cost\":{\"usd_per_m_prompt\":1.5,"
+                         "\"ui_slots_interval_s\":0,\"ui_backend_metrics\":false,"
+                         "\"ui_backend_metrics_interval_s\":0,\"cost\":{\"usd_per_m_prompt\":1.5,"
                          "\"usd_per_m_completion\":5,\"usd_per_m_cache_read\":0.15,"
                          "\"basis\":\"mid-tier hosted API, Dec 2026 ($1.50/M prompt, "
                          "$0.15/M cache read, $5.00/M completion)\"}},"

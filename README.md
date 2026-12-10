@@ -86,14 +86,26 @@ alive. Remote? The same ssh tunnel that carries the API carries the page:
 ssh -L 8108:localhost:8108 host   # then browse http://127.0.0.1:8108/ui
 ```
 
-What it shows: per-backend slot bars (one cell per KV slot, htop-style) with an
-activity sparkline, and below them the **KV strip** — one column per slot filled
-by how much context that slot is actually holding, because "3/8 busy" hides the
-thing that matters: a slot can be idle while carrying someone's 6 000-token
-session, which is why their next request is fast and why you should not restart
-that backend. It is polled from llama-server's `/slots` (`--ui-slots`, on by
-default) and says how old the read is, and when there is nothing to show it says
-why (`--no-ui-slots`, or a llama-server with no slot endpoint). The polling feeds
+What it shows: per-backend slot bars (one cell per KV slot, htop-style) and the
+**KV line** — how much context the backend is actually *holding*
+(`cache 233k tok resident · 3 of 4 slots warm · 22% of 1.05M`), because "3/8
+busy" hides the thing that matters: a backend full of idle warm sessions is why
+the next request is fast and why you should not restart it. The numbers come from
+llama-server's `/slots` (`--ui-slots`, on by default), dated and explained when
+they are not fresh. Read the line as *holding*, never as *doing*: on the Strata
+builds `/slots` is a wrapper-side **event view** — its counts move at
+admission, park and erase, never mid-decode, and a request running alone never
+occupies a batch slot at all (the engine's solo path; source-read 2026-12-10) —
+so the per-slot columns that used to live there were retired: they printed
+confident `idle`s over zeros the engine had never touched. What two
+consecutive reads honestly establish prints as event counts (`2 parked`,
+`released 1 slot · 6.1k tok`; erases llmp itself ordered stay quiet). The
+box-level KV-swap news is the conversation cache's movement —
+`+2 parks +1 evicts since last read`, on the scoreboard line, amber on
+eviction, and still printed with `--no-ui-slots` because it is a `/metrics`
+quantity. Live activity is what
+llmp's leases and the **backend's scoreboard line** (`backend generating`,
+`--ui-backend-metrics`) assert. The polling feeds
 `/stats`, not just the page, so it keeps running under `--no-ui` — `--no-ui-slots`
 is the flag that stops the backend traffic. Plus: in-flight
 and fleet tok/s graphs, the requests in flight with their live token counts,
@@ -101,6 +113,24 @@ recently completed requests (ttft, duration, abort and upstream flags), the
 session→backend affinity table, and the status event log with its resume cursor.
 Keys: `p` pause, `g` graphs, `e` clear events, `1`–`4` graph window, `?` help.
 It follows the OS light/dark theme.
+
+Under each backend, two lines are the backend speaking for itself. The
+**fingerprint** line is what it says it *is* — build, model, and the slots the
+process started with — read once from `/props` at first health and again on every
+recovery, and when the slot count disagrees with the config the whole page
+counts against, both numbers sit on the line unhighlighted (`config slots=2 ·
+backend 4`) — capping concurrency below the process's slots is often a choice,
+not a mistake. The **scoreboard** line is what it
+says it is *doing*: `backend generating · 1 queued · 38.9 tok/s (backend) ·
+backend reuses 92.7% of prompt`, polled from `/metrics` at a slow cadence and
+**off until you ask** (`--ui-backend-metrics`) — the document is a vendor
+extension rather than a llama.cpp one, and every poll costs that backend a fresh
+connection and ~15 KB. What the bill buys is a fact no slot endpoint can give:
+a box whose entire slot view says `idle` while it decodes will say
+`generating` here — the page's only live-activity claim about the backend
+itself, at the granularity where these engines actually report it. The reuse ratio is the
+backend's own since-start KV reuse, printed beside (never merged with) llmp's
+per-request `cache` figure, because they measure different things.
 
 It reads the same two endpoints you can read by hand — push over SSE, falling
 back to polling `/stats` if the stream is unavailable (`--no-ui`, or a proxy in
@@ -126,7 +156,7 @@ there is no inline script anywhere and nothing cross-origin to fetch.
 
 ## CLI reference
 
-Generated verbatim from `llmp --help` (output as of v0.3; regenerate with
+Generated verbatim from `llmp --help` (output as of v0.4; regenerate with
 `llmp --help` and paste — this block is documentation, not a duplicate of argparse).
 
 ```
@@ -240,6 +270,19 @@ Dashboard (browser status page + JSON/SSE stats):
   --ui-slots-interval SEC         default 2 (own cadence on the health-poller
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)
+  --ui-backend-metrics            poll the backend's vendor /metrics for the
+                                  scoreboard line (OFF by default): the
+                                  document is NOT llama.cpp-standard (stock
+                                  builds 404 or answer Prometheus text — both
+                                  are noted once, ever), and each poll costs
+                                  one fresh connection and ~15 KB to the
+                                  backend. What it buys is what no llama.cpp
+                                  endpoint says: liveness at backend
+                                  granularity, the backend's own queue depth,
+                                  and its KV-reuse ratio
+  --no-ui-backend-metrics         the default, stated explicitly
+  --ui-backend-metrics-interval S default 10 (same poller thread and rules as
+                                  --ui-slots; a slower cadence is the point)
   -h, --help                      show this help
   -V, --version                   show version
 ```
@@ -284,9 +327,10 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.3.0", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.4.0", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
+    "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,
     "cost": { "usd_per_m_prompt": 1.5, "usd_per_m_completion": 5.0,
       "usd_per_m_cache_read": 0.15,
       "basis": "mid-tier hosted API, Dec 2026 ($1.50/M prompt, $0.15/M cache read, $5.00/M completion)" }
@@ -306,6 +350,17 @@ conversation, one taddy serving, one idle:
         { "id": 1, "state": "idle", "n_ctx": 8192, "n_prompt": 0,
           "n_cache": 6104, "n_predict": 0, "cache_prompt": true }
       ],
+      "props_state": "ok", "props_age_s": 1240.6, "props_note": "",
+      "props": { "build_info": "Strata 0.1.69", "model_alias": "qwen3-4b",
+        "total_slots": 4, "n_ctx": 262144, "vision": true, "sleeping": false },
+      "metrics_state": "ok", "metrics_age_s": 3.4, "metrics_note": "",
+      "metrics": { "live_state": "generating", "live_queued": 0, "live_running": 1,
+        "live_waiting": 0, "live_admitting": 0, "live_outside_slots": 1,
+        "live_tok_s": 38.9, "requests": 3127, "prompt_tokens": 416191488,
+        "reused": 385970102, "output_tokens": 2953053, "prompt_ms": 7638562.5,
+        "decode_ms": 78594707.7, "conv_requests_reused": 485,
+        "conv_reused_tokens": 385970102, "conv_parks": 446, "conv_restores": 86,
+        "conv_evictions": 207, "conv_bytes": 4141546640, "conv_budget_mib": 8192 },
       "totals": { "requests": 431, "requests_timed": 429, "tokens_in": 1180400,
         "tokens_out": 96120, "tokens_cached": 1092300, "cache_hit": 0.9254,
         "head_avg_s": 0.34, "usd_priced": 0.7766, "peak_active": 2 }
@@ -317,6 +372,8 @@ conversation, one taddy serving, one idle:
       "tps_now": 0, "tok_per_s_ewma": 17.9,
       "tps_smooth": 0, "tps_15s": 0, "tps_1m": 0, "tps_5m": 0, "tps_15m": 0, "tps_peak": 26,
       "erase_count": 0, "oldest_lease_age_s": 0,
+      "metrics_state": "unsupported", "metrics_age_s": -1,
+      "metrics_note": "metrics endpoint answers Prometheus text, not JSON",
       "totals": { "requests": 512, "requests_timed": 512, "tokens_in": 2019400,
         "tokens_out": 210380, "tokens_cached": 1888100, "cache_hit": 0.935,
         "head_avg_s": 0.29, "usd_priced": 1.5321, "peak_active": 1 }
@@ -368,13 +425,14 @@ because someone set the system time. `wall_t` says what `t` was in Unix epoch
 seconds, which is what lets a reader that is not this process (a browser) render
 "4 minutes ago" and keep aging rows between documents.
 
-**The v0.3 envelope** (additive — the fields above keep their positions):
+**Additive fields (v0.3 and v0.4)** — the fields above keep their names and
+positions, which is why `schema` stays at `1`:
 
 | field | meaning |
 |---|---|
 | `schema` | document version, `1`. Additive fields never bump it; a bump means a reader must change. |
 | `t` / `wall_t` | the instant this document was built, in the two units above. |
-| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s}` — what is running, and how often the volatile parts refresh (the stream's tick and the KV poll's cadence are separate numbers because they are separate flags) |
+| `meta` | `{version, build, listen, tune, uptime_s, ui, ui_slots, ui_interval_s, ui_slots_interval_s, ui_backend_metrics, ui_backend_metrics_interval_s}` — what is running, and how often the volatile parts refresh (the stream's tick, the KV poll's cadence and the scoreboard's are separate numbers because they are separate flags), and whether the scoreboard was ever asked for |
 | `live` | requests in flight right now: `{session, backend, kind, stream, t_start, t_last, tokens, est_tps, req_bytes}` (`t_last` is the most recent progress event, so a stalled stream is visible as age-without-tokens). |
 | `events` | the catch-up ring (`{seq, t, ev, …}`, oldest first) — present only when asked: `?since=<seq>`, or the stream's snapshot frame. `seq` restarts at 1 when the process does, so a cursor from a previous run is treated as no cursor at all rather than freezing a reader that waits for events it already has. |
 | `fleet` | the fleet's own load windows and since-start ledger: `{tps_now, tps_smooth, tps_1m, tps_5m, tps_15m, tps_peak, totals}` (below). Ships on `tick` frames too, so a streaming reader gets a smoothed rate without a second request. |
@@ -416,6 +474,14 @@ cost them the data they came for:
 | `slots_age_s` | age of the last good `/slots` read; `-1` when there is none to date. A polled value is only true of its own instant, so the age ships with it | `0.4` |
 | `slots_note` | the failure or reason, verbatim (`"slots endpoint disabled (HTTP 501)"`); empty when `ok` | `""` |
 | `slots_detail` | the polled rows: `{id, state, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`; `n_cache == -1` (or `n_prompt == -1`) means the backend did not report it (not "empty") | see above |
+| `props_state` | why the backend fingerprint shows what it shows: `ok`, `pending` (not read yet, or deferred while down), `unavailable` (read failed — the fingerprint may be a memory, see `props_age_s`), `unsupported` (this server has no `/props` — stock llama.cpp 404s it; asked once, ever). No `off`: identity is fetched unconditionally, one read per backend per healthy epoch | `"ok"` |
+| `props_age_s` | age of the last identity read; `-1` when there is none to date. It GROWS on a healthy backend on purpose — props are fetched at first health and again per down→up (a restart can change every field; uptime changes none), not on an interval — so the age answers "when did we ask this backend who it is" | `1240.6` |
+| `props_note` | the failure or reason, verbatim (`"props endpoint absent (HTTP 404)"`); empty when `ok` | `""` |
+| `props` | what the backend says it IS, from `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`; present only when the read said at least one fact; `-1` on the numbers means *not reported*, never 0. `total_slots` — slots the PROCESS started with — is why the read exists: every busy-bar denominator follows the CONFIG `slots=N`, and when the two disagree the dashboard prints both numbers **unhighlighted** (the drift is often a deliberate concurrency cap — poor compute scaling makes the extra concurrency worthless while the extra slots keep cache warm) and the console emits `slot_count_mismatch` once. The parse is tolerant of the non-standard shapes in the wild, and a backend's `chat_template` (~94% of its body) is dropped at the parse boundary — it appears nowhere in llmp | see above |
+| `metrics_state` | why the scoreboard shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (no `/metrics` route, or one that answers Prometheus text instead of JSON — stock llama.cpp either way; asked once, ever), **`off`** — the default, because this poll is opt-in (`--ui-backend-metrics`); `--no-ui` does not change it either way | `"ok"` |
+| `metrics_age_s` | age of the last read that produced (or carried) scoreboard numbers; `-1` when there is none. Unlike `props_age_s` this is a real poll age — these values move — so `meta.ui_backend_metrics_interval_s` ships beside it to say whether "read 26 s ago" is the cadence or a stalled poller | `3.4` |
+| `metrics_note` | the failure or reason, verbatim (`"metrics endpoint answers Prometheus text, not JSON"`, `"HTTP 500"`, `"ConnectTimeout"`); empty when `ok` | `""` |
+| `metrics` | the backend's own scoreboard, from `GET /metrics`: `live_*` (its instantaneous state — `live_state` is the box's word about itself at BACKEND granularity, measured to say `generating` while every `/slots` word on the same box says `idle`) and its since-start counters (`requests`, `prompt_tokens`, `reused`, `output_tokens`, `prompt_ms`, `decode_ms`) plus its conversation cache (`conv_*`). Present only when a read produced at least one fact; `-1`/`""` mean *not said* (an idle backend answers `tok_s: null` — a rendered `0.0` would be a measurement it never made). **`reused` is the BACKEND's KV reuse** over everything it has served, which is a different quantity from `totals.cache_hit` (llmp's per-request view of what the upstream reported reusing): both ship, neither is averaged into the other | see above |
 
 **Totals** (root):
 

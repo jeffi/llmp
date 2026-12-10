@@ -140,6 +140,19 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
 .backend-metrics b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
 .backend-err { color: var(--err); }
 
+/* The identity line (/props, v0.4): the backend's own words about what it IS, so
+   it is quieter than the live metrics — those move every second, this moved at
+   last restart. Amber is reserved for the two states that need an operator:
+   the config/process slot-count disagreement and the failed identity read. */
+.props { color: var(--fg-faint); font-size: 11px; }
+.props .props-warn { color: var(--warn); }
+
+/* The scoreboard line (/metrics, v0.4, --ui-backend-metrics): same quiet tier
+   as the identity line, a shade up because unlike identity it moves — and it
+   is absent entirely unless the operator asked for the poll, which is the
+   difference between "off" and "nothing to say". */
+.props.says { color: var(--fg-dim); }
+
 /* One backend's since-start ledger: counts, not rates, so it is quieter than the
    metrics above it — those change every second, this only changes when a request
    finishes. */
@@ -147,77 +160,30 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
   font-size: 11px; margin-top: 4px; }
 .ledger b { color: var(--fg-dim); font-weight: 500; font-variant-numeric: tabular-nums; }
 
-.backend-body { display: flex; gap: 14px; align-items: flex-end; margin-top: 6px; }
-.slots { display: flex; gap: 2px; flex: 0 1 auto; }
+/* The slot bar and nothing else beside it. A per-backend sparkline used to
+   fill the remaining width here, and a second one opened the KV line: both
+   plotted an instantaneous number against time, so on an idle fleet they were
+   flat lines that still SCROLLED — motion the eye reads as traffic. Anything
+   with a y-axis worth reading has units on it, which is the load panel. */
+.backend-body { margin-top: 6px; }
+.slots { display: flex; gap: 2px; }
 .slot {
   width: 9px; height: 20px; border-radius: 1px;
   background: var(--idle);
 }
 .slot.busy { background: var(--busy); }
 .slot.down { background: color-mix(in srgb, var(--err) 55%, var(--bg-raise)); }
-.spark { flex: 1 1 160px; height: 26px; min-width: 80px; display: block; }
 
-/* ------------------------------------------------------- KV slot detail -- */
-/* One column per KV slot, filled by how much context it HOLDS. A slot can be
-   idle and still carry a full session's cache, which is the whole reason this
-   strip exists next to the busy/idle bar above it. Columns are capped rather
-   than stretched: with -np 2 four cells should not span the page, and with
-   -np 32 they still read. */
-.kvbox { margin-top: 8px; }
-.kv-strip { display: flex; gap: 5px; align-items: flex-start; flex-wrap: wrap; }
-/* .kvslot, not .kv: the meta grid below already owns `.kv` (a dl of dt/dd), and
-   at equal specificity its `display: grid` was winning on the slot columns too,
-   so the strip's own box rules never applied. */
-.kvslot { flex: 0 1 74px; min-width: 44px; max-width: 96px; }
-.kv-head {
-  display: flex; gap: 4px; align-items: baseline;
-  font-size: 9px; line-height: 1.2; color: var(--fg-faint);
-  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden;
-}
-.kv-id { color: var(--fg-dim); }
-.kv-state.busy { color: var(--busy); }
-.kv-state.idle { color: var(--fg-faint); }
-.kv-state.paused, .kv-state.unknown { color: var(--warn); }
-.kv-bar {
-  position: relative; height: 18px; margin-top: 1px;
-  border-radius: 1px; overflow: hidden;
-  background: var(--bg-raise); border: 1px solid var(--grid);
-}
-.kv-ctx { position: absolute; inset: 0; background: color-mix(in srgb, var(--idle) 30%, transparent); }
-.kv-cache, .kv-prompt {
-  position: absolute; left: 0; top: 0; bottom: 0; min-width: 3px;
-}
-.kv-cache { background: var(--idle); }
-/* A bar from n_prompt_tokens, not n_cache: same shape, honest colour. It is the
-   only occupancy a pre-cache-counter backend can report, and it must not be
-   readable as a cache hit ratio. */
-.kv-prompt {
-  background: repeating-linear-gradient(135deg,
-    color-mix(in srgb, var(--idle) 85%, transparent) 0 3px,
-    color-mix(in srgb, var(--idle) 45%, transparent) 3px 6px);
-}
-/* A warm slot is the thing worth seeing, so a nonzero cache is never drawn as
-   an invisible sliver. */
-.kvslot.busy .kv-cache { background: var(--busy); }
-.kvslot.paused .kv-cache { background: color-mix(in srgb, var(--warn) 70%, var(--bg-raise)); }
-.kv-unknown {
-  position: absolute; inset: 0;
-  background: repeating-linear-gradient(135deg, var(--grid) 0 2px, transparent 2px 5px);
-}
-.kv-num {
-  font-size: 9px; line-height: 1.2; color: var(--fg-dim); text-align: right;
-  font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.kv-of { color: var(--fg-faint); }
-.kv-foot { display: flex; gap: 14px; flex-wrap: wrap; color: var(--fg-dim); margin-top: 5px; }
-.kv-foot b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
-/* A KV age is only worth printing when the polling cadence cannot explain it, and
-   it is a warning when it appears: the strip above it is a memory of the last good
-   read, usually because this backend stopped being polled (down, or its /slots
-   failing). Colour plus the words, never colour alone. */
-.kv-foot .stale b { color: var(--warn); }
-.kv-none { font-size: 11px; color: var(--fg-faint); }
-.kv-none.unavailable { color: var(--warn); }
+/* ------------------------------------------------------- the KV line ------ */
+/* What the slot poll says about the BACKEND, in one line of words. Same quiet
+   tier as the fingerprint and the scoreboard, so the three polled lines of a
+   backend card scan alike. Amber spans inside it (released, evicts, stale)
+   carry their own words; colour is never the message. The per-slot columns
+   that preceded this line were retired once its endpoint was source-read on
+   the live fleet (2026-12-10). The gap is small because the text
+   carries its own ` · ` separators — flex spacing between text runs is the
+   only way this line could look loose. */
+.kvline { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
 
 /* --------------------------------------------------------------- graphs -- */
 .graph-pair { display: grid; grid-template-columns: 1fr; gap: 8px; }

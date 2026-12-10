@@ -9,6 +9,10 @@
 // poller is mid-write on another thread. TSan sees the data side; the row-count
 // assertions see the torn-read side, which a lock can also get wrong (e.g. a
 // swap-then-clear written under one lock and read under another).
+//
+// The v0.4 scoreboard cache (L12) is the same exchange with a WIDER payload —
+// 21 numbers and a string behind one copy-out — so it gets its own case below
+// rather than riding on this file's name.
 #include <llmp/test/test.hpp>
 
 #include <atomic>
@@ -24,6 +28,7 @@ namespace {
 using namespace lltest;
 using llmp::llamacpp::Adapter;
 using llmp::llamacpp::HealthPoller;
+using llmp::llamacpp::MetricsCache;
 using llmp::llamacpp::SlotInfo;
 using llmp::llamacpp::SlotsCache;
 
@@ -175,6 +180,77 @@ TEST(test_latch_two_writer_threads) {
     (void)a->erase_idle_slots(err, t_at(2000LL * i));
   }
   CHECK_EQ(srv.count("GET /slots"), during);
+}
+
+// ------------------------------------------- test_metrics_reader_vs_writer --
+//
+// L12 is L10's shape with a wider payload: the /stats gauge pull copies out 21
+// numbers and a string while the poller writes the same key every
+// --ui-backend-metrics-interval. The payload is built so every response is
+// INTERNALLY COHERENT (prompt_tokens is exactly 10x requests, reused 9x, and an
+// idle answer carries no tok_s at all — the vendor's own null), so a reader
+// that ever saw two writes interleaved would catch it as an arithmetic
+// mismatch, not as a shrug. TSan gates the memory side; these assertions gate
+// the "a copy-out is one instant" side.
+TEST(test_metrics_reader_vs_writer) {
+  CannedServer srv([&](const std::string&, const std::string& path) -> CannedServer::Resp {
+    static std::atomic<int> k{0};
+    if (path == "/health") return {200, "{\"status\":\"ok\"}"};
+    if (path == "/v1/models") return {200, "{\"data\":[]}"};
+    if (path == "/metrics") {
+      const int n = k.fetch_add(1) + 1;
+      const bool gen = n % 2 == 0;  // half the answers are the idle shape
+      return {200,
+              "{\"live\":{\"state\":\"" + std::string(gen ? "generating" : "idle") +
+              "\",\"queued\":" + std::to_string(n) + ",\"running\":1,"
+              "\"tok_s\":" + (gen ? std::string("40.0") : std::string("null")) +
+              "},\"totals\":{\"requests\":" + std::to_string(n) +
+              ",\"prompt_tokens\":" + std::to_string(10 * n) +
+              ",\"reused\":" + std::to_string(9 * n) + "}}"};
+    }
+    return {404, "{}"};
+  });
+  REQUIRE(srv.started());
+
+  PollerEnv env({srv.port()});
+  env.opts.health_interval = std::chrono::seconds(10);  // one probe; then healthy
+  env.opts.ui_backend_metrics = true;
+  env.opts.ui_backend_metrics_interval = std::chrono::milliseconds(1);
+  MetricsCache cache;
+  env.poller = std::make_unique<HealthPoller>(env.ptrs, *env.router, env.models, env.opts);
+  env.poller->set_metrics_cache(&cache);
+
+  std::atomic<bool> done{false};
+  std::atomic<int> ok_reads{0}, torn_reads{0};
+  std::thread reader([&] {
+    while (!done.load()) {
+      const MetricsCache::Entry e = cache.get("b1");
+      if (e.state != MetricsCache::State::Ok) continue;
+      // Every completed read is ONE instant of the vendor's document.
+      if (e.metrics.prompt_tokens != 10 * e.metrics.requests ||
+          e.metrics.reused != 9 * e.metrics.requests ||
+          (e.metrics.live_state == "idle" && e.metrics.live_tok_s >= 0) ||
+          (e.metrics.live_state == "generating" && e.metrics.live_tok_s < 0) ||
+          e.at == util::TimePoint{}) {
+        ++torn_reads;
+      } else {
+        ++ok_reads;
+      }
+    }
+  });
+
+  const TimePoint start = t_at(1);  // nonzero: `at` stays meaningful
+  for (int i = 0; i < 600; ++i) {
+    env.poller->tick(start + std::chrono::milliseconds(i));
+    cache.put("other", MetricsCache::Entry{});  // the MAP races, not one entry
+    (void)cache.get("missing");
+  }
+  done.store(true);
+  reader.join();
+
+  CHECK_EQ(torn_reads.load(), 0);
+  CHECK_TRUE(ok_reads.load() > 0);
+  CHECK(cache.get("b1").state == MetricsCache::State::Ok);
 }
 
 TEST_MAIN()

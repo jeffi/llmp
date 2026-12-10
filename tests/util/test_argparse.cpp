@@ -208,6 +208,8 @@ TEST(full_example_invocation_every_flag) {
       "--ui-stream-max-age", "10m",
       "--ui-slots",
       "--ui-slots-interval", "3",
+      "--ui-backend-metrics",
+      "--ui-backend-metrics-interval", "12",
   });
   const util::Options* o = opts_of(r);
   REQUIRE(o != nullptr);
@@ -268,6 +270,8 @@ TEST(full_example_invocation_every_flag) {
   CHECK_EQ(o->ui_stream_max_age, std::chrono::minutes(10));
   CHECK_TRUE(o->ui_slots);
   CHECK_EQ(o->ui_slots_interval, std::chrono::seconds(3));
+  CHECK_TRUE(o->ui_backend_metrics);
+  CHECK_EQ(o->ui_backend_metrics_interval, std::chrono::seconds(12));
   CHECK(util::validate(*o).empty());  // the whole invocation is a valid config
 }
 
@@ -283,6 +287,9 @@ TEST(dashboard_defaults_are_on_with_a_to_be_minted_token) {
   CHECK_EQ(o->ui_stream_max_age, std::chrono::seconds(3600));
   CHECK_TRUE(o->ui_slots);
   CHECK_EQ(o->ui_slots_interval, std::chrono::seconds(2));
+  CHECK_FALSE(o->ui_backend_metrics);  // the /metrics poll is opt-in: the
+                                       // fleet pays per poll and per byte
+  CHECK_EQ(o->ui_backend_metrics_interval, std::chrono::seconds(10));
   CHECK(util::validate(*o).empty());
 }
 
@@ -341,6 +348,17 @@ TEST(dashboard_value_rules_are_rejected_where_they_are_useless) {
   auto zero_slots = run({"--backend", "b=http://h:1", "--ui-slots-interval", "0"});
   REQUIRE(opts_of(zero_slots) != nullptr);
   CHECK_FALSE(util::validate(*opts_of(zero_slots)).empty());
+  // The /metrics tier has a FLOOR, not just a > 0 check: the fleet's cost
+  // model (one stdlib connection and ~15 KB per backend per poll) is why
+  // "never at the 1-2 s tier" is a decision, and decisions bind in validate.
+  for (const char* bad : {"0", "4", "inf"}) {
+    auto r = run({"--backend", "b=http://h:1", "--ui-backend-metrics-interval", bad});
+    REQUIRE(opts_of(r) != nullptr);
+    CHECK_FALSE(util::validate(*opts_of(r)).empty());
+  }
+  auto ok_metrics = run({"--backend", "b=http://h:1", "--ui-backend-metrics-interval", "5"});
+  REQUIRE(opts_of(ok_metrics) != nullptr);
+  CHECK(util::validate(*opts_of(ok_metrics)).empty());  // the floor is inclusive
   // inf IS meaningful for the age cap (never close on age).
   auto inf_age = run({"--backend", "b=http://h:1", "--ui-stream-max-age", "inf"});
   REQUIRE(opts_of(inf_age) != nullptr);

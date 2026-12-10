@@ -77,6 +77,35 @@ const char* status_slots_state(llamacpp::SlotsCache::State st) {
   return "pending";  // unreachable: every enumerator above is listed
 }
 
+// The /stats `props_state` vocabulary (llmp-spec §5.3, v0.4). Same ladder as
+// slots_state minus "off": /props is fetched unconditionally (one static read
+// per healthy epoch), so there is no flag that could be off.
+const char* status_props_state(llamacpp::PropsCache::State st) {
+  using S = llamacpp::PropsCache::State;
+  switch (st) {
+    case S::Ok: return "ok";
+    case S::Unsupported: return "unsupported";
+    case S::Unavailable: return "unavailable";
+    case S::Pending: return "pending";
+  }
+  return "pending";  // unreachable: every enumerator above is listed
+}
+
+// The /stats `metrics_state` vocabulary (llmp-spec §5.3, v0.4). The full
+// slots ladder: this read has a flag, so "off" is a renderable answer — the
+// gauge pull only reaches this for flag-on builds.
+const char* status_metrics_state(llamacpp::MetricsCache::State st) {
+  using S = llamacpp::MetricsCache::State;
+  switch (st) {
+    case S::Ok: return "ok";
+    case S::Off: return "off";
+    case S::Unsupported: return "unsupported";
+    case S::Unavailable: return "unavailable";
+    case S::Pending: return "pending";
+  }
+  return "pending";  // unreachable: every enumerator above is listed
+}
+
 std::string dur_str(util::Duration d) {
   if (util::is_indefinite(d)) return "inf";
   const double secs = static_cast<double>(d.count()) / 1000.0;
@@ -729,8 +758,20 @@ int main(int argc, char** argv) {
   // pull below is its reader; the health-poller thread is its only writer and
   // set_slots_cache() hands it out where the poller is built.
   llamacpp::SlotsCache slots_cache;
+  // The backend identity cache (v0.4, /props). Same reader/writer split as the
+  // KV cache — gauge pull reads, poller thread writes — but unconditional:
+  // one static fetch per backend per healthy epoch is cheap enough that no
+  // flag is needed, and the console alert it can raise (slot_count_mismatch)
+  // is worth having on a headless llmp too.
+  llamacpp::PropsCache props_cache;
+  // The backend scoreboard cache (v0.4, --ui-backend-metrics DEFAULT OFF).
+  // Wired unconditionally like the KV cache — the POLLER gates on the flag;
+  // the gauge pull below does too, because with the flag off the honest
+  // render is the "off" default and not a cache lookup.
+  llamacpp::MetricsCache metrics_cache;
   model.set_pull_gauges([&router, &affinity, &adapters_by_name, &server_gauge,
-                         &slots_cache, &opts](status::StatusModel::Snapshot& s) {
+                         &slots_cache, &props_cache, &metrics_cache, &opts](
+                            status::StatusModel::Snapshot& s) {
     const util::TimePoint now = util::now();
     for (const auto& b : router.snapshot(now)) {
       status::StatusModel::BackendSnap* row = nullptr;
@@ -777,6 +818,70 @@ int main(int argc, char** argv) {
               sl.id, sl.state, sl.n_ctx, sl.n_prompt, sl.n_cache, sl.n_predict,
               sl.cache_prompt, sl.prefill_only});
         }
+      }
+    }
+    // §5.3 backend identity (v0.4) for EVERY row, filled from the cache the
+    // poller writes once per healthy epoch. Unconditional (no flag gates it):
+    // the leaf mutex is held only for the copy, so this costs two map lookups
+    // per row per pull and never waits on I/O. The age gets dated under the
+    // same rule as the KV rows: only a read that produced (or carried) facts
+    // has an age worth printing — the date of a 404 would read like a panel
+    // that has gone quiet.
+    for (auto& row : s.backends) {
+      const llamacpp::PropsCache::Entry p = props_cache.get(row.name);
+      row.props_state = status_props_state(p.state);
+      row.props_note = p.note;
+      const bool datable =
+          p.at != util::TimePoint{} &&
+          (p.state == llamacpp::PropsCache::State::Ok ||
+           p.state == llamacpp::PropsCache::State::Unavailable);
+      row.props_age_s =
+          datable ? std::chrono::duration<double>(now - p.at).count() : -1.0;
+      row.props.build_info = p.props.build_info;
+      row.props.model_alias = p.props.model_alias;
+      row.props.total_slots = p.props.total_slots;
+      row.props.n_ctx = p.props.n_ctx;
+      row.props.vision = p.props.vision;
+      row.props.sleeping = p.props.sleeping;
+    }
+    // §5.3 backend scoreboard (v0.4) — flag-gated, like the KV rows: with
+    // --no-ui-backend-metrics (the default) every row keeps its honest
+    // "off"/-1 defaults and no cache is consulted. With the flag on, the
+    // same leaf-mutex copy-out as props: two map lookups per row per pull,
+    // never waiting on I/O.
+    if (opts.ui_backend_metrics) {
+      for (auto& row : s.backends) {
+        const llamacpp::MetricsCache::Entry e = metrics_cache.get(row.name);
+        row.metrics_state = status_metrics_state(e.state);
+        row.metrics_note = e.note;
+        // Dated only for reads that produced or carried facts: the age of a
+        // 404 or of "no poll yet" would read like a live panel gone quiet.
+        const bool datable =
+            e.at != util::TimePoint{} &&
+            (e.state == llamacpp::MetricsCache::State::Ok ||
+             e.state == llamacpp::MetricsCache::State::Unavailable);
+        row.metrics_age_s =
+            datable ? std::chrono::duration<double>(now - e.at).count() : -1.0;
+        row.metrics.live_state = e.metrics.live_state;
+        row.metrics.live_queued = e.metrics.live_queued;
+        row.metrics.live_running = e.metrics.live_running;
+        row.metrics.live_waiting = e.metrics.live_waiting;
+        row.metrics.live_admitting = e.metrics.live_admitting;
+        row.metrics.live_outside_slots = e.metrics.live_outside_slots;
+        row.metrics.live_tok_s = e.metrics.live_tok_s;
+        row.metrics.requests = e.metrics.requests;
+        row.metrics.prompt_tokens = e.metrics.prompt_tokens;
+        row.metrics.reused = e.metrics.reused;
+        row.metrics.output_tokens = e.metrics.output_tokens;
+        row.metrics.prompt_ms = e.metrics.prompt_ms;
+        row.metrics.decode_ms = e.metrics.decode_ms;
+        row.metrics.conv_requests_reused = e.metrics.conv_requests_reused;
+        row.metrics.conv_reused_tokens = e.metrics.conv_reused_tokens;
+        row.metrics.conv_parks = e.metrics.conv_parks;
+        row.metrics.conv_restores = e.metrics.conv_restores;
+        row.metrics.conv_evictions = e.metrics.conv_evictions;
+        row.metrics.conv_bytes = e.metrics.conv_bytes;
+        row.metrics.conv_budget_mib = e.metrics.conv_budget_mib;
       }
     }
     s.queue_depth = router.queued_total();
@@ -828,6 +933,12 @@ int main(int argc, char** argv) {
   // BEFORE the poller thread starts, so no tick can run without a place to put
   // what it reads.
   poller.set_slots_cache(&slots_cache);
+  // Identity rides the same handout (v0.4): the poller is the only writer and
+  // gets its place to put the answer before the poller thread starts.
+  poller.set_props_cache(&props_cache);
+  // The scoreboard cache too — the flag lives inside metrics_polling(), so
+  // handing it out unconditionally costs a default build nothing.
+  poller.set_metrics_cache(&metrics_cache);
 
   std::map<std::string, http::Client*> raw_clients;
   for (auto& [name, c] : clients) raw_clients[name] = c.get();
@@ -886,6 +997,14 @@ int main(int argc, char** argv) {
       util::is_indefinite(opts.ui_slots_interval)
           ? 0.0
           : static_cast<double>(opts.ui_slots_interval.count()) / 1000.0;
+  // The /metrics tier (v0.4): meta carries the flag so the page can say the
+  // scoreboard line was never asked for, and the cadence so a stale
+  // scoreboard is measured against its own interval, not a guess.
+  deps.meta.ui_backend_metrics = opts.ui_backend_metrics;
+  deps.meta.ui_backend_metrics_interval_s =
+      util::is_indefinite(opts.ui_backend_metrics_interval)
+          ? 0.0
+          : static_cast<double>(opts.ui_backend_metrics_interval.count()) / 1000.0;
   proxy::Pipeline pipeline(std::move(deps));
 
   // ---- §1.3 threads: ticker (T3), health poller (T4), views (T5) ----

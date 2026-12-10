@@ -53,7 +53,10 @@ void HealthPoller::tick(util::TimePoint now) {
     }
     // KV polling is its own concern: turning health probes off must not turn the
     // slot panel off too (trust mode is a legitimate way to run a fleet).
-    if (slots_polling()) poll_slots(now, router_.snapshot(now));
+    const auto trust_snap = router_.snapshot(now);
+    if (slots_polling()) poll_slots(now, trust_snap);
+    poll_props(now, trust_snap);
+    if (metrics_polling()) poll_metrics(now, trust_snap);
     return;
   }
 
@@ -89,6 +92,12 @@ void HealthPoller::tick(util::TimePoint now) {
       healthy_after = ok;
       st.next_due =
           now + (ok ? opts_.health_interval : opts_.offline_probe_interval);
+      // A backend that was not healthy and now is has RESTARTED as far as
+      // llmp can see — its identity may have changed with it (new build, new
+      // model, different -np). Spend the epoch's one /props fetch again. A
+      // first-ever healthy probe re-arms the same flag harmlessly (it was
+      // already open), so startup needs no special case.
+      if (!currently_healthy && ok) st.props_fetched = false;
     } else if (!currently_healthy && st.probed_once) {
       // §7.4 "while Unhealthy": a down-mark from ANY source (our probe or
       // the request path §7.3) anchors the next probe at the SLOW cadence —
@@ -149,7 +158,10 @@ void HealthPoller::tick(util::TimePoint now) {
   // health probe is wedged when none is. It reads a FRESH snapshot rather than
   // `snap`, so a backend this tick just probed up is polled now instead of one
   // cadence from now.
-  if (slots_polling()) poll_slots(now, router_.snapshot(now));
+  const auto post = router_.snapshot(now);
+  if (slots_polling()) poll_slots(now, post);
+  poll_props(now, post);
+  if (metrics_polling()) poll_metrics(now, post);
 }
 
 void HealthPoller::poll_slots(util::TimePoint now,
@@ -224,6 +236,143 @@ void HealthPoller::poll_slots(util::TimePoint now,
         break;
     }
     slots_->put(name, std::move(e));
+  }
+}
+
+void HealthPoller::poll_props(
+    util::TimePoint now,
+    const std::vector<core::Router::BackendStats>& probed) {
+  // No cache handed out: identity is not wanted (every pre-v0.4 caller, and
+  // any wiring that does not surface it). Nothing is fetched.
+  if (!props_) return;
+  for (size_t i = 0; i < adapters_.size(); ++i) {
+    Adapter* a = adapters_[i];
+    if (!a) continue;
+    PerBackend& st = state_[i];
+    if (st.props_fetched) continue;  // one fetch per healthy epoch, ever
+
+    // A down backend's /props can only fail, and it has not earned a fetch
+    // anyway — the epoch starts when it is next Healthy. DEFERRED, not
+    // consumed: props_fetched stays false so the recovery fetch still runs.
+    if (i >= probed.size() || !probed[i].healthy) continue;
+
+    // From here the fetch is due and this pass pays it — including when it
+    // fails. A backend that answers 500 to a GET is a fact about this epoch;
+    // re-fetching every tick would hammer a wedged endpoint for identity that
+    // is not there, so the retry waits for the next down→up.
+    st.props_fetched = true;
+
+    const std::string name = i < opts_.backends.size() ? opts_.backends[i].name
+                                                       : std::string();
+    Props p;
+    std::string err;
+    PropsCache::Entry e;
+    switch (a->read_props(p, err)) {
+      case Adapter::PropsRead::Ok:
+        e.state = PropsCache::State::Ok;
+        e.at = now;
+        e.props = std::move(p);
+        break;
+      case Adapter::PropsRead::Unsupported:
+        // A server with no /props is a fact about the backend, not an error:
+        // the panel says so, and the adapter has latched it so nothing asks
+        // again. No `at` — there was no read to date.
+        e.state = PropsCache::State::Unsupported;
+        e.note = err.empty() ? "backend has no /props endpoint" : err;
+        break;
+      case Adapter::PropsRead::Failed:
+        // Keep the last good read (SlotsCache's rule): the identity did not
+        // stop existing because one fetch failed, and "which build is this"
+        // is worth answering from the previous answer plus its real age.
+        e.state = PropsCache::State::Unavailable;
+        e.note = err;
+        if (const PropsCache::Entry prev = props_->get(name);
+            prev.state == PropsCache::State::Ok) {
+          e.props = prev.props;
+          e.at = prev.at;
+        }
+        break;
+    }
+
+    // The one number here that the config can get wrong quietly: a backend
+    // started with more slots than the config grants (or fewer). Every busy-
+    // bar denominator on the dashboard follows the CONFIG slots, so a
+    // disagreement is a real operator-facing surprise, not a curiosity.
+    // Emit ONCE per transition into disagreement; a corrected config or a
+    // restarted backend that agrees clears the latch silently.
+    if (e.props.total_slots >= 0 && i < opts_.backends.size()) {
+      const int configured = opts_.backends[i].slots;
+      const bool mismatch =
+          configured > 0 && e.props.total_slots != static_cast<int64_t>(configured);
+      if (mismatch && !st.slot_mismatch_latched) {
+        st.slot_mismatch_latched = true;
+        emit_alert("slot_count_mismatch",
+                   name + ": backend reports total_slots=" +
+                       std::to_string(e.props.total_slots) +
+                       " but config says slots=" + std::to_string(configured) +
+                       " (busy-bar denominators follow the config)");
+      } else if (!mismatch) {
+        st.slot_mismatch_latched = false;
+      }
+    }
+    props_->put(name, std::move(e));
+  }
+}
+
+void HealthPoller::poll_metrics(
+    util::TimePoint now,
+    const std::vector<core::Router::BackendStats>& probed) {
+  // The slots cadence, not the props one: these are instantaneous values, so
+  // freshness IS the value and --ui-backend-metrics-interval is what the
+  // bytes pay for. (Callers with the flag off or no cache handed out are
+  // gated by metrics_polling() before this is ever reached.)
+  for (size_t i = 0; i < adapters_.size(); ++i) {
+    Adapter* a = adapters_[i];
+    if (!a) continue;
+    PerBackend& st = state_[i];
+    if (st.metrics_unsupported) continue;  // "no JSON metrics here": once is enough
+    if (now < st.next_metrics_due) continue;
+
+    // Down backends are DEFERRED, not polled: a stdlib server that is down
+    // fails the connect and costs the serial probe budget for a row the panel
+    // explains away anyway. The last good read stays and ages — the truth —
+    // and polling resumes the interval after the backend is Healthy again.
+    if (i >= probed.size() || !probed[i].healthy) {
+      st.next_metrics_due = now + opts_.ui_backend_metrics_interval;
+      continue;
+    }
+    st.next_metrics_due = now + opts_.ui_backend_metrics_interval;
+
+    const std::string name = i < opts_.backends.size() ? opts_.backends[i].name
+                                                       : std::string();
+    BeMetrics m;
+    std::string err;
+    MetricsCache::Entry e;
+    e.at = now;
+    switch (a->read_metrics(m, err)) {
+      case Adapter::MetricsRead::Ok:
+        e.state = MetricsCache::State::Ok;
+        e.metrics = std::move(m);
+        break;
+      case Adapter::MetricsRead::Unsupported:
+        st.metrics_unsupported = true;
+        e.state = MetricsCache::State::Unsupported;
+        e.note = err.empty() ? "backend has no JSON /metrics endpoint" : err;
+        break;
+      case Adapter::MetricsRead::Failed:
+        // Keep the last good read with its real age (SlotsCache's rule): a
+        // scoreboard that blanks on one timeout reads like the backend
+        // restarted, which is a different and much louder event.
+        e.state = MetricsCache::State::Unavailable;
+        e.note = err;
+        if (const MetricsCache::Entry prev = metrics_->get(name);
+            prev.state == MetricsCache::State::Ok) {
+          e.metrics = prev.metrics;
+          e.at = prev.at;
+        }
+        break;
+    }
+    metrics_->put(name, std::move(e));
   }
 }
 

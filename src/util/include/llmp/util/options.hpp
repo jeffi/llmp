@@ -101,6 +101,15 @@ struct Options {                 // default-constructible; every field defaulted
                                        // 'inf' = never close on age
   bool     ui_slots = true;            // poll llama-server /slots for the KV panel
   Duration ui_slots_interval = std::chrono::seconds(2);
+  // Backend scoreboard (v0.4): poll the vendor /metrics (a NON-llama.cpp JSON
+  // document; stock builds 404 or answer Prometheus text — both latch off).
+  // Default OFF because the bill is not free: the fleet's stdlib server costs
+  // one fresh connection and ~15 ungzipped KB per backend per poll. The
+  // answer — backend-granularity liveness ("generating" while every /slots
+  // word says idle), the backend's own queue depth, and its KV-reuse ratio —
+  // is what no other endpoint can say.
+  bool     ui_backend_metrics = false;
+  Duration ui_backend_metrics_interval = std::chrono::seconds(10);
 };
 
 // Returns "" if OK: e.g. backends non-empty, unique names, ports in range,

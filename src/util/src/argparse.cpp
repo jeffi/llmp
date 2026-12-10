@@ -134,6 +134,19 @@ Dashboard (browser status page + JSON/SSE stats):
   --ui-slots-interval SEC         default 2 (own cadence on the health-poller
                                   thread, healthy backends only, each read
                                   bounded by --probe-timeout)
+  --ui-backend-metrics            poll the backend's vendor /metrics for the
+                                  scoreboard line (OFF by default): the
+                                  document is NOT llama.cpp-standard (stock
+                                  builds 404 or answer Prometheus text — both
+                                  are noted once, ever), and each poll costs
+                                  one fresh connection and ~15 KB to the
+                                  backend. What it buys is what no llama.cpp
+                                  endpoint says: liveness at backend
+                                  granularity, the backend's own queue depth,
+                                  and its KV-reuse ratio
+  --no-ui-backend-metrics         the default, stated explicitly
+  --ui-backend-metrics-interval S default 10 (same poller thread and rules as
+                                  --ui-slots; a slower cadence is the point)
   -h, --help                      show this help
   -V, --version                   show version
 )";
@@ -376,6 +389,7 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
                k == "--status-interval" || k == "--state-save-interval" ||
                k == "--ui-interval" || k == "--ui-stream-max-age" ||
                k == "--ui-slots-interval" ||
+               k == "--ui-backend-metrics-interval" ||
                k == "--stat-ttl" || k == "--tune-half-life") {
       if (!take(val)) return ParseResult{"missing value for " + k};
       Duration d;
@@ -398,6 +412,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--ui-interval") o.ui_interval = d;
       else if (k == "--ui-stream-max-age") o.ui_stream_max_age = d;
       else if (k == "--ui-slots-interval") o.ui_slots_interval = d;
+      else if (k == "--ui-backend-metrics-interval")
+        o.ui_backend_metrics_interval = d;
       else o.client_idle_timeout = d;
     } else if (k == "--bound-full-policy") {
       if (!take(val)) return ParseResult{"missing value for --bound-full-policy"};
@@ -502,7 +518,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
     } else if (k == "--erase-on-evict" || k == "--log-json" ||
                k == "--no-request-log" || k == "--no-backend-header" ||
                k == "--no-warm-penalty" || k == "--persist-bindings" ||
-               k == "--no-ui" || k == "--ui-slots" || k == "--no-ui-slots") {
+               k == "--no-ui" || k == "--ui-slots" || k == "--no-ui-slots" ||
+               k == "--ui-backend-metrics" || k == "--no-ui-backend-metrics") {
       if (have_val)
         return ParseResult{k + " takes no value (got " + quoted(val) + ")"};
       if (k == "--erase-on-evict") o.erase_on_evict = true;
@@ -513,6 +530,8 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--no-ui") o.ui = false;
       else if (k == "--ui-slots") o.ui_slots = true;
       else if (k == "--no-ui-slots") o.ui_slots = false;
+      else if (k == "--ui-backend-metrics") o.ui_backend_metrics = true;
+      else if (k == "--no-ui-backend-metrics") o.ui_backend_metrics = false;
       else o.persist_bindings = true;
     } else {
       return ParseResult{"unknown option: " + quoted(a) + " (try --help)"};

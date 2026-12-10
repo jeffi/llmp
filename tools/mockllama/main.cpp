@@ -6,7 +6,11 @@
 //
 // Endpoints (main port):
 //   GET|HEAD /health                     200 {"status":"ok"} | 503 (--fail-health)
-//   GET|HEAD /props                      llama.cpp-style properties
+//   GET|HEAD /props                      properties (v0.4: --props-shape
+//                                        modern|strata, --no-props-endpoint ⇒ 404)
+//   GET|HEAD /metrics                    scoreboard (v0.4: --metrics-shape
+//                                        none ⇒ 404 | strata ⇒ ~15 KB vendor
+//                                        JSON | prometheus ⇒ text/plain)
 //   GET|HEAD /v1/models                  OpenAI model list (--model NAMES)
 //   GET|HEAD /slots                      live slot array (501 --no-slots-endpoint)
 //   POST     /slots/{id}?action=erase    clear slot cache (+erase_count)
@@ -105,6 +109,38 @@ struct Cfg {
                                        // covers the prefill phase
   int64_t prefill_ms = 400;         // --prefill-ms: how long --slots-shape
                                     // strata keeps is_processing true per slot
+  // /props identity document (v0.4). "modern" (default) keeps the fields a
+  // stock llama-server answers (n_ctx, model_path_aliases, build_info=
+  // mockllama-0.0.0) — every pre-v0.4 expectation holds. "strata" replays the
+  // shape captured live 2026-12-08: model_alias, total_slots, a nested
+  // default_generation_settings.n_ctx, modalities.vision, is_sleeping, and a
+  // chat_template big enough (10 KB) that a reader which copies it is caught
+  // putting decoration in its documents. --no-props-endpoint answers 404 (the
+  // stock llama.cpp reality the findings measured).
+  bool no_props_endpoint = false;
+  std::string props_shape = "modern";
+  std::string props_build;          // --props-build override (else per shape)
+  int64_t props_total_slots = -1;   // -1 = report the --slots count
+  bool props_vision = true;         // modalities.vision in the strata shape
+  bool props_sleeping = false;      // is_sleeping
+  // /metrics scoreboard (v0.4). "none" (default) answers 404 — the stock
+  // llama.cpp reality (no --metrics flag). "strata" replays the captured
+  // vendor document at its measured cost profile (~15 KB: a 12-row requests
+  // ring, 60x10 history samples, hardware sections), so tests prove the
+  // parse boundary keeps ~1.8 KB and drops the ~13 KB of decoration (markers
+  // in the decoration catch any reader that copies it). "prometheus" answers
+  // text/plain like a stock llama.cpp built --metrics — the second
+  // Unsupported witness.
+  std::string metrics_shape = "none";
+  std::string metrics_state = "idle";  // live.state: idle | generating
+  int64_t metrics_queued = 0;
+  int64_t metrics_running = 0;
+  double metrics_tok_s = 42.0;         // live.tok_s while generating
+  int64_t metrics_requests = 1091;     // totals.requests
+  int64_t metrics_prompt_tokens = 1000000;
+  int64_t metrics_reused = 978000;     // 97.8%: the mason-class reuse ratio
+  int64_t metrics_output_tokens = 877611;
+
   bool fail_hang = false;
   int64_t fail_after = 0;         // 0 = disabled
   bool echo_session = false;
@@ -180,6 +216,16 @@ void method_not_allowed(Sink& sink, std::string_view allow) {
   Headers h;
   h.add("Allow", std::string(allow));
   send_json(sink, 405, error_body(405, "method not allowed"), &h);
+}
+
+// text/plain sibling of send_json (the --metrics-shape prometheus answer
+// rides it: the Content-Type IS the fact a tolerant reader keys on).
+void send_text(Sink& sink, int status, std::string_view body) {
+  Headers h;
+  h.add("Content-Type", "text/plain; version=0.0.4");
+  h.add("Content-Length", std::to_string(body.size()));
+  sink.write_head(status, h);
+  sink.write_chunk(bs(body));
 }
 
 // Query-string scalar: "action=erase&n=2" → get("n").
@@ -525,8 +571,45 @@ void handle_health(Sink& sink) {
 }
 
 void handle_props(Sink& sink) {
+  if (g_cfg.no_props_endpoint) {
+    // The stock-llama.cpp reality (llamacpp §1): there is no /props route.
+    send_json(sink, 404, error_body(404, "not found (mock: --no-props-endpoint)"));
+    return;
+  }
   json::Value v = json::Value::object();
-  v["build_info"] = json::Value(std::string("mockllama-0.0.0"));
+  if (g_cfg.props_shape == "strata") {
+    // Shape captured verbatim from the live fleet 2026-12-08: the operational
+    // core (~600 B) wrapped in a ~10 KB chat_template (94% of the real body),
+    // so a reader that copies the whole document into its own pays — and a
+    // reader that copies it into a test-visible field is caught by the marker.
+    v["build_info"] = json::Value(
+        std::string(g_cfg.props_build.empty() ? "Strata-mock 0.1.69"
+                                              : g_cfg.props_build));
+    v["model_alias"] = json::Value(g_cfg.models.empty() ? std::string("mock-model")
+                                                        : g_cfg.models.front());
+    v["model_path"] = json::Value(std::string("/var/lib/llama/models/mock.gguf"));
+    v["total_slots"] = json::Value(g_cfg.props_total_slots >= 0
+                                       ? g_cfg.props_total_slots
+                                       : static_cast<int64_t>(g_cfg.slots));
+    v["chat_template"] = json::Value(std::string("__CHAT_TEMPLATE_MARKER__") +
+                                     std::string(10000, 'x'));
+    json::Value caps = json::Value::object();
+    caps["supports_tools"] = json::Value(true);
+    v["chat_template_caps"] = std::move(caps);
+    json::Value gen = json::Value::object();
+    gen["n_ctx"] = json::Value(kSlotCtx);
+    gen["temperature"] = json::Value(1.0);
+    v["default_generation_settings"] = std::move(gen);
+    json::Value mods = json::Value::object();
+    mods["vision"] = json::Value(g_cfg.props_vision);
+    v["modalities"] = std::move(mods);
+    v["models_autoload"] = json::Value(true);
+    v["is_sleeping"] = json::Value(g_cfg.props_sleeping);
+    send_json(sink, 200, v);
+    return;
+  }
+  v["build_info"] = json::Value(std::string(
+      g_cfg.props_build.empty() ? "mockllama-0.0.0" : g_cfg.props_build));
   v["model_path"] = json::Value(std::string("mock.gguf"));
   v["model_path_aliases"] = json_array([] {
     std::vector<json::Value> out;
@@ -537,6 +620,130 @@ void handle_props(Sink& sink) {
   v["n_ctx_train"] = json::Value(kSlotCtx);
   v["webui"] = json::Value(false);
   v["vertexai"] = json::Value(false);
+  send_json(sink, 200, v);
+}
+
+void handle_metrics(Sink& sink) {
+  if (g_cfg.metrics_shape == "prometheus") {
+    // The stock llama.cpp --metrics reality: Prometheus TEXT, not the JSON
+    // document llmp reads. The '#' first line and the declared text/* are
+    // the two witnesses Adapter::read_metrics latches on.
+    std::string b = "# HELP llmp_mock_seconds_total __DECORATION_MARKER__\n";
+    b += "# TYPE llmp_mock_seconds_total counter\n";
+    b += "llmp_mock_seconds_total{model=\"mock\"} 12.5\n";
+    send_text(sink, 200, b);
+    return;
+  }
+  if (g_cfg.metrics_shape != "strata") {
+    // Stock llama.cpp without --metrics: no route.
+    send_json(sink, 404,
+              error_body(404, "not found (mock: --metrics-shape none)"));
+    return;
+  }
+  // Shape and SIZE captured from the live fleet 2026-12-08 (~15 KB): the
+  // ~1.8 KB operational core (live/totals/conversation_cache) wrapped in a
+  // 12-row requests ring, 60x10 history samples and hardware sections —
+  // 73% of the body churns per poll, which is why llmp parses and discards.
+  // The markers in the decoration are the trap for a reader that copies it.
+  const bool gen = g_cfg.metrics_state == "generating";
+  json::Value v = json::Value::object();
+  v["engine"] = json::Value(std::string("llama.cpp/mock"));
+  json::Value live = json::Value::object();
+  live["state"] = json::Value(g_cfg.metrics_state);
+  live["queued"] = json::Value(g_cfg.metrics_queued);
+  // The per-request live fields are NULL while idle — exactly as the real
+  // boxes answer: a tolerant reader must treat null as "not said".
+  const auto maybe = [gen](json::Value w) {
+    return gen ? std::move(w) : json::Value();  // Null
+  };
+  live["phase"] = maybe(json::Value(std::string("thinking")));
+  live["prompt_tokens"] = maybe(json::Value(int64_t{73371}));
+  live["generated"] = maybe(json::Value(int64_t{366}));
+  live["max_tokens"] = maybe(json::Value(int64_t{16384}));
+  live["elapsed_s"] = maybe(json::Value(9.0));
+  live["tok_s"] = maybe(json::Value(g_cfg.metrics_tok_s));
+  live["tok_s_mean"] = maybe(json::Value(43.9));
+  live["parallel"] = json::Value(static_cast<int64_t>(g_cfg.slots));
+  live["running"] = json::Value(g_cfg.metrics_running);
+  live["outside_slots"] = json::Value(int64_t{0});
+  live["waiting"] = json::Value(int64_t{0});
+  live["admitting"] = json::Value(int64_t{0});
+  std::vector<json::Value> slot_rows;
+  for (int i = 0; i < g_cfg.slots; ++i) {
+    // NOTE the blind "idle" the fleet was measured answering even while
+    // generating — the reason llmp never reads live.slots[].state.
+    json::Value s = json::Value::object();
+    s["slot"] = json::Value(static_cast<int64_t>(i));
+    s["state"] = json::Value(std::string("idle"));
+    s["held_tokens"] = json::Value(int64_t{512 + 64 * i});
+    slot_rows.push_back(std::move(s));
+  }
+  live["slots"] = json_array(slot_rows);
+  v["live"] = std::move(live);
+  std::vector<json::Value> req_rows;
+  for (int i = 0; i < 12; ++i) {
+    json::Value r = json::Value::object();
+    r["id"] = json::Value(std::string("__DECORATION_MARKER__req") +
+                          std::to_string(i));
+    r["model"] = json::Value(std::string("mock-model"));
+    r["tokens"] = json::Value(int64_t{8 + i});
+    r["prompt_tokens"] = json::Value(int64_t{1024 + i});
+    r["reused"] = json::Value(int64_t{998 + i});
+    r["state"] = json::Value(std::string("done"));
+    r["elapsed_s"] = json::Value(1.5 + 0.1 * i);
+    r["tok_s"] = json::Value(41.0 + i);
+    req_rows.push_back(std::move(r));
+  }
+  v["requests"] = json_array(req_rows);
+  v["requests_kept"] = json::Value(int64_t{12});
+  json::Value hist = json::Value::object();
+  const char* series[] = {"gpu_util",  "gpu_mem_used", "gpu_temp",
+                          "gpu_power", "gpu_pcie_rx_mb", "cpu",
+                          "ram_used",  "disk_read_mb", "tok_s",
+                          "prefill_tok_s_mean"};
+  for (const char* name : series) {
+    std::vector<json::Value> samples;
+    for (int k = 0; k < 60; ++k) samples.push_back(json::Value(k * 1.001));
+    hist[name] = json_array(samples);
+  }
+  v["history"] = std::move(hist);
+  json::Value totals = json::Value::object();
+  totals["since"] = json::Value(1796415104.27);
+  totals["requests"] = json::Value(g_cfg.metrics_requests);
+  totals["prompt_tokens"] = json::Value(g_cfg.metrics_prompt_tokens);
+  totals["reused"] = json::Value(g_cfg.metrics_reused);
+  totals["output_tokens"] = json::Value(g_cfg.metrics_output_tokens);
+  totals["prompt_ms"] = json::Value(3341037.8);
+  totals["decode_ms"] = json::Value(28535712.3);
+  totals["drafts_offered"] = json::Value(int64_t{737462});
+  totals["drafts_accepted"] = json::Value(int64_t{480083});
+  v["totals"] = std::move(totals);
+  json::Value conv = json::Value::object();
+  conv["enabled"] = json::Value(true);
+  conv["budget_mib"] = json::Value(int64_t{8192});
+  conv["slots"] = json::Value(int64_t{6});
+  conv["parked"] = json::Value(int64_t{6});
+  conv["bytes"] = json::Value(int64_t{7199686104});
+  conv["evictions"] = json::Value(int64_t{35});
+  conv["parks"] = json::Value(int64_t{90});
+  conv["restores"] = json::Value(int64_t{9});
+  conv["last_event"] = json::Value(std::string("parked"));
+  conv["last_tokens"] = json::Value(int64_t{31303});
+  conv["requests"] = json::Value(int64_t{500});
+  conv["requests_reused"] = json::Value(int64_t{488});
+  conv["reused_tokens"] = json::Value(g_cfg.metrics_reused);
+  conv["prompt_tokens"] = json::Value(g_cfg.metrics_prompt_tokens);
+  v["conversation_cache"] = std::move(conv);
+  json::Value hw = json::Value::object();
+  hw["gpu_util"] = json::Value(gen ? 91.0 : 3.0);
+  hw["gpu_temp"] = json::Value(64.0);
+  hw["gpu_power"] = json::Value(285.5);
+  v["hardware"] = std::move(hw);
+  json::Value hws = json::Value::object();
+  hws["host"] = json::Value(std::string("__DECORATION_MARKER__-host"));
+  hws["gpu_name"] = json::Value(std::string("Mock RTX"));
+  v["hardware_static"] = std::move(hws);
+  v["time"] = json::Value(1796788595.7);
   send_json(sink, 200, v);
 }
 
@@ -868,6 +1075,9 @@ void handle_main(Request&& req, Sink& sink) {
   } else if (path == "/props") {
     if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
     handle_props(sink);
+  } else if (path == "/metrics") {
+    if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
+    handle_metrics(sink);
   } else if (path == "/v1/models") {
     if (!is_get_or_head(req.method)) { method_not_allowed(sink, "GET, HEAD"); return; }
     handle_models(sink);
@@ -908,6 +1118,22 @@ void usage() {
       "                  n_prompt_tokens; strata: same fields, is_processing only\n"
       "                  true for --prefill-ms per request = prompt-processing)\n"
       "                 [--prefill-ms MS]  prefill window for --slots-shape strata\n"
+      "                 [--no-props-endpoint]  /props answers 404 (stock llama.cpp)\n"
+      "                 [--props-shape modern|strata]  identity document shape\n"
+      "                  (strata: model_alias, total_slots, nested n_ctx, vision,\n"
+      "                  is_sleeping, a 10 KB chat_template)\n"
+      "                 [--props-build STR] [--props-total-slots N]\n"
+      "                 [--props-no-vision] [--props-sleeping]\n"
+      "                 [--metrics-shape none|strata|prometheus]  /metrics:\n"
+      "                  none = 404 (stock llama.cpp, the default); strata = the\n"
+      "                  captured ~15 KB vendor document (12-row requests ring,\n"
+      "                  60x10 history, hardware); prometheus = text/plain\n"
+      "                  (stock llama.cpp built --metrics)\n"
+      "                 [--metrics-state idle|generating]\n"
+      "                 [--metrics-queued N] [--metrics-running N]\n"
+      "                 [--metrics-tok-s F] [--metrics-requests N]\n"
+      "                 [--metrics-prompt-tokens N] [--metrics-reused N]\n"
+      "                 [--metrics-output-tokens N]\n"
       "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
       "                 [--state-file PATH] [--sse-ping-interval MS]\n"
       "                 [--log-level L] [--help]\n");
@@ -1054,6 +1280,72 @@ bool parse_args(int argc, char** argv) {
         return false;
       }
       g_cfg.prefill_ms = v;
+    } else if (key == "--no-props-endpoint") {
+      g_cfg.no_props_endpoint = true;
+    } else if (key == "--props-shape") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val != "modern" && val != "strata") {
+        std::fprintf(stderr, "mockllama: --props-shape must be modern or strata\n");
+        return false;
+      }
+      g_cfg.props_shape = val;
+    } else if (key == "--props-build") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      g_cfg.props_build = val;
+    } else if (key == "--props-total-slots") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      char* end = nullptr;
+      const long v = std::strtol(val.c_str(), &end, 10);
+      if (!end || *end != '\0' || v < 0) {
+        std::fprintf(stderr, "mockllama: --props-total-slots needs a non-negative integer\n");
+        return false;
+      }
+      g_cfg.props_total_slots = v;
+    } else if (key == "--props-no-vision") {
+      g_cfg.props_vision = false;
+    } else if (key == "--props-sleeping") {
+      g_cfg.props_sleeping = true;
+    } else if (key == "--metrics-shape") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val != "none" && val != "strata" && val != "prometheus") {
+        std::fprintf(stderr,
+                     "mockllama: --metrics-shape must be none, strata or prometheus\n");
+        return false;
+      }
+      g_cfg.metrics_shape = val;
+    } else if (key == "--metrics-state") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (val != "idle" && val != "generating") {
+        std::fprintf(stderr, "mockllama: --metrics-state must be idle or generating\n");
+        return false;
+      }
+      g_cfg.metrics_state = val;
+    } else if (key == "--metrics-queued" || key == "--metrics-running" ||
+               key == "--metrics-requests" || key == "--metrics-prompt-tokens" ||
+               key == "--metrics-reused" || key == "--metrics-output-tokens") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      char* end = nullptr;
+      const long v = std::strtol(val.c_str(), &end, 10);
+      if (!end || *end != '\0' || v < 0) {
+        std::fprintf(stderr, "mockllama: %s needs a non-negative integer\n",
+                     key.c_str());
+        return false;
+      }
+      if (key == "--metrics-queued") g_cfg.metrics_queued = v;
+      else if (key == "--metrics-running") g_cfg.metrics_running = v;
+      else if (key == "--metrics-requests") g_cfg.metrics_requests = v;
+      else if (key == "--metrics-prompt-tokens") g_cfg.metrics_prompt_tokens = v;
+      else if (key == "--metrics-reused") g_cfg.metrics_reused = v;
+      else g_cfg.metrics_output_tokens = v;
+    } else if (key == "--metrics-tok-s") {
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      char* end = nullptr;
+      const double v = std::strtod(val.c_str(), &end);
+      if (!end || *end != '\0' || v < 0) {
+        std::fprintf(stderr, "mockllama: --metrics-tok-s needs a non-negative number\n");
+        return false;
+      }
+      g_cfg.metrics_tok_s = v;
     } else if (key == "--fail-hang") {
       g_cfg.fail_hang = true;
     } else if (key == "--echo-session") {

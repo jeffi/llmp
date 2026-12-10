@@ -35,8 +35,8 @@
 <main>
   <section id="backends" class="panel">
     <h2>backends <span class="hint">slot bars: <b class="ok">▮</b> idle
-      <b class="busy">▮</b> busy <b class="err">▮</b> down · KV strip: fill =
-      context resident</span></h2>
+      <b class="busy">▮</b> busy <b class="err">▮</b> down · rows under them:
+      what the backend says about itself</span></h2>
     <button class="help-btn" data-help="backends" aria-label="help: backends">?</button>
     <div id="backend-rows"></div>
   </section>
@@ -219,42 +219,93 @@
     <dt>the ledger line</dt><dd>this backend’s since-start counts — req, in,
       out, cache, first tok, peak concur, priced — the same definitions as the
       <i>since start</i> panel, for one backend.</dd>
-    <dt>the KV strip</dt><dd>what each slot is <i>holding</i>, read from its own
-      <code>GET /slots</code>: the busy/idle bar above says how many slots are
-      working, this says how much context is resident in them. An idle slot with
-      a full bar is a warm session worth keeping bound; an empty one has to
-      re-evaluate the prompt. The footer totals the bars and says which counter
-      they came from — <i>cache</i> (the backend’s n_cache), <i>resident</i>
-      (only n_prompt exists on older llama-server) or <i>unknown</i> (neither:
-      not the same claim as 0 tokens).</dd>
-    <dt>when the bar and the strip disagree</dt><dd>the busy/idle bars above the
-      strip count llmp’s own <i>leases</i> — requests it is holding on this
-      backend right now. The strip’s per-slot state is what the backend
-      <i>claims</i> about its slots, and some backends claim less than they
-      seem to: on the older <code>is_processing</code> vocabulary the flag only
-      covers <i>prompt processing</i> — measured live, it held a slot through a
-      16-second prefill and stayed off for an entire 6-second decode — so those
-      slots print <i>prefill</i> rather than <i>busy</i>, and a decoding slot
-      honestly reads <i>idle</i>. When llmp holds requests and no slot admits
-      to working, the strip carries an amber <i>llmp holds N · strip sees
-      prefill only</i> (or <i>strip says idle</i> on a backend whose state does
-      cover decoding, where all-idle under a lease is a real contradiction):
-      both sources printed, neither promoted, because only the backend knows
-      its slots and only llmp knows its requests.</dd>
-    <dt>a stale KV read</dt><dd>a KV strip older than two poll passes
-      (<code>--ui-slots-interval</code>, server panel) is labelled amber —
-      usually this backend went down or its <code>/slots</code> started failing,
-      so what is drawn is the last good read, not what the slots hold now. While
-      the poller is current no age is printed at all: one poll pass stamps every
-      backend, so a per-row "read 0.4s ago" describes the poller, not the
-      fleet.</dd>
-    <dt>empty KV states</dt><dd><i>KV polling off</i> — started with
-      <code>--no-ui-slots</code>; everything else is unaffected. <i>no
-      /slots endpoint</i> — that llama-server answers 501 and llmp stops asking.
-      <i>KV read failed</i> — the reason follows, plus the age of the last good
-      read: the difference between "never worked" and "worked until a minute
-      ago". <i>waiting for first KV poll</i> — nothing is missing, it is
-      early.</dd>
+    <dt>the KV line</dt><dd>what the slot poll (<code>GET /slots</code>,
+      <code>--ui-slots</code>) says about the <i>backend</i>: how much context
+      is resident, in how many slots, against how much capacity. The first
+      word names the source the number supports: <i>cache</i> (the backend
+      reports n_cache), <i>resident</i> (only n_prompt exists),
+      <i>unknown</i> (neither — not the same claim as 0 tokens). Read it as
+      what the box is <i>holding</i>, never as what it is <i>doing</i>: these
+      backends' <code>/slots</code> is a wrapper-side event view — its numbers
+      move at admission, park and erase, never mid-decode — and a request
+      running <i>alone</i> never occupies a batch slot at all (the engine's
+      solo path; source-read 2026-12-10). Live activity is what llmp's leases
+      and the scoreboard's <i>backend generating</i> assert. Two drawings were
+      retired on the way here and neither will come back: the per-slot columns,
+      which printed confident <i>idle</i>s over zeros the engine had never
+      touched, and the small curves of resident KV and active slots, which on
+      an idle fleet were flat lines that still scrolled leftward — motion the
+      eye reads as traffic. History with units on its axes lives in the
+      <i>load</i> panel.</dd>
+    <dt>parked · released (event counts)</dt><dd>the two claims two
+      consecutive fresh reads can honestly establish, printed on the read
+      that saw them: <i>parked</i> — an idle slot's resident count changed:
+      the box retained or refreshed a conversation (the cache doing its
+      job). <i>released N slots · X tok</i> — an idle slot's count fell to
+      zero unexplained: that KV died and its conversation re-prefills next
+      turn. Drops llmp itself ordered are matched against the backend's
+      erase counter and stay quiet, and an erasure by a new admission is a
+      placement, not a loss — both silent. Counts can misread where two
+      looks are ambiguous; they color a stat and never route.</dd>
+    <dt>+2 parks +1 evicts since last read</dt><dd>printed on the scoreboard
+      line, under the <i>KV parked</i> level it moves: movement in the
+      vendor's conversation-cache counters between two fresh reads — the
+      box-level truth about KV being swapped, which the per-slot event counts
+      cannot see for solo requests at all. Parks and restores are the cache
+      working (<i>+2 parks</i> is two conversations kept warm); an eviction is
+      a conversation dropped from it, so the phrase goes amber the moment
+      <i>+evicts</i> appears. The interval is named whenever the polling
+      cadence cannot explain it: after a stale stretch or a failed read the
+      delta runs to the last FRESH read, and the phrase says so
+      (<i>+3 evicts in 4m</i>) rather than letting ten seconds take the blame.
+      Needs
+      <code>--ui-backend-metrics</code> — and unlike the KV line this survives
+      <code>--no-ui-slots</code>, because it is a <code>/metrics</code>
+      quantity.</dd>
+    <dt>a stale or absent KV line</dt><dd>amber <i>stale read</i> means
+      older than two poll passes (<code>--ui-slots-interval</code>): this
+      backend went down or its <code>/slots</code> started failing, so the
+      numbers are the last good read, dated. While the poller is current no
+      age prints — one pass stamps every backend, so a fresh age describes
+      the poller, not the fleet. <i>no /slots endpoint</i> — the box
+      answers 501 and llmp stopped asking; <i>KV read failed</i> — reason
+      and last-good age follow; <i>waiting for first KV poll</i> — nothing
+      is missing, it is early. Started with <code>--no-ui-slots</code>, the
+      line says nothing at all: a flag you pulled needs no paragraph.</dd>
+    <dt>the fingerprint line</dt><dd>what the backend says it <i>is</i> — its
+      build, the model it serves, and the slots the <i>process</i> started
+      with, read once from <code>GET /props</code> at first health and again on
+      every recovery (a restart can change all of it; while a backend stays up
+      these facts do not move, so llmp does not keep asking). The slot count
+      is why the line exists: every busy-bar denominator on this page follows
+      the <i>config</i> (<code>slots=N</code>), and when the running process
+      disagrees both numbers are printed — <i>config slots=2 · backend 4</i> —
+      deliberately <b>unhighlighted</b>: a config that caps concurrency below
+      the process’s slots is often a choice, not a mistake (compute scales
+      poorly with concurrency while the extra slots keep earning their keep as
+      cache for interleaved requests), so the drift is information, not an
+      alarm. Both numbers stay, because only the backend knows how many slots
+      it made and only the config knows what llmp assumed. <i>no /props
+      endpoint</i> is stock llama.cpp answering 404: nothing failed, it just
+      never said. Amber after a fingerprint means the last read failed and the
+      line on screen is the previous answer, dated.</dd>
+    <dt>the scoreboard line</dt><dd>what the backend says it <i>is doing</i> —
+      its own liveness word, its own queue, its own decode rate — read from
+      <code>GET /metrics</code> at <code>--ui-backend-metrics-interval</code>.
+      <b>Off unless you start llmp with <code>--ui-backend-metrics</code></b>:
+      the document is a vendor extension rather than a llama.cpp one (stock
+      builds have no route, or answer Prometheus text — either way llmp notes it
+      once and stops asking), and every poll costs that backend a fresh
+      connection and ~15 KB. What it buys is the one thing no slot endpoint
+      says: <i>backend generating</i> on a box whose every slot claims to
+      be idle, plus <i>N queued</i> counted by the box rather than by llmp.
+      <i>backend reuses 92.7% of prompt</i> is the backend’s own KV reuse since
+      it started, measured over everything it has seen from every client; the
+      <i>cache</i> figure on the ledger line above it is llmp’s per-request view
+      of what the upstream reported reusing. They are different quantities and
+      the page never combines them. The line shows the <b>backend’s</b> rate,
+      labelled <i>(backend)</i>, because llmp’s tok/s counts token arrivals at
+      the gateway — a different measure of the same work.</dd>
   </dl>
 </template>
 
@@ -386,7 +437,7 @@
 <template id="help-affinity">
   <h3>affinity</h3>
   <p>Which session key is stuck to which backend — worth showing next to the KV
-    strip because a bound session’s prompt is already in that backend’s cache,
+    line because a bound session’s prompt is already in that backend’s cache,
     and moving it elsewhere costs a full re-evaluation.</p>
   <dl>
     <dt>session</dt><dd>first 8 characters of the session key.</dd>
@@ -403,7 +454,7 @@
   <h3>server</h3>
   <p>What this llmp was started with and how the page gets its data. The two
     cadences matter for reading everything else: the tick cadence is how often
-    these numbers refresh, the KV cadence is how old the KV strips can
+    these numbers refresh, the KV cadence is how old the KV lines can
     legitimately be.</p>
   <dl>
     <dt>schema</dt><dd>the version of this document’s shape. A reader that only
@@ -421,8 +472,8 @@
       all — off is <code>--no-ui</code>, and the JSON endpoints keep working
       either way.</dd>
     <dt>kv polling</dt><dd>how often llmp asks every backend
-      <code>GET /slots</code> for the KV strips. A strip is at most this old
-      when the backend answers; a strip older than twice this is the panel
+      <code>GET /slots</code> for the KV line. The numbers are at most this old
+      when the backend answers; a KV line older than twice this is the page
       saying it is on its last good read.</dd>
     <dt>events</dt><dd>the event cursor this page has applied — the number a
       reconnect sends back as <code>Last-Event-ID</code> so the stream resumes
@@ -449,7 +500,7 @@
       token in the page cannot ask a backend anything at all.</dd>
     <dt>what to trust</dt><dd>the <i>since start</i> ledger counts completed
       requests and is exact (within what the backends report); the rates are
-      llmp’s measurement of what it relayed, over a window; the KV strips are a
+      llmp’s measurement of what it relayed, over a window; the KV line is a
       poll of what a backend said about itself at some point in the last few
       seconds. Every panel’s ? says what each of its numbers is a count
       of.</dd>

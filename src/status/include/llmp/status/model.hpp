@@ -74,6 +74,77 @@ class StatusModel : public StatusSink {          // thread-safe
                        double slots_age_s = -1.0;
                        std::string slots_note;
                        std::vector<SlotSnap> slots_detail;
+                       // ---- backend identity (v0.4, /props at first health +
+                       // on every down→up). A poll like the KV rows — its
+                       // freshness IS part of the value — but with its own
+                       // cadence story: fetched ONCE per healthy epoch, so
+                       // `props_age_s` answers "when did we ask this backend
+                       // who it is", and a growing age on `unavailable` says
+                       // the identity on screen is a memory. props_state is
+                       // the same vocabulary ladder as slots_state MINUS
+                       // "off" (there is no props flag to be off); "pending"
+                       // means healthy-but-not-yet-read. The struct carries
+                       // strings and sentinels only: status must not learn
+                       // llamacpp's types to render a panel.
+                       std::string props_state = "pending";
+                       double props_age_s = -1.0;
+                       std::string props_note;
+                       struct PropsSnap {
+                         std::string build_info, model_alias;
+                         int64_t total_slots = -1;  // -1 = the backend did not
+                         int64_t n_ctx = -1;        //    say, never 0
+                         bool vision = false;
+                         bool sleeping = false;
+                         bool present() const {
+                           return !build_info.empty() || !model_alias.empty() ||
+                                  total_slots >= 0 || n_ctx >= 0 || vision ||
+                                  sleeping;
+                         }
+                       };
+                       PropsSnap props;
+                       // ---- backend scoreboard (v0.4, vendor /metrics,
+                       // --ui-backend-metrics DEFAULT OFF). The polled trio
+                       // again: unlike props these values move, so
+                       // metrics_age_s is a real poll age and a growing one
+                       // says the scoreboard on screen is a memory.
+                       // metrics_state carries "off" (this read has a flag);
+                       // the numbers keep the -1/"" "the backend did not
+                       // say" sentinels, and the field names keep the
+                       // BACKEND's words (reused, parks) so no reader blurs
+                       // them with llmp's own cache_hit — they measure
+                       // different things (llmp-spec §5.3).
+                       std::string metrics_state = "off";
+                       double metrics_age_s = -1.0;
+                       std::string metrics_note;
+                       struct MetricsSnap {
+                         std::string live_state;
+                         int64_t live_queued = -1, live_running = -1,
+                                 live_waiting = -1, live_admitting = -1,
+                                 live_outside_slots = -1;
+                         double live_tok_s = -1.0;
+                         int64_t requests = -1, prompt_tokens = -1, reused = -1,
+                                 output_tokens = -1;
+                         double prompt_ms = -1.0, decode_ms = -1.0;
+                         int64_t conv_requests_reused = -1,
+                                 conv_reused_tokens = -1, conv_parks = -1,
+                                 conv_restores = -1, conv_evictions = -1,
+                                 conv_bytes = -1, conv_budget_mib = -1;
+                         bool present() const {
+                           return !live_state.empty() || live_queued >= 0 ||
+                                  live_running >= 0 || live_waiting >= 0 ||
+                                  live_admitting >= 0 ||
+                                  live_outside_slots >= 0 ||
+                                  live_tok_s >= 0 || requests >= 0 ||
+                                  prompt_tokens >= 0 || reused >= 0 ||
+                                  output_tokens >= 0 || prompt_ms >= 0 ||
+                                  decode_ms >= 0 || conv_requests_reused >= 0 ||
+                                  conv_reused_tokens >= 0 || conv_parks >= 0 ||
+                                  conv_restores >= 0 || conv_evictions >= 0 ||
+                                  conv_bytes >= 0 || conv_budget_mib >= 0;
+                         }
+                       };
+                       MetricsSnap metrics;
+
                        // ---- load and the ledger (v0.3 dashboard). Event-fed,
                        // unlike the polled KV rows: every number below came from
                        // an arrival this model was told about. ----
