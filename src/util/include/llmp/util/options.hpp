@@ -14,13 +14,16 @@ namespace llmp::util {
 // as chrono literals — spelled out here to keep headers using-free.
 enum class BoundFullPolicy { Wait, Spill, Reject };
 
-// Self-tuning tiers (self-tuning.md §5, decisions #35/#36/#37). Off = perf
+// Self-tuning tiers (self-tuning.md §5, decisions #35/#36/#37, #39). Off = perf
 // completely unwired (byte-identical v0.1.1). Observe = collect + expose,
 // route as off. Speed = placement uses measured tps@1 where hot
 // (core::TunedPolicy). Load = predicted-throughput scoring (core::
 // LoadPolicy, §7.1 load tier). Cache = load + arithmetic replaces the
 // binary warm penalty where it can price the trade (core::CachePolicy).
-enum class TuneLevel { Off, Observe, Speed, Load, Cache };
+// Measured = cache + the Kalman posterior over solo rate fills cold bins,
+// idle-time probing keeps it fresh, and a sustained margin can move a bound
+// session (core::MeasuredPolicy, §7.1 measured tier, decision #39).
+enum class TuneLevel { Off, Observe, Speed, Load, Cache, Measured };
 
 // The CLI spelling of a tier (argparse accepts it, the banner and /stats print
 // it) — one place so a printed tier is always re-enterable on the command line.
@@ -33,6 +36,10 @@ struct BackendOpt {
   int         slots = 1;         // mirrors llama-server -np
   double      speed = 1.0;       // relative tok/s weight
   std::string model;             // optional; informational in v1
+  std::string pool_class;        // optional class= tag (M7, decision #39):
+                                 // measured-tier pooling of the fitted
+                                 // concurrency curve + level prior;
+                                 // informational at every lower tier
 };
 
 struct Options {                 // default-constructible; every field defaulted
@@ -88,6 +95,18 @@ struct Options {                 // default-constructible; every field defaulted
   TuneLevel tune = TuneLevel::Off;
   uint64_t  tune_min_samples = 20;                           // hot gate
   Duration  tune_half_life   = std::chrono::seconds(600);    // slow EWMA
+
+  // Measured tier (M7, llmp-spec §7.1/§9, decision #39) — consulted ONLY at
+  // --tune=measured (validate() cannot see "was set", same doctrine as
+  // --tune-half-life: parseable anywhere, dead weight below the tier).
+  // probe_interval INDEFINITE disables probing; the floor is a floor against
+  // hammering (a probe is a real decode on a real box, §5.3 probing ledger).
+  Duration probe_interval    = std::chrono::seconds(300);
+  int      probe_tokens      = 32;    // decode length of one synthetic probe
+  // Migration veto (Router bound branch, §7.1): margin <= 1.0 disables it.
+  double   migrate_margin    = 1.25;
+  Duration migrate_dwell     = std::chrono::seconds(45);
+  Duration migrate_cooldown  = std::chrono::seconds(600);
 
   // Dashboard (v0.3, dashboard.md). The /stats JSON contract exists
   // unconditionally (llmp-spec §5.3); these gate the browser-facing surface —

@@ -119,9 +119,9 @@ class Harness {
   explicit Harness(util::BoundFullPolicy policy = util::BoundFullPolicy::Wait,
                    bool probe = true, util::Duration ttl = util::Duration{-1}) {
     opts_.backends = {
-        {"jaguar", "127.0.0.1", 18001, 2, 2.0, ""},
-        {"taddy-1", "127.0.0.1", 18002, 1, 1.0, ""},
-        {"taddy-2", "127.0.0.1", 18003, 1, 1.0, ""},
+        {"jaguar", "127.0.0.1", 18001, 2, 2.0, "", ""},
+        {"taddy-1", "127.0.0.1", 18002, 1, 1.0, "", ""},
+        {"taddy-2", "127.0.0.1", 18003, 1, 1.0, "", ""},
     };
     opts_.bound_full_policy = policy;
     // AffinityIndex copies Config at construction; overriding opts_ later

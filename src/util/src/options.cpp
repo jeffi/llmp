@@ -21,6 +21,8 @@ std::string backend_error(const BackendOpt& b) {
     return "backend '" + b.name + "': slots must be >= 1 (got " + std::to_string(b.slots) + ")";
   if (!std::isfinite(b.speed) || b.speed <= 0.0)
     return "backend '" + b.name + "': speed must be > 0 (got " + std::to_string(b.speed) + ")";
+  if (b.pool_class.size() > 64)
+    return "backend '" + b.name + "': class must be at most 64 chars";
   return "";
 }
 
@@ -33,6 +35,7 @@ const char* to_string(TuneLevel t) {
     case TuneLevel::Speed: return "speed";
     case TuneLevel::Load: return "load";
     case TuneLevel::Cache: return "cache";
+    case TuneLevel::Measured: return "measured";
   }
   return "off";  // unreachable: the switch covers every enumerator
 }
@@ -73,6 +76,8 @@ std::string validate(const Options& o) {
       {"--state-save-interval", o.state_save_interval},
       {"--stat-ttl", o.stat_ttl},
       {"--tune-half-life", o.tune_half_life},
+      {"--migrate-dwell", o.migrate_dwell},
+      {"--migrate-cooldown", o.migrate_cooldown},
   };
   for (const auto& e : durations)
     if (!duration_ok(e.d))
@@ -83,6 +88,18 @@ std::string validate(const Options& o) {
   if (o.tune == TuneLevel::Off && !o.state_file.empty())
     return "--state-file requires --tune=observe or higher (at --tune=off "
            "nothing is collected, so nothing would be persisted)";
+  // Measured tier (decision #39). A probe is a REAL decode on a REAL box —
+  // the floor is against hammering (same doctrine as the /metrics 5 s
+  // floor); 'inf' is the documented disable. The margin needs no bound:
+  // <= 1.0 is the documented off switch, negative/inf values simply never
+  // pass a ratio test, and MeasuredPolicy treats them as disabled.
+  if (!is_indefinite(o.probe_interval) && o.probe_interval.count() < 5000)
+    return "--probe-interval must be >= 5 or 'inf' (a probe is a real decode "
+           "on a real box)";
+  if (o.probe_tokens < 1 || o.probe_tokens > 4096)
+    return "--probe-tokens must be 1-4096 (got " + std::to_string(o.probe_tokens) + ")";
+  if (!std::isfinite(o.migrate_margin) || o.migrate_margin < 0.0)
+    return "--migrate-margin must be a finite number >= 0 (0 disables the veto)";
   // M6f/decision #38: bindings ride the SAME doc as perf state — no second
   // file, and the atomic-write discipline is already proven there. Fail fast
   // on a dead flag, same doctrine as #35 above.

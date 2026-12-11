@@ -157,6 +157,11 @@ TEST(defaults_when_only_backends) {
   CHECK(o->tune == util::TuneLevel::Off);  // M6c: perf unwired by default
   CHECK_EQ(o->tune_min_samples, 20u);
   CHECK_EQ(o->tune_half_life, std::chrono::seconds(600));
+  CHECK_EQ(o->probe_interval, std::chrono::seconds(300));  // M7 measured tier
+  CHECK_EQ(o->probe_tokens, 32);
+  CHECK_EQ(o->migrate_margin, 1.25);
+  CHECK_EQ(o->migrate_dwell, std::chrono::seconds(45));
+  CHECK_EQ(o->migrate_cooldown, std::chrono::seconds(600));
 }
 
 // The spec's CLI section, exercised as one invocation touching EVERY flag.
@@ -169,7 +174,7 @@ TEST(full_example_invocation_every_flag) {
       "--api-key", "k1",
       "--api-key", "k2",
       "--client-idle-timeout", "30m",
-      "--backend", "jaguar=http://127.0.0.1:18001,slots=2,speed=2.0,model=qwen3",
+      "--backend", "jaguar=http://127.0.0.1:18001,slots=2,speed=2.0,model=qwen3,class=mason",
       "--backend", "taddy-1=http://localhost:18002",
       "--queue-timeout", "inf",
       "--bound-full-policy", "spill",
@@ -198,9 +203,14 @@ TEST(full_example_invocation_every_flag) {
       "--persist-bindings",
       "--state-save-interval", "30",
       "--stat-ttl", "48h",
-      "--tune", "speed",
+      "--tune", "measured",
       "--tune-min-samples", "5",
       "--tune-half-life", "120",
+      "--probe-interval", "60",
+      "--probe-tokens", "64",
+      "--migrate-margin", "1.5",
+      "--migrate-dwell", "10",
+      "--migrate-cooldown", "30",
       "--no-ui",
       "--ui-token", "dash_Tok-1",
       "--ui-interval", "0.5",
@@ -227,6 +237,7 @@ TEST(full_example_invocation_every_flag) {
   CHECK_EQ(o->backends[0].slots, 2);
   CHECK_EQ(o->backends[0].speed, 2.0);
   CHECK_EQ(o->backends[0].model, "qwen3");
+  CHECK_EQ(o->backends[0].pool_class, "mason");  // M7: class= pooling tag
   CHECK_EQ(o->backends[1].name, "taddy-1");
   CHECK_EQ(o->backends[1].host, "localhost");
   CHECK_EQ(static_cast<int>(o->backends[1].port), 18002);
@@ -260,9 +271,14 @@ TEST(full_example_invocation_every_flag) {
   CHECK(o->persist_bindings);
   CHECK_EQ(o->state_save_interval, std::chrono::seconds(30));
   CHECK_EQ(o->stat_ttl, std::chrono::hours(48));
-  CHECK(o->tune == util::TuneLevel::Speed);
+  CHECK(o->tune == util::TuneLevel::Measured);
   CHECK_EQ(o->tune_min_samples, 5u);
   CHECK_EQ(o->tune_half_life, std::chrono::seconds(120));
+  CHECK_EQ(o->probe_interval, std::chrono::seconds(60));   // M7 measured tier
+  CHECK_EQ(o->probe_tokens, 64);
+  CHECK_EQ(o->migrate_margin, 1.5);
+  CHECK_EQ(o->migrate_dwell, std::chrono::seconds(10));
+  CHECK_EQ(o->migrate_cooldown, std::chrono::seconds(30));
   CHECK_FALSE(o->ui);  // --no-ui
   CHECK_EQ(o->ui_token, "dash_Tok-1");
   CHECK_EQ(o->ui_interval, std::chrono::milliseconds(500));
@@ -440,7 +456,9 @@ TEST(tune_flag_values_and_gates) {
     for (auto [arg, want] : std::vector<std::pair<const char*, util::TuneLevel>>{
              {"off", util::TuneLevel::Off}, {"observe", util::TuneLevel::Observe},
              {"OBSERVE", util::TuneLevel::Observe}, {"speed", util::TuneLevel::Speed},
-             {"load", util::TuneLevel::Load}, {"cache", util::TuneLevel::Cache}}) {
+             {"load", util::TuneLevel::Load}, {"cache", util::TuneLevel::Cache},
+             {"measured", util::TuneLevel::Measured},
+             {"MEASURED", util::TuneLevel::Measured}}) {
       auto r = run({"--backend", "b=http://h:1", "--tune", arg});
       const util::Options* o = opts_of(r);
       REQUIRE(o != nullptr);
@@ -486,7 +504,7 @@ TEST(state_file_requires_a_tune_tier) {
     CHECK_CONTAINS(verr, "--state-file requires --tune=observe");
   }
   {  // every non-off tier makes persistence meaningful
-    for (const char* t : {"observe", "speed", "load", "cache"}) {
+    for (const char* t : {"observe", "speed", "load", "cache", "measured"}) {
       auto r = run({"--backend", "b=http://h:1", "--tune", t,
                     "--state-file", "/tmp/s.json"});
       const util::Options* o = opts_of(r);

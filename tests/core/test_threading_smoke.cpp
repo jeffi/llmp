@@ -37,8 +37,8 @@ constexpr int kIters = 100;
 TEST(threading_smoke_8x100_acquire_release) {
   util::Options opts;
   opts.backends = {
-      {"fast", "127.0.0.1", 18101, 2, 2.0, ""},
-      {"slow", "127.0.0.1", 18102, 1, 1.0, ""},
+      {"fast", "127.0.0.1", 18101, 2, 2.0, "", ""},
+      {"slow", "127.0.0.1", 18102, 1, 1.0, "", ""},
   };
   core::BackendRegistry reg(opts);
   coretest::RecSink sink;  // emit() runs under L3 → serialized by construction

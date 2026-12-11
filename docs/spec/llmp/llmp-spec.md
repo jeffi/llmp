@@ -1434,7 +1434,8 @@ Self-tuning (M6):
 Measured tier (M7 — only consulted at --tune=measured):
   --probe-interval SEC            default 300; cadence of the idle-time decode
                                   probes that keep the posterior fresh (§7.1);
-                                  inf disables probing entirely
+                                  inf disables probing entirely (floor 5 — a
+                                  probe is a real decode on a real box)
   --probe-tokens N                default 32; decode length of one synthetic
                                   probe (prices the decode phase, stays short —
                                   the probe connection's cap is --probe-timeout)
