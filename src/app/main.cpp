@@ -227,6 +227,18 @@ class PerfPlacementOracle final : public core::PlacementOracle {
     return m_->prefill_tps(std::string(name), out);
   }
   bool gen_tokens(double& out) const override { return m_->gen_tokens(out); }
+  // M7 (decision #39): the measured tier's posterior read. The clock read
+  // lives HERE (app layer owns util::now(); core stays clock-free) — a fresh
+  // read at query time is exactly what the age projection wants.
+  bool rate_estimate(std::string_view name, int k,
+                     core::RateEst& out) const override {
+    double tps = 0.0, sigma = 0.0;
+    if (!m_->measured_rate(std::string(name), k, util::now(), tps, sigma))
+      return false;
+    out.tps = tps;
+    out.sigma_log = sigma;
+    return true;
+  }
 
  private:
   const perf::PerfModel* m_;
@@ -711,6 +723,10 @@ int main(int argc, char** argv) {
   perf::PerfModel::Config pcfg;
   pcfg.half_life_s = static_cast<double>(opts.tune_half_life.count()) / 1000.0;
   pcfg.min_samples = opts.tune_min_samples;
+  // M7: the measured submodel exists at exactly one tier (§7.1, decision #39)
+  // — below it the model fuses no posteriors and its snapshots never grow
+  // the `measured` key, which is how the lower tiers stay byte-frozen.
+  pcfg.measured = opts.tune == util::TuneLevel::Measured;
   perf::PerfModel perf_model{pcfg};
   const bool tuned = opts.tune != util::TuneLevel::Off;
   // Drift alerts only when the tap runs at all (observe + speed tiers).
@@ -733,6 +749,14 @@ int main(int argc, char** argv) {
                                  opts.tune == util::TuneLevel::Cache
                                      ? &placement_src
                                      : nullptr);
+  // measured tier (§7.1, decision #39): cache scoring on the same oracle,
+  // plus the posterior-fed cold bins and the migration veto. The veto is
+  // OFF at margin ≤ 1.0 — the seam gate in Router and this config agree by
+  // reading the same option.
+  core::MeasuredPolicy measured_policy(
+      affinity, opts, &placement_src,
+      core::MigrationConfig{opts.migrate_margin, opts.migrate_dwell,
+                            opts.migrate_cooldown});
   core::SelectionPolicy& policy =
       opts.tune == util::TuneLevel::Speed
           ? static_cast<core::SelectionPolicy&>(tuned_policy)
@@ -740,8 +764,25 @@ int main(int argc, char** argv) {
           ? static_cast<core::SelectionPolicy&>(load_policy)
       : opts.tune == util::TuneLevel::Cache
           ? static_cast<core::SelectionPolicy&>(cache_policy)
+      : opts.tune == util::TuneLevel::Measured
+          ? static_cast<core::SelectionPolicy&>(measured_policy)
           : static_cast<core::SelectionPolicy&>(static_policy);
   core::Router router(registry, affinity, policy, opts, &model, nullptr);
+
+  // M7 startup wiring of the operator's facts (§7.1): the speed= hint IS the
+  // level prior in tok/s at this tier (static tier reads it as a relative
+  // weight — same flag, per-tier semantics, documented in §9 help), slots=
+  // is the curve knot, class= pools shape and level. The ticker adds /props
+  // fingerprint classes for the UNtagged backends, so the explicit set is
+  // remembered here — an explicit class= is never overwritten by a
+  // fingerprint.
+  std::set<std::string> explicit_class;
+  if (opts.tune == util::TuneLevel::Measured) {
+    for (const auto& b : opts.backends) {
+      perf_model.set_measured_hint(b.name, b.speed, b.pool_class, b.slots);
+      if (!b.pool_class.empty()) explicit_class.insert(b.name);
+    }
+  }
 
   // The server is built below the gauge pull that reports its connection count,
   // so the pull reaches it through this pointer instead of a reference. Atomic
@@ -791,8 +832,14 @@ int main(int argc, char** argv) {
       row->last_down_since = b.down_since;
       row->oldest_lease_age_s = b.oldest_lease_age_s;
       if (auto it = adapters_by_name.find(b.cfg.name);
-          it != adapters_by_name.end())
+          it != adapters_by_name.end()) {
         row->erase_count = it->second->erase_count();
+        // M7 probe ledger (§5.3 `probing`): pulled in the same breath as
+        // erase_count — relaxed atomic loads, leaf, never waiting on I/O.
+        row->probing_requests = it->second->probe_requests();
+        row->probing_ok = it->second->probe_ok();
+        row->probing_tokens = it->second->probe_tokens();
+      }
     }
     // §5.3 KV slot detail (v0.3), for EVERY row the snapshot will carry. Only
     // when polling is on: with --no-ui-slots each row keeps its "off" default,
@@ -1019,6 +1066,9 @@ int main(int argc, char** argv) {
     // BackendDown notices; the Adapter debounces the calls itself, C11).
     util::TimePoint last_tick{};
     util::TimePoint last_state_save = util::now();  // no eager save at boot
+    // M7: last idle-probe attempt per backend — T3-owned like everything
+    // else in this loop, never shared, so no lock is even interesting.
+    std::map<std::string, util::TimePoint> probe_last;
     for (;;) {
       if (!ticker_sleep(tick_ms)) {
         // §9 graceful-shutdown wake: the instant stop_requested is set (the
@@ -1061,6 +1111,92 @@ int main(int argc, char** argv) {
           now - last_state_save >= opts.state_save_interval) {
         last_state_save = now;
         state.save();
+      }
+      // M7 measured-tier maintenance (§7.1, decision #39) — ALL of it here
+      // on T3: the perf model's two pushes (activity gauge, scoreboard
+      // deltas), the /props fingerprint class assignment, and the idle rate
+      // probes. Being the SOLE caller of every measured push is what holds
+      // O2 across an in-flight probe — structurally, by thread layout, not
+      // by a flag (§7.1's app-side hold).
+      if (opts.tune == util::TuneLevel::Measured) {
+        const bool probe_on = !util::is_indefinite(opts.probe_interval);
+        for (const auto& b : router.snapshot(now)) {
+          const std::string& name = b.cfg.name;
+          perf_model.observe_activity(name, b.active, now);
+          const llamacpp::MetricsCache::Entry me = metrics_cache.get(name);
+          if (me.state == llamacpp::MetricsCache::State::Ok)
+            perf_model.observe_scoreboard(name, me.metrics.output_tokens,
+                                          me.metrics.decode_ms, now);
+          // Shape pooling by /props fingerprint for backends the operator
+          // did NOT class explicitly — an explicit class= also pools the
+          // LEVEL prior, was wired at startup, and is never overwritten
+          // here. Same fingerprint ⇒ same fitted curve shape (perf.md §3);
+          // identical twins are what the fleet actually has.
+          if (explicit_class.find(name) == explicit_class.end()) {
+            const llamacpp::PropsCache::Entry pe = props_cache.get(name);
+            if (pe.state == llamacpp::PropsCache::State::Ok &&
+                !pe.props.build_info.empty())
+              perf_model.set_measured_class(
+                  name,
+                  "fp:" + pe.props.build_info + "|" + pe.props.model_alias +
+                      "|" + std::to_string(pe.props.n_ctx) + "|" +
+                      std::to_string(pe.props.total_slots),
+                  false);
+          }
+          // Idle rate probe: healthy, idle, UNTRUSTED, own cadence. The
+          // trust read is a pure projection — asking never changes the
+          // answer.
+          double ptps = 0.0, psig = 0.0;
+          if (!probe_on || !b.healthy || b.active != 0 ||
+              perf_model.measured_rate(name, 1, now, ptps, psig))
+            continue;
+          util::TimePoint& last = probe_last[name];  // epoch = never
+          // attempted (steady_clock's epoch is boot, never a real `now`),
+          // so the first idle tick may ask immediately: a warm start is
+          // worth one controlled decode.
+          if (last != util::TimePoint{} && now - last < opts.probe_interval)
+            continue;
+          last = now;
+          auto it = adapters_by_name.find(name);
+          if (it == adapters_by_name.end()) continue;
+          const util::TimePoint t_start = util::now();
+          llamacpp::Adapter::ProbeResult pr;
+          std::string perr;
+          const bool ok =
+              it->second->probe_decode(opts.probe_tokens, t_start, util::now(),
+                                       pr, perr);
+          // The probe never enters the Pipeline, so it is INVISIBLE to the
+          // Router gauge — the active pair (b.active here, re-read after)
+          // is the only k=1 witness. A box that took real traffic mid-probe
+          // loses the sample rather than poisoning the belief with an
+          // unattributed k.
+          int active_after = 0;
+          for (const auto& s2 : router.snapshot(util::now()))
+            if (s2.cfg.name == name) active_after = s2.active;
+          if (ok && pr.tokens > 0 && pr.tps > 0.0 && b.active == 0 &&
+              active_after == 0) {
+            perf::Sample smp;
+            smp.tps = pr.tps;
+            smp.tokens = pr.tokens;
+            smp.k_admit = 1;  // claimed solo by the pair above
+            smp.k_end = 1;
+            perf_model.ingest(name, smp, util::now());
+            it->second->note_probe_ok(pr.tokens);
+          } else if (!ok) {
+            util::log(util::LogLevel::Debug, kModule,
+                      "measured: probe " + name + " failed: " + perr);
+          }
+          // O2 across the probe window, pushed NOW: the probe's tokens rode
+          // the vendor counters while our gauge honestly read 0, so the
+          // integrator prices that window at k̄ < 1 and the mass DISCARDS
+          // itself by doctrine (attribution first; the probe already told
+          // the posterior through O1). Real traffic that raced the probe
+          // keeps its honest k̄ in the same window.
+          const llamacpp::MetricsCache::Entry me2 = metrics_cache.get(name);
+          if (me2.state == llamacpp::MetricsCache::State::Ok)
+            perf_model.observe_scoreboard(name, me2.metrics.output_tokens,
+                                          me2.metrics.decode_ms, util::now());
+        }
       }
     }
   });

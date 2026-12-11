@@ -103,6 +103,43 @@ class Adapter {                    // per-backend
   // timeout/500/garbage-JSON is Failed and never latches.
   MetricsRead read_metrics(BeMetrics& out, std::string& err);
 
+  // M7 idle rate probe (llmp-spec §7.1, decision #39): POST /completion with
+  // a synthetic `tokens`-token decode, riding the SAME dedicated-connection
+  // + --probe-timeout doctrine as health/erase/metrics — the measured tier's
+  // way to re-open trust on an idle, untrusted box. llama.cpp's legacy
+  // /completion answers a timing object; a modern "timings" key is accepted
+  // too, and a 200 without either falls back to the caller-supplied wall
+  // window (started/ended injected — this class reads no clock). The probe
+  // NEVER enters the Pipeline: it is control-plane traffic, invisible to the
+  // Router's active gauge (the caller claims k=1 through an active pair).
+  struct ProbeResult {
+    double tps = 0.0;      // reported decode rate (timing preferred, wall fallback)
+    int64_t tokens = 0;    // tokens the box says it decoded
+    double wall_s = 0.0;   // the injected wall window of the transaction
+  };
+  bool probe_decode(int tokens, util::TimePoint started, util::TimePoint ended,
+                    ProbeResult& out, std::string& err);
+
+  // Probe ledger for §5.3 `probing` (pulled by the gauge like erase_count,
+  // but ATOMIC: the ticker writes and the status thread reads — the latches
+  // above set the pattern, the plain uint64s above are legacy). requests
+  // counts every attempt inside probe_decode (a transport failure is still
+  // an attempt the operator should see); ok/tokens are noted by the CALLER
+  // only when it could claim the k=1 window and fed the sample to perf —
+  // ok ≤ requests, and the gap is the raced-or-failed probes.
+  uint64_t probe_requests() const {
+    return probe_requests_.load(std::memory_order_relaxed);
+  }
+  uint64_t probe_ok() const { return probe_ok_.load(std::memory_order_relaxed); }
+  uint64_t probe_tokens() const {
+    return probe_tokens_.load(std::memory_order_relaxed);
+  }
+  void note_probe_ok(int64_t tokens) {
+    probe_ok_.fetch_add(1, std::memory_order_relaxed);
+    probe_tokens_.fetch_add(static_cast<uint64_t>(tokens),
+                            std::memory_order_relaxed);
+  }
+
  private:
   // NOTE(M4): PUBLIC surface byte-identical to the frozen stub except for
   // read_slots()/SlotsRead (v0.3, KV panel); everything below is private state +
@@ -174,6 +211,9 @@ class Adapter {                    // per-backend
   // and read by the health poller (T4) today; atomic for the same reason the
   // other two are.
   std::atomic<bool> metrics_unsupported_{false};
+
+  // M7 probe ledger (see the public getters): T3 writes, status thread reads.
+  std::atomic<uint64_t> probe_requests_{0}, probe_ok_{0}, probe_tokens_{0};
 
   // NOTE(M4): debounce window = 1 s = the util::Options::tick_interval DEFAULT;
   // the frozen ctor injects no Options, and the app's maintenance ticker calls

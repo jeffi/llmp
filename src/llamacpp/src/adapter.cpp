@@ -9,6 +9,8 @@
 #include <llmp/llamacpp/adapter.hpp>
 
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -524,6 +526,69 @@ Adapter::MetricsRead Adapter::read_metrics(BeMetrics& out, std::string& err) {
   // but nothing above this function does.
   if (!out.present()) err = "metrics carried no known fields";
   return MetricsRead::Ok;
+}
+
+bool Adapter::probe_decode(int tokens, util::TimePoint started,
+                           util::TimePoint ended, ProbeResult& out,
+                           std::string& err) {
+  // §7.1 (decision #39): one synthetic solo decode, control-plane doctrine
+  // end to end — dedicated connection, the WHOLE transaction bounded by
+  // --probe-timeout inside probe_post, no pool, no Pipeline, no clock read.
+  const double wall = std::chrono::duration<double>(ended - started).count();
+  out = ProbeResult{};
+  out.wall_s = wall > 0.0 ? wall : 0.0;
+  if (tokens < 1) { err = "probe needs at least one token"; return false; }
+  probe_requests_.fetch_add(1, std::memory_order_relaxed);  // ledger: an
+  // attempt, whatever the box then does (ok/tokens are the caller's note).
+  json::Value body = json::Value::object();
+  // A fixed two-word prompt: its prefill is noise against the decode window,
+  // and the probe never cares about the CONTENT of the answer (mock and
+  // llama.cpp alike decode deterministic filler for /completion).
+  body["prompt"] = json::Value(std::string("rate probe tokens"));
+  body["n_predict"] = json::Value(static_cast<int64_t>(tokens));
+  body["stream"] = json::Value(false);
+  const std::string text = json::dump(body);
+  const std::byte* bytes = reinterpret_cast<const std::byte*>(text.data());  // NOLINT
+  http::Headers h;
+  h.add("Content-Type", "application/json");
+  const auto res = client_.probe_post("/completion", h, {bytes, text.size()});
+  const auto* resp = std::get_if<http::Response>(&res);
+  if (resp == nullptr) {
+    err = client_error_name(std::get<http::Client::Error>(res));
+    return false;
+  }
+  if (resp->status < 200 || resp->status >= 300) {
+    err = "HTTP " + std::to_string(resp->status);
+    return false;
+  }
+  const auto parsed = json::parse(bytes_to_string(resp->body));
+  const auto* v = std::get_if<json::Value>(&parsed);
+  if (v != nullptr && v->is_object()) {
+    // The legacy /completion answers "timing"; a /v1-shaped answer would say
+    // "timings". Either is the box's OWN decode accounting — preferred over
+    // wall, which also prices connect + prompt prefill.
+    const json::Value& t = v->at("timings").is_object() ? v->at("timings")
+                                                        : v->at("timing");
+    if (t.is_object()) {
+      const double pn = t.at("predicted_n").as_double(0.0);
+      const double pm = t.at("predicted_ms").as_double(0.0);
+      if (pn > 0.0 && pm > 0.0 && std::isfinite(pn) && std::isfinite(pm)) {
+        out.tokens = static_cast<int64_t>(pn);
+        out.tps = pn / (pm / 1000.0);
+        return out.tps > 0.0 && std::isfinite(out.tps);
+      }
+    }
+  }
+  // No usable timing: wall fallback over the caller's window. Honest about
+  // what it measures (connect + prefill + decode), so it must be positive
+  // and finite or the probe simply failed.
+  if (wall > 0.0 && std::isfinite(wall)) {
+    out.tokens = tokens;
+    out.tps = static_cast<double>(tokens) / wall;
+    return true;
+  }
+  err = "probe answered without timings and the wall window is degenerate";
+  return false;
 }
 
 }  // namespace llmp::llamacpp

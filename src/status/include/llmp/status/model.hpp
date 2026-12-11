@@ -151,6 +151,16 @@ class StatusModel : public StatusSink {          // thread-safe
                        };
                        MetricsSnap metrics;
 
+                       // ---- measured-tier idle probe ledger (M7, §7.1): the
+                       // synthetic solo decodes this backend was asked to run
+                       // to re-open the trust gate. C18-pulled from the app's
+                       // ledger like erase_count — the ticker writes it, the
+                       // snapshot only carries it. Rendering rule (view.cpp):
+                       // absent until the first attempt, so a world without
+                       // --tune=measured renders exactly as before.
+                       uint64_t probing_requests = 0, probing_ok = 0,
+                                probing_tokens = 0;
+
                        // ---- load and the ledger (v0.3 dashboard). Event-fed,
                        // unlike the polled KV rows: every number below came from
                        // an arrival this model was told about. ----

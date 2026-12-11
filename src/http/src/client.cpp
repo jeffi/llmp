@@ -640,9 +640,18 @@ std::variant<Response, Client::Error> Client::probe(std::string_view path,
 std::variant<Response, Client::Error> Client::probe_post(std::string_view path,
                                                          const Headers& headers) {
   // llamacpp §2: control-plane POSTs (action=erase) ride the same dedicated
-  // connection rules as probe(); they carry no body.
+  // connection rules as probe(); they carry no body (the body-carrying
+  // overload below is the M7 probe).
   return request(Method::Post, path, headers, std::span<const std::byte>{},
                  cfg_.probe_timeout, /*pooled=*/false);
+}
+
+std::variant<Response, Client::Error> Client::probe_post(
+    std::string_view path, const Headers& headers,
+    std::span<const std::byte> body) {
+  // M7 idle rate probe (§7.1): identical dedicated/bounded doctrine, body on.
+  return request(Method::Post, path, headers, body, cfg_.probe_timeout,
+                 /*pooled=*/false);
 }
 
 std::variant<Client::Stream, Client::Error> Client::post_stream(
