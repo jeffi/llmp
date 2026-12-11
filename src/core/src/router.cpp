@@ -362,11 +362,30 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
       scored.affinity.hit_bytes =
           hit_bytes_for(*req.digest, info.hit_depth, opts_.prefix_block);
     if (tb) {
-      if (tb->healthy() && tb->active < tb->cfg.slots)
+      if (tb->healthy() && tb->active < tb->cfg.slots) {
+        // M7 migration veto (§7.1 migration note, decision #39): affinity
+        // outranks scoring HERE — the ONE seam is the policy's veto. The
+        // default policy returns `bound` untouched; only MeasuredPolicy
+        // sustainedly vetoes. queued_hint is stamped for the scoring pass
+        // exactly as best_locked does (same L3, same safety argument —
+        // the projection has no other reader).
+        BackendId target = tb->id;
+        if (opts_.migrate_margin > 1.0) {
+          for (Backend* b : reg_.all()) b->queued_hint = queued_for_locked(b->id);
+          const BackendId mig =
+              policy_.migration_target(scored, reg_.all(), tb->id);
+          if (mig != tb->id) {
+            const Backend* m = reg_.by_id(mig);
+            if (m != nullptr && m->healthy() && m->active < m->cfg.slots &&
+                !excludes(req.exclude, mig))
+              target = mig;  // re-validated: a veto never bypasses §7.1's
+          }                  // filters, it re-runs them on the pick
+        }
         result = std::variant<Lease, TicketId, Reject>{
             std::in_place_type<Lease>,
-            Lease{this, admit_locked(tb, req.session.id, req.now), std::string(req.session.id)}};
-      else switch (opts_.bound_full_policy) {
+            Lease{this, admit_locked(reg_.by_id(target), req.session.id, req.now),
+                  std::string(req.session.id)}};
+      } else switch (opts_.bound_full_policy) {
         case util::BoundFullPolicy::Reject:
           result = Reject::BoundFull;  // 3rd + final legal at-enqueue Reject
           break;                         // (§7.2); `done` NOT called

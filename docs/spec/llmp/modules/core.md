@@ -126,7 +126,7 @@ class SelectionPolicy {
   // keeps dwell/cooldown witnesses here, mutated only under L3) — unlike
   // score(), which stays pure by contract.
   virtual BackendId migration_target(const RouteRequest&,
-                                     const std::vector<Backend*>&,
+                                     std::span<Backend* const>,
                                      BackendId bound) { return bound; }
 };
 class StaticWeightPolicy : public SelectionPolicy {
@@ -218,7 +218,7 @@ class MeasuredPolicy : public CachePolicy {
                  const PlacementOracle*, MigrationConfig);
   double score(const Backend&, const RouteRequest&) const override;
   BackendId migration_target(const RouteRequest&,
-                             const std::vector<Backend*>&,
+                             std::span<Backend* const>,
                              BackendId bound) override;
 };
 ```

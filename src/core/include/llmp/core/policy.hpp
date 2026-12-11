@@ -1,5 +1,9 @@
 #pragma once
+#include <deque>
+#include <span>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include <llmp/core/affinity.hpp>
 #include <llmp/core/backend.hpp>
@@ -33,6 +37,17 @@ class SelectionPolicy {
   }
   virtual double score(const Backend&, const RouteRequest&) const = 0;
       // §7.1 formula; returns -1.0 for "not a candidate"
+  // M7 (llmp-spec §7.1 migration note, decision #39): the bound-session veto
+  // seam. The Router calls it in the bound direct-admit branch under L3 after
+  // stamping queued_hint, and admits to the returned id (re-validating health
+  // and slots first); a different id is a migration — the binding follows
+  // service like on a spill (§6.3 replace on the next bind). DEFAULT returns
+  // `bound`: every tier below `measured` is behavior-identical. Non-const on
+  // purpose — the measured tier keeps dwell/cooldown witnesses here, mutated
+  // only under L3 — while score() stays pure by contract (core.md §2).
+  virtual BackendId migration_target(const RouteRequest&,
+                                     std::span<Backend* const>,
+                                     BackendId bound) { return bound; }
 };
 
 class StaticWeightPolicy : public SelectionPolicy {
@@ -84,12 +99,30 @@ class TunedPolicy : public StaticWeightPolicy {
 // "no trustworthy estimate", for which the policy substitutes documented
 // priors. The app adapts perf::PerfModel; reads are short leaf reads (L9)
 // under L3, never re-entering core.
+// M7: rate_estimate is NOT pure-virtual — existing fakes and callers compile
+// and behave unchanged (default false = "no posterior"; the measured tier
+// then runs cache scoring verbatim, §7.1 doctrine).
+struct RateEst {
+  double tps = 0.0;         // posterior mean carried through the fitted
+                            // concurrency ratio at k (perf.md §3, decision #39)
+  double sigma_log = 0.0;   // posterior std of ln-rate — the policy turns it
+                            // into optimism (exp(c·σ), §7.1 anti-exile); the
+                            // estimate itself stays multiplier-free
+};
 class PlacementOracle {
  public:
   virtual ~PlacementOracle() = default;
   virtual bool tps_at(std::string_view backend, int k, double& out) const = 0;
   virtual bool prefill_tps(std::string_view backend, double& out) const = 0;
   virtual bool gen_tokens(double& out) const = 0;  // deployment-wide
+  // M7 measured tier (llmp-spec §7.1): true ONLY under the trust gate
+  // (n_eff ≥ 5 with the Schmitt band, last observation ≤ 300 s — perf.md §3).
+  // Short leaf read (L9), same contract as tps_at.
+  virtual bool rate_estimate(std::string_view backend, int k,
+                             RateEst& out) const {
+    (void)backend; (void)k; (void)out;
+    return false;
+  }
 };
 
 // load tier (llmp-spec §7.1, plan §15): score(b) = predicted effective
@@ -110,6 +143,10 @@ class LoadPolicy : public StaticWeightPolicy {
 
  protected:
   const PlacementOracle* oracle() const { return oracle_; }
+  // M7: the tps(k|b) line of §7.1 factored out VERBATIM (hot bin else the
+  // unclamped speed/k prior) so the measured tier overrides ONLY the
+  // cold-bin rate source. Never returns ≤ 0 for a candidate.
+  virtual double tps_for(const Backend&, int k_after) const;
 
  private:
   const PlacementOracle* oracle_;
@@ -137,6 +174,58 @@ class CachePolicy : public LoadPolicy {
   double warm_factor(const Backend&, const RouteRequest&) const override;
   // True iff the stay-warm/move trade is priced for THIS pair (see above).
   bool arithmetic_covers(const Backend&, const RouteRequest&) const;
+};
+
+// Migration veto inputs (§7.1 migration note, decision #39) — the app passes
+// the CLI values. margin <= 1.0 (or negative/inf garbage validate() let
+// through as inert) disables the veto entirely.
+struct MigrationConfig {
+  double margin = 1.25;
+  util::Duration dwell = std::chrono::seconds(45);
+  util::Duration cooldown = std::chrono::seconds(600);
+};
+
+// measured tier (llmp-spec §7.1, decision #39): cache scoring with the Kalman
+// posterior over each backend's solo rate filling COLD bins — a hot bin is
+// still used VERBATIM (every lower-tier placement survives at `measured`), and
+// a cold bin swaps the speed/k prior for the trusted posterior carried
+// through the fitted concurrency ratio. A posterior-sourced candidate's score
+// carries the anti-exile multiplier exp(0.5·σ_log): uncertainty itself bids,
+// σ regrows with silence, so an exiled box eventually re-probes by winning
+// (re-probing is structural, not a favor). An UNtrusted posterior answers
+// nothing and the cold prior stands — so ALL-COLD is CachePolicy's (hence
+// §7.1's) arithmetic bit-identically: the lower tiers' doctrine survives
+// unamended. The multiplier lands on the SCORE, never the rate: queue and
+// prefill terms must price real congestion, not optimism.
+// migration_target implements the bound-session veto: an alternative must
+// beat the bound box by `margin` THROUGHOUT `dwell` (per-session witness,
+// bounded LRU) and the session's last move must be older than `cooldown`.
+class MeasuredPolicy : public CachePolicy {
+ public:
+  MeasuredPolicy(const AffinityIndex&, const util::Options&,
+                 const PlacementOracle*, MigrationConfig);
+  double score(const Backend&, const RouteRequest&) const override;
+  BackendId migration_target(const RouteRequest&, std::span<Backend* const>,
+                             BackendId bound) override;
+
+ private:
+  double tps_for(const Backend&, int k_after) const override;
+
+  // Dwell/cooldown witness per session, mutated ONLY under L3 (the Router
+  // calls migration_target there — same lock as the admit it decides).
+  struct Witness {
+    BackendId better = 0;       // target the current dwell is measured against
+    util::TimePoint since{};    // start of the sustained margin (valid iff
+    util::TimePoint moved{};    // last completed veto — dwelling/ever_moved
+    bool dwelling = false;      // flag the instants: the fake clock's t=0 is
+    bool ever_moved = false;    // a REAL instant, so epoch can never mean "unset")
+  };
+  Witness& witness_locked(const std::string& session);  // inserts (cap below)
+
+  MigrationConfig mig_;
+  static constexpr size_t kWitnessCap = 1024;  // FIFO-evicted, like bindings
+  std::unordered_map<std::string, Witness> witness_;
+  std::deque<std::string> witness_order_;      // insertion order for eviction
 };
 
 }  // namespace llmp::core
