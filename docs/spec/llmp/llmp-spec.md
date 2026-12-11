@@ -568,6 +568,7 @@ did, in the same positions):**
 | `backends[].tps_15s` | tokens/s **counted** over the last 15 *complete* seconds: `∑ tokens in those seconds / 15`, from a ring of absolute-second buckets. Beside `tps_smooth` rather than instead of it, because the two answer with different currencies: the kernel is memoryless and therefore answers for any instant ever, at the price of an asymptotic tail (37% of a stopped fleet at one τ, 5% at three, never 0 — which is what a load average is for, and what a plot of "what happened" is not); the window reads exactly 0 within 16 s of the fleet going quiet, is exact for a steady rate with no lump bias (the kernel reads ~3% under on its shortest window) and lags by up to a second. It is what the dashboard's headline tile and the rate graph plot. Linear like the kernels, because the bucket ids are absolute seconds: the sum of the backends' `tps_15s` IS `fleet.tps_15s`. What it does NOT have is a memory — 17 seconds of buckets, so a read of an older instant from a busy meter reads 0; the kernels are the figures to read history with. |
 | `backends[].tps_peak` | highest one-second bucket since process start. The divisor is the bucket's WIDTH, never the elapsed time the tokens took, because the claim is tokens-per-second. Buckets are closed by the next arrival at least a bucket later, so the newest bucket is a FLOOR: under-counting a peak needs a stream to stop mid-second, overstating one needs only a chunk flush, which is the common case. |
 | `backends[].totals` | since-start ledger over completed requests: `{requests, requests_timed, tokens_in, tokens_out, tokens_cached, cache_hit, head_avg_s, usd_priced, peak_active}`. Counts, not estimates — `EvRequestDone` is exactly one event per request (§7.3) — and the token figures are the upstream's own response timings, with one translation: llama.cpp reports `prompt_n` (what it EVALUATED this turn) and `cache_n` (what it served from its KV cache) as SIBLINGS, so a warm turn reports `prompt_n = 0` and `tokens_in` is their SUM — the prompt the client sent, of which `tokens_cached` is a subset. Dividing the cache by `prompt_n` alone is how a warm fleet once printed a 3243% `cache_hit`, and pricing `prompt_n` alone priced a warm prompt as almost nothing. `usd_priced` bills the whole prompt, SPLIT BY RATE: evaluated tokens at `usd_per_m_prompt`, cached tokens at `usd_per_m_cache_read` (0.1x — what caching APIs charge a cache read; see `meta.cost`). The figure is a QUOTE of what the traffic would cost rented, which is why the field and the dashboard label say *priced* and not *saved*: no real invoice went down. `-1` (the same sentinel as `slots_detail.n_cache`) means *never measured*: an absent `cache_hit`/`head_avg_s` and a zero one are different facts. |
+| `backends[].probing` | the internal-probe ledger (§7.1 measured tier, decision #39): `{requests, ok, tokens}` — decode probes this llmp sent to the backend ITSELF, and their results. Absent until the first probe fires (a fleet that never went untrustworthy reads exactly as before this row existed). These are real decodes on the box, and they are deliberately in NO other number: not `totals`, not `usd_priced`, not the dashboard's usage figures, because they bought a measurement, not a completed client request — and a ledger that makes synthetic traffic invisible is how a probe program becomes deniable. |
 | `fleet` | the same seven load figures and the same ledger for the whole gateway: `{tps_now, tps_smooth, tps_15s, tps_1m, tps_5m, tps_15m, tps_peak, totals}`. The kernel is linear and so is the measured window, so both equal the sum of the backends' by construction; `tps_peak` is the fleet's OWN busiest second (it can exceed every backend's — two backends busy in the same second is one fast fleet-second) and `totals.peak_active` is the maximum of `live` across all backends at one instant, so it is neither the sum nor the max of the per-backend peaks. Inside `?view=core`: it moves every second. |
 | `meta.cost` | `{usd_per_m_prompt, usd_per_m_completion, usd_per_m_cache_read, basis}` — the three rates every `usd_priced` in this document was computed at, and a human-readable statement of the assumption. The cache-read rate is *stated*, not left for the reader to guess: a quote that splits prompts by rate has to publish the split. Full document only: a `tick` frame that re-stated it would only be noise, and a rate that changed mid-conversation would be a different conversation. |
 | `backends[].slots_detail` | the polled rows: `{id, state, prefill_only?, n_ctx, n_prompt, n_cache, n_predict, cache_prompt}`. Present only when there are rows. `n_cache == -1` — and likewise `n_prompt == -1` — is the adapter's "the backend did not say" sentinel and is rendered as a NUMBER on purpose: an unreported count and an empty one must not draw the same bar. `prefill_only` is emitted ONLY when `true`, and only when the state word was derived from the older `is_processing` field, whose vocabulary covers just the prompt-processing phase — there `"processing"` means *prefilling* and `"idle"` means *not prefilling*, so a slot mid-decode reads `idle` (modules/llamacpp.md §2, measured); an absent flag means the state came from a vocabulary that sees the whole request. The dashboard renders these rows AGGREGATED (v0.4: total resident, warm-slot count, capacity fill — the per-slot columns and a client-side resident-total sparkline were both retired on the evidence below) and derives two EVENT counts from consecutive fresh reads matched by `id` — `parked` (an idle slot's count changed and LANDED on a warm one: the box retained or refreshed a conversation) and `released` (an idle slot's count fell to zero unexplained by the backend's `totals.erase_count` delta), where "warm" means at least 64 tokens at the arriving end and a fall worth calling a release starts from at least 64 — nothing more, because the vendor's `/slots` counts move only at admission/park/erase and never mid-decode, and a lone request runs on the engine's solo path without ever occupying a batch slot (source-read against the vendor build, 2026-12-10; the findings note that records it stays out of this repo, as it names fleet hosts); the per-slot columns were retired on that evidence, and per-slot decode progress exists only in the vendor's `/metrics live.slots[].generated`, which llmp does not poll. The summed/diffed count is `n_cache` where present, else `n_prompt` (the same quantity as `live.slots[].held_tokens`); switching a slot's counter kind re-baselines rather than inventing a jump. Display-side inference only, labeled as inference, and no field of this document changes for it. |
@@ -781,6 +782,26 @@ URL cross-check here, unlike perf stats: stale KV is HARMLESS — a stale
 binding mis-routes at most one request, which re-binds. Flag off ⇒ the
 array is neither written nor read; `--tune=off` still means zero file I/O.
 
+**Measured submodel (M7, decision #39).** At `--tune=measured` the model carries,
+beside the bins, the per-backend Kalman posterior over `ln(solo tps)` that §7.1's
+measured tier reads — same leaf mutex (L9), NO new lock, and no new per-request
+data source beyond `ingest` (the O1 update is a second use of the same sample).
+Two pushes come from the app ticker, which owns the clock: `observe_activity(name,
+active, now)` per tick feeds the k̄ integrator (time-weighted active mean, exact
+under the sole-access premise), and `observe_scoreboard(name, output_tokens,
+decode_ms, now)` delivers each moved `/metrics` totals read; the model computes
+the O2 delta itself (counter DECREASE = backend restart ⇒ baseline reset, never a
+negative observation). `measured_rate(name, k, tps, sigma_log)` answers only under
+§7.1's trust gate and returns the posterior mean carried through the fitted
+concurrency ratio — the optimism multiplier is applied CORE-side (policy.hpp),
+never baked into the estimate. The concurrency-curve fit is a layer over the bins
+(hot bins only, knot at the backend's `slots=`, §7.1); classes pool fits through
+`set_measured_class(name, class, pool_level)` — explicit `class=` also centers the
+level prior, a /props fingerprint match pools shape only. Snapshot serializes an
+additive per-backend `measured` object (`level_tps`, `sigma_log`, `n_eff`,
+`trusted`, `curve{alpha1,alpha2,fitted}`) — `ver` stays 1 and both directions
+ignore the key when absent.
+
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
 llama.cpp (verified against master, Oct 2026):
@@ -884,6 +905,14 @@ collapse heuristic (one header id accumulating many mutually-divergent digests
 OpenCode summarizing history changes the canonical prefix wholesale →
 deepest-hit fails → new binding (via the §6.3 replace rule). Honest: llama.cpp's
 cache is equally invalidated.
+
+The un-bound session then decides where to live by ORDINARY scoring — which is
+why compaction-time migration needs no dedicated mechanism (decision #39): at
+`--tune=measured` the reopened session lands where the posterior says it is
+fast, and re-binds there like any first turn. The bound-branch veto of §7.1's
+migration note is the complementary case — a session whose context is NOT
+compacted but whose bound box has measurably degraded; the two together cover
+migration between and within conversations.
 
 ## 7. Routing & Queuing
 
@@ -1002,6 +1031,90 @@ of T; adding it double-counts. `test_cache_policy` pins the gating
 arithmetic; `test_tune_cache` pins the one Router-reachable divergence
 end-to-end (spill onto a foreign-held, fully measured fast box: penalized
 at `load`, admitted at `cache`).
+
+**Measured tier — `MeasuredPolicy : CachePolicy` (v0.5, M7, decision #39).** The §12
+hook, implemented. Routing under uncertainty is a POMDP, and the tier splits it the
+tractable way: a **belief** over throughput, and **control** that is still
+certainty-equivalent greedy over the load tier's formula — no online RL, no second
+scheduler, the MAX law and the tie-break chain verbatim. The reward is expected
+end-to-end time-to-last-token: every term already lives in `T(b)` (decode, prefill,
+queue), so TTFT stays a *term* of T and decision #37's exclusion of `ttft` as a
+standalone factor keeps (adding it double-counts queue + prefill). The belief is
+`perf::PerfModel`'s measured submodel (§5.6): a per-backend Kalman posterior over
+`ln(solo tps)` — prior `N(ln(speed hint), (ln 2)²)`, random-walk process noise
+`(ln 2)²/1800` per second so σ regrows while a box stays silent — fused from two
+observation kinds: **O1**, every decoded sample (the same `tps` that feeds the bins,
+inverted to solo through the concurrency curve), and **O2**, scoreboard deltas
+(Δ`output_tokens` ÷ Δ`decode_ms` from the vendor `/metrics`, divided by llmp's own
+time-weighted active mean k̄, with observation weight proportional to the token mass
+in the delta). Placement reads: a HOT bin is still used VERBATIM (every pinned
+placement of the lower tiers survives at `measured`); a cold bin swaps the
+`speed/k` prior for the posterior mean carried through the curve ratio, and
+`warm_factor` keeps the cache tier's priced arithmetic untouched. Four commitments
+shape the tier:
+
+- **Sole-access premise.** llmp is its backends' only client, so every concurrency
+  that bends a curve is llmp's own lease history, and O2's k̄ is exact by
+  construction. External-tenant terms (effective-k clamps, foreign queue depths in
+  scoring) were drafted and RETRACTED before shipping: `live_running`/`live_queued`
+  admit late and read stale (measured, §5.3's `live_*` scope note), so they stay
+  witnesses on the panel and are never scoring terms. A rate measured under a
+  false sole-access premise would be a guess pretending to be a fact.
+- **Trust, not sample counts.** `measured_rate` answers only under a precision gate:
+  effective observations `n_eff = σ_prior²/σ_post² ≥ 5` AND last observation
+  younger than 300 s; the demote gate is a Schmitt band (a trusted estimate holds
+  until `n_eff < 3`; an age breach demotes immediately). A backend that never
+  clears the gate scores exactly what `--tune=cache` gives it, so **the all-cold
+  doctrine survives unamended at `measured`**: no trustworthy observation ⇒ the
+  bit-identical §7.1 arithmetic, same ties, same tie-breaks.
+- **Anti-exile.** A trusted candidate's score carries an UNCAPPED optimism
+  multiplier `exp(0.5·σ_log)` — uncertainty itself bids, UCB-style. Because σ
+  regrows with silence, an exiled box's multiplier grows until it wins, samples,
+  and its σ collapses: re-probing is structurally guaranteed, not a scheduled
+  favor. Hot-bin answers carry no multiplier (their σ is a lie for them — the bin
+  IS the truth), so `test_tune_load`-pinned placements hold under `measured`.
+- **The curve is a fit LAYER, not a new data source.** The §5.6 bins stay the only
+  per-stream ground truth; the submodel fits a piecewise power law `r(k)` in
+  log-log space over the HOT bins — knot at the operator's `slots=` (where the box
+  runs out of cores: llama.cpp batches share prefill compute and decode bandwidth,
+  decision #31's two measured curve classes are its extremes), exponent α₁ below,
+  α₂ above, each clamped to [0, 2]. No fit ⇒ ratio `1/k`, the very cold prior the
+  tier starts from. Backends carrying the same explicit `class=` pool the shape
+  AND the level prior (a class sibling's trusted mean centers a newcomer); a
+  matching /props fingerprint (§5.3 `props`) pools the shape only.
+
+**Probing.** Silence alone re-probes only as fast as optimism can drag traffic to a
+stale box, which for a genuinely fast box under a lying hint can be arbitrarily
+slow. So at `--tune=measured` the maintenance ticker synthesizes an internal
+decode-only completion (`--probe-tokens`, default 32) to each healthy backend that
+is IDLE (active == 0) and whose posterior has fallen out of trust, at
+`--probe-interval` (default 300 s; `inf` disables). It rides the dedicated
+probe connection (the same transaction shape as the `--erase-on-evict` POST —
+non-pooled, bounded end-to-end by `--probe-timeout`), never the pipeline: totals,
+`usd_priced`, records, and dashboard usage never see it, and the additive
+`backends[].probing` ledger (§5.3) is what makes that invisibility itself visible.
+Attribution is honest by construction: solo k=1 is claimed only when the active
+pair sampled before and after the transaction both read zero — a request that
+arrived mid-probe makes the sample's k unobserved, and it is DISCARDED rather
+than guessed. While a probe is in flight the ticker holds that backend's O2 push
+(the probe decodes at a k̄ that excludes itself; feeding its tokens through the
+aggregate would inflate the estimate).
+
+**Migration.** Compaction-time migration needs NO mechanism: §6.5's re-bind of a
+compacted context rides normal scoring, and a measured fleet routes the reopened
+session wherever the posterior now says it is fast — pinned by `test_tune_measured`.
+Between turns the binding itself is the obstacle, and direct admit (§7.2 bound
+branch) is where affinity outranks scoring; it now consults
+`SelectionPolicy::migration_target(scored, backends, bound)` under L3 — the default
+returns `bound`, so every tier below `measured` is untouched — and `MeasuredPolicy`
+vetoes only on a SUSTAINED margin: an alternative must beat the bound box by
+`--migrate-margin` (default 1.25) throughout `--migrate-dwell` (default 45 s), and
+the session's last move must be older than `--migrate-cooldown` (default 600 s).
+A vetoed binding simply admits elsewhere and re-binds like any spill — the binding
+follows service, never the other way round. Speculative prefill — replaying a bound
+session's context on the prospective target BEFORE the move — is REFUSED: it would
+require llmp to retain or resend client prompt content, and the privacy invariant
+(§2, §6.4) is not for sale for one turn of TTFT.
 
 ### 7.2 Queuing (ticket kernel — shared by both llmp variants)
 
@@ -1241,9 +1354,12 @@ add to the accepted-key set; neither set = open proxy). More options may adopt
 the LLMP_<FLAG> environment form later.
 
 Backends (at least one required):
-  --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
+  --backend NAME=URL[,slots=N][,speed=F][,model=M][,class=S]   repeatable
       URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
       must be %-encoded)
+      class=S: measured-tier pooling tag (§7.1) — backends with the same class
+      share the fitted concurrency curve, and a class sibling's trusted level
+      centers a newcomer's prior; informational at every lower tier
       example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
 Server:
@@ -1284,7 +1400,7 @@ Limits / logging / status:
   --no-backend-header             omit X-LLMP-Backend response header
 
 Self-tuning (M6):
-  --tune off|observe|speed|load|cache
+  --tune off|observe|speed|load|cache|measured
                                   default off = perf pipeline fully unwired
                                   (routing and /stats identical to v0.1.1);
                                   observe = collect stats, route unchanged;
@@ -1295,7 +1411,12 @@ Self-tuning (M6):
                                   queue wait) and scores throughput (§7.1);
                                   cache = load + measured arithmetic replaces
                                   the binary warm penalty where it can price
-                                  the stay-warm vs move trade (§7.1)
+                                  the stay-warm vs move trade (§7.1);
+                                  measured = cache + a Kalman posterior over
+                                  each backend's solo rate fills cold bins,
+                                  idle-time probing keeps it fresh, and a
+                                  sustained margin can move a bound session
+                                  (§7.1 measured tier, decision #39)
   --tune-min-samples N            default 20; hot gate: samples in a stat bin
                                   before a measurement outranks its hint
   --tune-half-life SEC            default 600; EWMA half-life of the estimates
@@ -1309,6 +1430,22 @@ Self-tuning (M6):
                                   during shutdown drain); 0 = shutdown only
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older
                                   than this are ignored
+
+Measured tier (M7 — only consulted at --tune=measured):
+  --probe-interval SEC            default 300; cadence of the idle-time decode
+                                  probes that keep the posterior fresh (§7.1);
+                                  inf disables probing entirely
+  --probe-tokens N                default 32; decode length of one synthetic
+                                  probe (prices the decode phase, stays short —
+                                  the probe connection's cap is --probe-timeout)
+  --migrate-margin F              default 1.25; sustained score factor an
+                                  alternative must show before a BOUND session
+                                  is moved off its backend; 0 or <= 1 disables
+                                  the migration veto (§7.1 migration note)
+  --migrate-dwell SEC             default 45; how long the margin must persist
+                                  (per session witness) before the veto fires
+  --migrate-cooldown SEC          default 600; minimum gap between two
+                                  migrations of the same session
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
@@ -1436,8 +1573,12 @@ the mint, `json` for documents, `http::Sink` for frames).
 - **Multi-model:** `RouteRequest.model` and `BackendOpt.model` already exist; add
   `Backend.loaded_models` + model-aware `SelectionPolicy` later. llama.cpp now has
   its own router server (`--models-dir`); interop TBD.
-- **Measured routing:** `RequestRecord` already carries tok/s inputs; implement
-  `MeasuredPolicy : SelectionPolicy`.
+- **Measured routing:** IMPLEMENTED in v0.5 as `MeasuredPolicy : CachePolicy` — the
+  measured tier of §7.1 with `perf`'s Kalman posterior (§5.6), idle-time probing,
+  and the `migration_target` seam (§7.1 migration note, decision #39). The one idea
+  this hook once implied and the implementation REFUSED is speculative prefill —
+  replaying a session's context on a prospective migration target: it needs llmp to
+  retain or resend client prompt content, which the privacy invariant (§2) forbids.
 - **Robust transport:** buffer-and-resume needs a sidecar proxy on the client host;
   `proxy` module's relay boundary (byte sink) is the insertion point.
 - **ssh tunnels:** subprocess supervisor owning `ssh -N -L` per backend; treat
