@@ -505,6 +505,77 @@ TEST(test_restarts_of_a_session_do_not_inflate_the_peak) {
   CHECK_EQ(s.backends[0].totals.peak_active, int64_t{1});
 }
 
+// The row is looked up by name because a positional read of `backends[]` says
+// nothing about why the two entries are in that order (snapshot() sorts by
+// name), and this case is about WHICH backend the busy slot is claimed on.
+namespace {
+const StatusModel::BackendSnap& row(const StatusModel::Snapshot& s,
+                                    const std::string& name) {
+  for (const auto& b : s.backends)
+    if (b.name == name) return b;
+  static const StatusModel::BackendSnap none{};
+  return none;
+}
+}  // namespace
+
+TEST(test_a_retried_attempt_leaves_no_busy_slot) {
+  // §7.3 emits `EvRequestStart` PER ATTEMPT and `EvRequestDone` ONCE, so a
+  // failover's event trace is Start → Start → Done. A per-backend `active`
+  // mirrored from those two as a +/- pair therefore kept the difference: the
+  // backend that refused the connection claimed one busy slot for the rest of
+  // the process's life while carrying no traffic at all (#14) — and §7.3 makes
+  // that normal operation, not an incident corner, because any transport
+  // failure before the response head takes that path. `active` is counted from
+  // the session-keyed live map at the read instead, exactly the way
+  // totals.peak_active above already is.
+  StatusModel m;
+  m.emit(EvRequestStart{"pRetry", "flaky", "chat", true, 10});  // attempt 1
+  m.emit(EvRequestStart{"pRetry", "solid", "chat", true, 10});  // the retry
+  {
+    const StatusModel::Snapshot mid = m.snapshot(util::now());
+    // And the failover stays VISIBLE, which is why the events were not simply
+    // paired up instead: the single live row moved to the backend now actually
+    // running the request, so the page says where the request went, and the
+    // backend it left shows the truth — nothing.
+    REQUIRE(mid.live.size() == 1);
+    CHECK_EQ(mid.live[0].backend, std::string("solid"));
+    CHECK_EQ(row(mid, "flaky").active, 0);
+    CHECK_EQ(row(mid, "solid").active, 1);
+    CHECK_EQ(mid.in_flight, 1);
+  }
+  m.emit(EvRequestDone{"pRetry", "solid", 200, Duration{10}, Duration{10}, 4, 40.0,
+                       false, false, true, -1, -1.0, -1});  // retried, Done once
+  {
+    const StatusModel::Snapshot after = m.snapshot(util::now());
+    CHECK_EQ(row(after, "flaky").active, 0);  // the #14 residue: was 1, forever
+    CHECK_EQ(row(after, "solid").active, 0);
+    CHECK_EQ(after.in_flight, 0);
+    CHECK_EQ(row(after, "flaky").totals.requests, uint64_t{0});  // never served it
+    CHECK_EQ(row(after, "solid").totals.requests, uint64_t{1});  // once, on Done
+  }
+
+  // Repeated failovers must not accumulate either — the drift was per retried
+  // request, so a property pinned once is worth pinning for a row of them. And
+  // while they run, the per-backend counts add up to the number at the root.
+  StatusModel fleet;
+  for (int i = 0; i < 5; ++i) {
+    const std::string sess = "p" + std::to_string(i);
+    fleet.emit(EvRequestStart{sess, "flaky", "chat", true, 10});
+    fleet.emit(EvRequestStart{sess, "solid", "chat", true, 10});
+    fleet.emit(EvRequestDone{sess, "solid", 200, Duration{10}, Duration{10}, 4,
+                             40.0, false, false, true, -1, -1.0, -1});
+  }
+  fleet.emit(EvRequestStart{"pHeld", "flaky", "chat", true, 10});  // one running
+  {
+    const StatusModel::Snapshot s = fleet.snapshot(util::now());
+    CHECK_EQ(row(s, "flaky").active, 1);
+    CHECK_EQ(row(s, "solid").active, 0);
+    int64_t sum = 0;
+    for (const auto& b : s.backends) sum += b.active;
+    CHECK_EQ(sum, static_cast<int64_t>(s.in_flight));  // §5.3: same definition
+  }
+}
+
 TEST(test_fleet_average_is_the_sum_of_the_backends) {
   // The relationship test the model level CAN pin exactly: both sides are read
   // at one instant, and the kernel is linear, so llmp's own fleet numbers and

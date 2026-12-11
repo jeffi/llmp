@@ -327,7 +327,7 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.4.0", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.4.1", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,
@@ -456,7 +456,7 @@ cost them the data they came for:
 | `name` | backend name as given in `--backend` | `"jaguar"` |
 | `url` | backend base URL | `"http://127.0.0.1:18001"` |
 | `slots` | advertised capacity (`-np N`) used for admission | `2` |
-| `active` | leases held right now (in-flight proxied requests) | `1` |
+| `active` | requests this backend is running **right now** — a count of live requests, so it falls back to 0 when they finish, including ones llmp retried onto another backend after this one refused | `1` |
 | `queued` | tickets waiting on **this** backend's bound FIFO | `1` |
 | `healthy` | health state; `false` excludes it from routing immediately | `true` |
 | `warm_holder` | session whose KV cache this backend holds warm (set at admit, refreshed at release; `""` = none) | `"p3f7d9a1c55e02b8"` |
@@ -477,7 +477,7 @@ cost them the data they came for:
 | `props_state` | why the backend fingerprint shows what it shows: `ok`, `pending` (not read yet, or deferred while down), `unavailable` (read failed — the fingerprint may be a memory, see `props_age_s`), `unsupported` (this server has no `/props` — stock llama.cpp 404s it; asked once, ever). No `off`: identity is fetched unconditionally, one read per backend per healthy epoch | `"ok"` |
 | `props_age_s` | age of the last identity read; `-1` when there is none to date. It GROWS on a healthy backend on purpose — props are fetched at first health and again per down→up (a restart can change every field; uptime changes none), not on an interval — so the age answers "when did we ask this backend who it is" | `1240.6` |
 | `props_note` | the failure or reason, verbatim (`"props endpoint absent (HTTP 404)"`); empty when `ok` | `""` |
-| `props` | what the backend says it IS, from `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`; present only when the read said at least one fact; `-1` on the numbers means *not reported*, never 0. `total_slots` — slots the PROCESS started with — is why the read exists: every busy-bar denominator follows the CONFIG `slots=N`, and when the two disagree the dashboard prints both numbers **unhighlighted** (the drift is often a deliberate concurrency cap — poor compute scaling makes the extra concurrency worthless while the extra slots keep cache warm) and the console emits `slot_count_mismatch` once. The parse is tolerant of the non-standard shapes in the wild, and a backend's `chat_template` (~94% of its body) is dropped at the parse boundary — it appears nowhere in llmp | see above |
+| `props` | what the backend says it IS, from `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`; present only when the read said at least one fact; `-1` on the numbers means *not reported*, never 0. `total_slots` — slots the PROCESS started with — is why the read exists: every busy-bar denominator follows the CONFIG `slots=N`, and when the two disagree the dashboard prints both numbers **unhighlighted** (the drift is often a deliberate concurrency cap — poor compute scaling makes the extra concurrency worthless while the extra slots keep cache warm), and that is all llmp does with it: since v0.4.1 there is no `slot_count_mismatch` console alert, because a fact the card already states is not an anomaly worth a line on every restart. The parse is tolerant of the non-standard shapes in the wild, and a backend's `chat_template` (~94% of its body) is dropped at the parse boundary — it appears nowhere in llmp | see above |
 | `metrics_state` | why the scoreboard shows what it shows: `ok`, `pending`, `unavailable`, `unsupported` (no `/metrics` route, or one that answers Prometheus text instead of JSON — stock llama.cpp either way; asked once, ever), **`off`** — the default, because this poll is opt-in (`--ui-backend-metrics`); `--no-ui` does not change it either way | `"ok"` |
 | `metrics_age_s` | age of the last read that produced (or carried) scoreboard numbers; `-1` when there is none. Unlike `props_age_s` this is a real poll age — these values move — so `meta.ui_backend_metrics_interval_s` ships beside it to say whether "read 26 s ago" is the cadence or a stalled poller | `3.4` |
 | `metrics_note` | the failure or reason, verbatim (`"metrics endpoint answers Prometheus text, not JSON"`, `"HTTP 500"`, `"ConnectTimeout"`); empty when `ok` | `""` |

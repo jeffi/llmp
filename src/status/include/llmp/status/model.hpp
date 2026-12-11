@@ -51,6 +51,12 @@ class StatusModel : public StatusSink {          // thread-safe
   struct SlotSnap { int64_t id; std::string state;
                     int64_t n_ctx, n_prompt, n_cache, n_predict;
                     bool cache_prompt; bool prefill_only; };
+  // One backend's row in the snapshot. `active` is "requests RUNNING here
+  // right now", and it is always a COUNT of a state, never a total accrued
+  // from events: the C18 lease count where the app pulls that gauge, the
+  // `live` sessions bound to the backend where it does not (see the merge in
+  // snapshot()). An accrued Start/Done total was #14 — Start is per attempt,
+  // Done once (§7.3), so a retried request kept a busy slot forever.
   struct BackendSnap { std::string name, url; int slots, active, queued;
                        bool healthy; std::string warm_holder, last_error;
                        util::TimePoint last_ok, last_down_since /*epoch if up*/;
@@ -201,8 +207,15 @@ class StatusModel : public StatusSink {          // thread-safe
     std::string name;
     std::string url;                  // gauge-owned (C18)
     int slots = 0;                    // gauge-owned
-    int active = 0;                   // mirror of Start/Done; gauge wins when
-    int queued = 0;                   // it owns the entry; mirror used otherwise
+    // No `active` here, on purpose (#14). Start fires per attempt and Done
+    // once (§7.3), so a mirror of that pair is a counter of UNPAIRED events
+    // and kept the difference forever. snapshot() counts the live map for a
+    // row the events alone created (see live_on there).
+    int queued = 0;                   // gauge PUSH, not a mirror of a pair:
+    // EvQueue carries the ABSOLUTE depth, so a missed or repeated event makes
+    // this stale for one pull and never accumulates. That is the whole
+    // difference between this field and the `active` it sits next to on the
+    // card, and the reason only one of the two could drift.
     bool healthy = false;             // §7.4 Unknown until EvBackendState —
     bool healthy_seen = false;        // rendered as unhealthy (not a candidate)
     std::string warm_holder;          // gauge-owned

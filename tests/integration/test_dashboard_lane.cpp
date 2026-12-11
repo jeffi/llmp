@@ -14,7 +14,14 @@
 //      up. It lives in main.cpp's gauge pull, where nothing else can see it;
 //   3. the KV panel's chain (poller → SlotsCache → gauge pull → document) runs
 //      with the default flags, and says "off" instead of disappearing when
-//      --no-ui-slots turns the polling off.
+//      --no-ui-slots turns the polling off;
+//   4. `backends[].active` on BOTH envelopes — GET /stats and the tick the page
+//      renders — reports the requests a backend is running NOW, including on a
+//      fleet where one of them refused an attempt and the proxy retried it (§7.3,
+//      #14). The arithmetic of that figure is the status module's own
+//      (tests/status/test_status_load.cpp); what only app wiring can get wrong
+//      is which source the row is built from, and that both envelopes agree.
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -59,6 +66,53 @@ bool backends_up(uint16_t port, std::string_view token, std::chrono::millisecond
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   return false;
+}
+
+// One backend's `active` from a parsed /stats document, -1 when the row or the
+// field is missing (so a vanished row reads as "not 0" rather than as a zero).
+// Named instead of positional because backends[] is sorted by name, and this
+// case is about WHICH card the busy slot sits on.
+int64_t active_of(const Value& doc, std::string_view name) {
+  const Value* b = stats_backend(doc, name);
+  return b != nullptr ? b->at("active").as_int(-1) : -1;
+}
+
+// The next complete `event: tick` frame whose document shows the state `ready`
+// asks for, parsed; Null if none arrives in time. Frames are snapshots on
+// --ui-interval's cadence, so the frame to read is the one that SHOWS the state
+// rather than the first byte to land: a frame generated before a state change
+// can still be sitting in the socket buffer after it. Only frames this call has
+// not consumed are considered. And the wait is bounded, which is what keeps the
+// helper honest for a bug like #14 — a number the page can never converge on
+// fails the case instead of passing it quietly.
+Value tick_where(RawConn& stream, const std::function<bool(const Value&)>& ready,
+                 std::chrono::milliseconds timeout = latency(10000)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  size_t from = stream.body().size();
+  for (;;) {
+    const std::string& body = stream.body();
+    size_t pos = from;
+    for (;;) {
+      const size_t ev = body.find("event: tick", pos);
+      if (ev == std::string::npos) break;
+      const size_t data = body.find("data: ", ev);
+      if (data == std::string::npos) break;
+      const size_t end = body.find("\n\n", data + 6);
+      if (end == std::string::npos) break;  // the frame is still on the wire
+      const auto parsed =
+          llmp::json::parse(std::string_view(body).substr(data + 6, end - data - 6));
+      if (const auto* v = std::get_if<Value>(&parsed)) {
+        if (ready(*v)) return *v;
+      }
+      pos = from = end + 2;  // consumed, whatever it said
+    }
+    if (std::chrono::steady_clock::now() >= deadline) return {};
+    // Nothing complete yet — block a slice so the next frame can arrive instead
+    // of spinning on a socket that only moves once per --ui-interval.
+    stream.await_body([](const std::string&) { return false; },
+                      std::chrono::milliseconds(100));
+  }
+  return {};
 }
 
 }  // namespace
@@ -371,6 +425,139 @@ TEST(no_ui_keeps_the_kv_data_and_drops_only_the_page) {
   CHECK_TRUE(root.at("meta").at("ui_slots").as_bool(false));
   CHECK_EQ(root.at("backends").elems().at(0).at("slots_detail").elems().size(),
            size_t{2});
+}
+
+// The window #14 needed, as a lane case: a backend that is HEALTHY when the
+// request is admitted and then refuses the proxied POST before the response
+// head. Nothing else in the suite can make that window happen — a backend the
+// poller already marked DOWN is never admitted, so it emits no Start at all.
+TEST(a_refused_attempt_leaves_no_busy_slot_on_either_envelope) {
+  // `backends[].active` is what the page prints as `slots x/y` and paints as
+  // busy bars, and it used to be a counter of Start/Done — events §7.3 emits
+  // UNPAIRED (Start per attempt, Done once). A request that retried therefore
+  // left a busy slot on the backend that REFUSED it, forever, while that
+  // backend carried no traffic.
+  MockProc flaky({"--port", "0", "--slots", "2", "--tokens", "4",
+                  "--fail-before-head"});  // /health yes, every POST refused
+  REQUIRE(flaky.started());
+  // 40 tokens at 4 tok/s ≈ ten seconds: long enough for one stream to still be
+  // running while BOTH envelopes are read, which is what makes the zeroes below
+  // mean "nothing is running" rather than "the field never moves".
+  MockProc solid({"--port", "0", "--slots", "2", "--tokens", "40", "--speed", "4"});
+  REQUIRE(solid.started());
+  const std::vector<std::string> args{
+      "--port", "0",
+      // speed=4 against speed=1: §7.1 scores speed/(active+1), so the FIRST
+      // attempt of a fresh conversation lands on `flaky` every time and the
+      // refused attempt is always the one this case is about.
+      "--backend",
+      "flaky=http://127.0.0.1:" + std::to_string(flaky.port()) + ",slots=2,speed=4",
+      "--backend",
+      "solid=http://127.0.0.1:" + std::to_string(solid.port()) + ",slots=2,speed=1",
+      "--retries", "2", "--status-interval", "0", "--ui-interval", "1"};
+  const std::unique_ptr<LmpProc> llmp = std::make_unique<LmpProc>(args);
+  REQUIRE(llmp->started());
+  REQUIRE(llmp->port() != 0);
+  REQUIRE_MSG(wait_backends_healthy(llmp->port(), latency(15000)),
+              "neither backend came UP:\n" + llmp->log_contents());
+
+  // The stream opens BEFORE the traffic, so the numbers read below are ticks on
+  // a lane that was already carrying the fleet — not a fresh connection's
+  // first-frame coincidence.
+  RawConn stream;
+  REQUIRE(stream.connect(llmp->port()));
+  REQUIRE(stream.get("/stats/stream"));
+  REQUIRE(stream.await_head(latency(5000)));
+  CHECK_EQ(stream.status(), 200);
+
+  std::unique_ptr<llmp::http::Client> sc;
+  auto doc = [&] { return http_get_json(stats_client(sc, llmp->port()), "/stats"); };
+
+  // The refused attempt: the client gets a 200, and the refusal is witnessed by
+  // the backend that refused it rather than by an absence anywhere else.
+  {
+    RawConn c;
+    REQUIRE(c.connect(llmp->port()));
+    REQUIRE(c.post("/v1/chat/completions", chat_body("refuse me", false)));
+    REQUIRE(c.await_complete(latency(30000)));
+    CHECK_EQ(c.status(), 200);
+  }
+  auto flaky_ctl = mtest::make_client(flaky.port());
+  CHECK_EQ_MSG(state_int(flaky_ctl, "dropped_before_head"), int64_t{1},
+               "--fail-before-head never refused anything, so no attempt was left "
+               "behind to residue on and the case would prove nothing");
+  {
+    const Value d = doc();
+    REQUIRE(d.at("recent").is_array());
+    REQUIRE(d.at("recent").size() >= 1);
+    const Value& rec = d.at("recent").at(0);  // newest first (§2)
+    CHECK_TRUE(rec.at("retried").as_bool(false));               // §7.3: it retried…
+    CHECK_EQ(rec.at("backend").as_string(""), std::string("solid"));  // …onto solid
+    CHECK_EQ(d.at("requests_in_flight").as_int(-1), int64_t{0});      // and it ended
+  }
+
+  // Now the number itself, with a request demonstrably running on `solid`.
+  RawConn held;
+  REQUIRE(held.connect(llmp->port()));
+  REQUIRE(held.post("/v1/chat/completions", chat_body("hold a slot", true)));
+  REQUIRE(held.await_head(latency(20000)));
+  CHECK_EQ(held.status(), 200);
+  {
+    // flaky is DOWN by now (§7.3 marks a transport failure before the head
+    // immediately), so this stream can only be on `solid` — and the read below
+    // asserts that rather than assuming it, because a busy slot that never
+    // arrives would make every zero beside it meaningless.
+    const auto busy = wait_until(
+        [&] { return active_of(doc(), "solid") == 1; }, latency(10000));
+    // Without a demonstrably busy card, every zero beside it would be vacuous.
+    REQUIRE_MSG(busy, "a running stream never reached backends[].active:\n" +
+                          llmp::json::dump(doc()));
+    const Value d = doc();
+    CHECK_EQ(active_of(d, "solid"), int64_t{1});
+    // The #14 residue would be HERE: one refused attempt, one phantom busy slot
+    // on the backend that is now carrying nothing.
+    CHECK_EQ(active_of(d, "flaky"), int64_t{0});
+    CHECK_EQ(d.at("requests_in_flight").as_int(-1), int64_t{1});
+    // The tick envelope, which is what the page actually renders. One builder
+    // serves both (§5.3), and this is the assertion that keeps it that way: a
+    // tick disagreeing with GET /stats would be the same bug in the hat the
+    // operator reads. `ready` waits for the frame that shows the stream running
+    // — a frame from before it would say nothing about it.
+    const Value tick = tick_where(stream, [](const Value& t) {
+      return active_of(t, "solid") == 1;
+    });
+    REQUIRE_MSG(tick.is_object(),
+                "no tick ever showed the running stream on solid:\n" +
+                    llmp::json::dump(doc()));
+    CHECK_EQ(active_of(tick, "solid"), int64_t{1});
+    CHECK_EQ(active_of(tick, "flaky"), int64_t{0});
+    CHECK_EQ(tick.at("requests_in_flight").as_int(-1), int64_t{1});
+  }
+
+  REQUIRE(held.await_complete(latency(60000)));  // the stream finishes by itself
+  const auto idle = wait_until(
+      [&] {
+        const Value d = doc();
+        return d.at("requests_in_flight").as_int(-1) == 0 &&
+               active_of(d, "flaky") == 0 && active_of(d, "solid") == 0;
+      },
+      latency(20000));
+  CHECK_TRUE(idle);
+  // The values rather than the wait, so a failure says WHICH card kept the slot.
+  CHECK_EQ_MSG(active_of(doc(), "flaky"), int64_t{0},
+               "a phantom busy slot survived on the refused backend");
+  CHECK_EQ_MSG(active_of(doc(), "solid"), int64_t{0},
+               "a busy slot survived the request that finished");
+  // And the page converges on the same idle fleet. The frame is chosen by the
+  // root's own count, not by the fields under test: a stuck `active` is exactly
+  // the residue that would keep this wait from ever finding such a frame.
+  const Value tick = tick_where(stream, [](const Value& t) {
+    return t.at("requests_in_flight").as_int(-1) == 0;
+  });
+  REQUIRE_MSG(tick.is_object(),
+              "no tick reported an idle fleet:\n" + llmp::json::dump(doc()));
+  CHECK_EQ(active_of(tick, "flaky"), int64_t{0});
+  CHECK_EQ(active_of(tick, "solid"), int64_t{0});
 }
 
 int main(int argc, char** argv) {

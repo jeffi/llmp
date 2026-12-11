@@ -524,7 +524,13 @@ exactly this; the pinned list is shared across llmp variants — identical
 golden in the threaded and future poll builds): per-backend
 `{name, url, slots, active, queued, healthy, warm_holder, last_error,
 down_since, tps_now, tok_per_s_ewma, erase_count, oldest_lease_age_s}`
-(`tps_now` = sum of live-request estimates; `tok_per_s_ewma` = EWMA over
+(`active` = requests the backend is RUNNING at the instant the document was
+built — a count of live state (the core leases where the app pulls that gauge via
+C18, the `live` sessions bound to the backend where it does not), never a total
+accrued from events: §7.3 emits `EvRequestStart` per attempt and `EvRequestDone`
+once, so an accrued Start/Done figure kept a busy slot for every retried request
+(#14, fixed v0.4.1). It follows that `sum(active)` and `requests_in_flight` are
+the same number by definition, not by luck; `tps_now` = sum of live-request estimates; `tok_per_s_ewma` = EWMA over
 completed `RequestRecord`s; feeds future measured routing;
 `oldest_lease_age_s` = age in seconds of the longest-held active lease on
 that backend, 0 when `active == 0` — wedged-request visibility, pure gauge,
@@ -553,7 +559,7 @@ did, in the same positions):**
 | `backends[].props_state` | why the backend fingerprint (line below) is empty when it is empty: `ok` \| `pending` \| `unavailable` \| `unsupported`. **Always a string, in every build** — the same ladder as `slots_state` MINUS `off`, because `/props` has no flag: it is fetched unconditionally, once per healthy epoch. `unsupported` means the backend answered 404/501 — a stock llama.cpp has no `/props` at all, so this is the honest word for "will never answer", not an error. |
 | `backends[].props_age_s` | age of the last read that produced (or carried) identity, in `t` units; `-1` when there is none to date. Grows freely on a healthy backend ON PURPOSE: props are fetched once at first health and again per down→up (a restart can change every field; a steady poll would re-pay ~11 KB for facts that do not move), so the age answers "when did we ask this backend who it is", and a growing age under `unavailable` says the fingerprint on screen is a memory. |
 | `backends[].props_note` | the failure or reason, verbatim from the poller (`props endpoint absent (HTTP 404)`, `ConnectTimeout`, …); empty when `props_state == "ok"`. An HTML error body gets the one-line reduction described under `slots_note`. |
-| `backends[].props` | the backend's own identity card, as reported by `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`. Present only when the read produced at least one fact — a backend that answered 200 with an empty object said nothing, which `props_state` states instead of an invented fingerprint. `total_slots` is the slots the PROCESS started with (`-1` = not reported: stock llama.cpp does not report it), the one fact no other endpoint reveals and the reason the read exists — every busy-bar denominator in the dashboard follows the CONFIG `slots=N`, and a disagreement between the two is an operator-facing surprise, not a curiosity: the poller emits one `EvAlert{slot_count_mismatch}` per backend per transition into disagreement. The document is NOT llama.cpp-standard (measured 2026-12-08: the live fleet answers it from a rewritten wrapper, 94% of the body `chat_template`), so the parse is tolerant — fields are read only when present and well-typed, wrong-typed reads as unreported, and `chat_template` is dropped AT THE PARSE BOUNDARY and never reaches a document, a log or the cache. |
+| `backends[].props` | the backend's own identity card, as reported by `GET /props`: `{build_info, model_alias, total_slots, n_ctx, vision, sleeping}`. Present only when the read produced at least one fact — a backend that answered 200 with an empty object said nothing, which `props_state` states instead of an invented fingerprint. `total_slots` is the slots the PROCESS started with (`-1` = not reported: stock llama.cpp does not report it), the one fact no other endpoint reveals and the reason the read exists — every busy-bar denominator in the dashboard follows the CONFIG `slots=N`, and a disagreement between the two is printed on the card beside the rest of the identity line (`config slots=1 · backend 4`, deliberately unhighlighted: a backend started with more `-np` than llmp is told to use is often a deliberate cap, so this is a fact to read, not an anomaly to announce). The document is NOT llama.cpp-standard (measured 2026-12-08: the live fleet answers it from a rewritten wrapper, 94% of the body `chat_template`), so the parse is tolerant — fields are read only when present and well-typed, wrong-typed reads as unreported, and `chat_template` is dropped AT THE PARSE BOUNDARY and never reaches a document, a log or the cache. |
 | `backends[].metrics_state` | why the backend scoreboard is empty when it is empty: `off` \| `pending` \| `unavailable` \| `unsupported` \| `ok`. **Always a string, in every build.** The full `slots_state` ladder, because this read HAS a flag (`--ui-backend-metrics`, default off) and `off` is the honest word for a default build. `unsupported` here carries a wider meaning than on the two rows above: no `/metrics` route (`404`/`501`) AND a `200` in **Prometheus text** both latch, since a stock `llama-server` built `--metrics` answers this route in a format llmp does not read — "will never answer JSON here", a fact about the build, asked once, ever. |
 | `backends[].metrics_age_s` | age of the last read that produced (or carried) scoreboard numbers, in `t` units; `-1` when there is none to date. Unlike `props_age_s` this is a real poll age — these values move — so a growing one says the scoreboard on screen is a memory, and `meta.ui_backend_metrics_interval_s` beside it is what tells "read 26 s ago" apart from a stalled poller. |
 | `backends[].metrics_note` | the failure or reason, verbatim from the poller (`metrics endpoint answers Prometheus text, not JSON`, `HTTP 500`, `ConnectTimeout`, `HTTP 404: Cannot GET /metrics`, …); empty when `metrics_state == "ok"`. An HTML error body gets the one-line reduction described under `slots_note` — measured 2026-12-10, where a Strata 0.1.57 box with no `/metrics` route answered the dashboard's quiet line with Express's whole error page. |
@@ -636,11 +642,11 @@ using StatusEvent = std::variant<
                      //  all_backends_down, erase_failed, slots_unsupported,
                      //  evict_queue_overflow, probe_iteration_overrun,
                      //  state_write_failed (M6b §5.6), perf_drift_suspect
-                     //  (M6c perf.md §3: Warn rising edge, Info recovery),
-                     //  slot_count_mismatch (v0.4: backend's /props total_slots
-                     //  disagrees with config slots, once per transition into
-                     //  disagreement — the busy-bar denominators follow config)
-                     //  (from Router/adapters/ticker/HealthPoller/app)
+                     //  (M6c perf.md §3: Warn rising edge, Info recovery)
+                     //  (from Router/adapters/ticker/HealthPoller/app).
+                     //  Retired v0.4.1: slot_count_mismatch — a /props
+                     //  total_slots that disagrees with config slots is a card
+                     //  fact the dashboard prints, not something to announce
   EvSessionBound,    // {session, backend, reason: prefix|load|spill}
   EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
 class StatusSink { virtual void emit(const StatusEvent&) = 0; };  // non-blocking

@@ -47,13 +47,17 @@ struct EvAlert         { std::string code /* all_backends_down|erase_failed|
                                            slots_unsupported|evict_queue_overflow|
                                            probe_iteration_overrun|
                                            state_write_failed|
-                                           perf_drift_suspect|
-                                           slot_count_mismatch */,
+                                           perf_drift_suspect */,
                          util::LogLevel severity; std::string detail; };
                          // code list is SHARED across llmp variants (additive);
                          // the poll variant additionally produces loop_exception,
                          // loop_stall and bp_stall — reactor producers defined there
-                         // (llmp-spec §5.4)
+                         // (llmp-spec §5.4). slot_count_mismatch was RETIRED in
+                         // v0.4.1: a /props total_slots that disagrees with the
+                         // config is printed on the backend's card, not announced
+                         // (modules/llamacpp.md §1) — a retired code is a
+                         // subtraction no JSONL reader can trip over, since a
+                         // reader that keys on codes ignores what never arrives.
 struct EvSessionBound  { std::string session, backend, reason /*prefix|load|spill*/; };
 struct EvSessionEvicted{ std::string session, backend, reason /*ttl|lru|backend_down*/; };
 using StatusEvent = std::variant<EvBackendState, EvRequestStart, EvRequestProgress,
@@ -88,7 +92,16 @@ class StatusModel : public StatusSink {          // thread-safe
   };
   struct BindingInfo { std::string session /* truncated */, backend;
                        size_t depth; util::TimePoint last_seen; };
-  struct BackendSnap { std::string name, url; int slots, active, queued;
+  struct BackendSnap { std::string name, url; int slots,
+                       int active,   // requests RUNNING here right now, always a
+                       // COUNT of a state and never a total accrued from events:
+                       // the C18 lease count where the app pulls that gauge, the
+                       // `live` sessions bound to the backend where it does not.
+                       // An accrued Start/Done total was #14 — Start fires per
+                       // attempt, Done once (§7.3), so a retried request kept a
+                       // busy slot for the life of the process.
+                       int queued;   // gauge PUSH (absolute depth), so it is
+                       // self-correcting in a way a counter of events is not
                        bool healthy; std::string warm_holder, last_error;
                        util::TimePoint last_ok, last_down_since /*epoch if up*/;
                        double tps_now;         // sum of live reqs on this backend
@@ -386,6 +399,15 @@ dashboard label now say `usd_priced` because that is what it is: the older
     waited for a read would miss every burst that opened and closed between two
     snapshots. Per backend it counts that backend's live sessions; the fleet counts
     `live.size()`, which is what `in_flight` reports at the same instant.
+  - The per-backend **`active`** comes from the same live map for every row the
+    events alone create, for the same reason and since the same reasoning (#14).
+    It used to be a mirror of Start/Done, which are events this module documents
+    as UNPAIRED two lines above: a Start per attempt, a Done once, so the mirror
+    kept the difference and a fleet showed busy slots on backends carrying no
+    traffic. Where the app pulls the lease count (C18, `Router::snapshot`) the row
+    already said this, and after v0.4.1 both sources agree by construction — the
+    gauge counts the leases, the derivation counts the sessions those leases
+    belong to. `test_a_retried_attempt_leaves_no_busy_slot` pins it.
   - The ledger's token figures are the upstream's own (`prompt_n`, `cache_n`) —
     summed into `tokens_in`, because they are siblings and not a part and a whole
     (§2.5) — so `requests_timed` is carried as their denominator: prompt counts exist only when
