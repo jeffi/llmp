@@ -759,10 +759,10 @@ int main(int argc, char** argv) {
   // set_slots_cache() hands it out where the poller is built.
   llamacpp::SlotsCache slots_cache;
   // The backend identity cache (v0.4, /props). Same reader/writer split as the
-  // KV cache — gauge pull reads, poller thread writes — but unconditional:
-  // one static fetch per backend per healthy epoch is cheap enough that no
-  // flag is needed, and the console alert it can raise (slot_count_mismatch)
-  // is worth having on a headless llmp too.
+  // KV cache — gauge pull reads, poller thread writes — but unconditional: one
+  // static fetch per backend per healthy epoch is cheap enough that no flag is
+  // needed, and the answer belongs in /stats for the operator who runs llmp
+  // without a page and curls it.
   llamacpp::PropsCache props_cache;
   // The backend scoreboard cache (v0.4, --ui-backend-metrics DEFAULT OFF).
   // Wired unconditionally like the KV cache — the POLLER gates on the flag;

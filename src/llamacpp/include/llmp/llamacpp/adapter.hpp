@@ -210,10 +210,11 @@ class HealthPoller {               // drives probes for all backends on a ticker
   // restart can change every field and a steady poll would re-pay 11 KB for
   // facts that do not move (props.hpp). Same NOT-WIRED-UNLESS-SET contract as
   // the slots cache, same single-writer/C18-reader shape. A config `slots=N`
-  // that disagrees with the backend's own `total_slots` emits one
-  // EvAlert{slot_count_mismatch} per backend per disagreement — the dashboard's
-  // busy-bar denominators follow the CONFIG number, and only /props can say
-  // the process disagrees with it.
+  // that disagrees with the backend's own `total_slots` is CARRIED in the entry
+  // and rendered by the dashboard beside the rest of the card; it is not an
+  // alert kind (v0.4.1) — only /props can say the process disagrees with the
+  // config, and the operator who wants that reading is already looking at the
+  // card. The disagreement never touches routing.
   void set_props_cache(PropsCache* cache) { props_ = cache; }
 
   // Backend scoreboard (v0.4, --ui-backend-metrics default OFF): polls GET
@@ -267,10 +268,8 @@ class HealthPoller {               // drives probes for all backends on a ticker
     bool slots_unsupported = false;
     // ---- v0.4 /props: one fetch per healthy epoch (consumed even when the
     // read failed — a 500-on-GET is a fact for this epoch, retried at the
-    // next down→up, never hammered per tick), and the mismatch latch that
-    // keeps the alert to one per transition into disagreement.
+    // next down→up, never hammered per tick).
     bool props_fetched = false;
-    bool slot_mismatch_latched = false;
     // ---- v0.4 /metrics (--ui-backend-metrics): the polled cadence and the
     // unsupported latch, exactly the slots pair above.
     util::TimePoint next_metrics_due{};

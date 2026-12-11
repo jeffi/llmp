@@ -2,8 +2,9 @@
 // pinned here: the TOLERANT parse of a NON-standard document (the live fleet's
 // /props is a rewritten wrapper's; stock llama.cpp has no route at all), the
 // ONE-fetch-per-healthy-epoch cadence (restart re-asks, uptime does not), and
-// the slot-count mismatch alert (the config's `slots=N` versus the process's
-// own `total_slots` — the fact /props exists to tell llmp).
+// what the slot-count disagreement does NOT do (the config's `slots=N` versus
+// the process's own `total_slots` is a number the card prints — since v0.4.1 it
+// alerts on nothing, and that stays true across every transition).
 // Golden payloads run on the scripted CannedServer (the real http::Client::probe
 // talks to it, llamacpp §4); the live leg replays the captured Strata shape
 // through mockllama --props-shape strata.
@@ -348,12 +349,17 @@ TEST(test_props_no_cache_no_traffic) {
 
 // ------------------------------------------------------------ test_props_alert
 
-TEST(test_props_slot_mismatch_alert) {
+TEST(test_props_slot_mismatch_is_a_card_fact_not_an_alert) {
   // The config grants slots=1 (PollerEnv default); the process reports
-  // total_slots=4. One alert per transition INTO disagreement — reboots that
-  // keep disagreeing stay quiet, a corrected fleet clears the latch, and a
-  // NEW disagreement speaks again. Routing is untouched throughout: this is
-  // a panel fact, not a health fact.
+  // total_slots=4 — the exact case that used to raise
+  // EvAlert{slot_count_mismatch} once per transition into disagreement. v0.4.1
+  // retired it: a backend started with more `-np` than llmp is told to use is
+  // very often deliberate (cap admission, keep the extra slots for cache
+  // warmth), so the alert fired on every restart of a fleet that was exactly as
+  // intended, while the number itself is printed on the card. What is pinned is
+  // therefore that the transitions walk WITHOUT ever producing the code — gone,
+  // not merely quiet today — and that the read keeps carrying the fact the
+  // dashboard renders and health stays a stranger to it.
   Flippable f;
   f.total_slots.store(4);
   CannedServer srv(make_handler(f));
@@ -366,40 +372,28 @@ TEST(test_props_slot_mismatch_alert) {
   poller.set_props_cache(&cache);
 
   poller.tick(t_at(0));
-  CHECK_EQ(env.sink.count_alert("slot_count_mismatch"), std::size_t{1});
-  const auto* a = std::get_if<status::EvAlert>(&env.sink.evs.back());
-  REQUIRE(a != nullptr);
-  CHECK_CONTAINS(a->detail, "total_slots=4");
-  CHECK_CONTAINS(a->detail, "slots=1");
-  CHECK(env.healthy(1, t_at(0)));  // the disagreement never affects routing
+  const PropsCache::Entry e = cache.get("b1");
+  CHECK(e.state == PropsCache::State::Ok);
+  CHECK_EQ(e.props.total_slots, int64_t{4});  // the number the card prints
+  CHECK(env.healthy(1, t_at(0)));             // and never a health fact
+  CHECK_EQ(env.sink.count_alert("slot_count_mismatch"), std::size_t{0});
 
-  // Still down→up with the same mismatch: silent (one alert per transition).
+  // Down→up asks again, because a restart can change the number — a NEW
+  // disagreement on a different value, still silent, still routing-neutral.
   f.health_down.store(true);
   poller.tick(t_at(1000));
   f.health_down.store(false);
-  poller.tick(t_at(2000));
-  CHECK_EQ(env.sink.count_alert("slot_count_mismatch"), std::size_t{1});
-
-  // The fleet gets honest (total_slots=1): latch clears, no alert.
-  f.total_slots.store(1);
-  f.health_down.store(true);
-  poller.tick(t_at(3000));
-  f.health_down.store(false);
-  poller.tick(t_at(4000));
-  CHECK_EQ(env.sink.count_alert("slot_count_mismatch"), std::size_t{1});
-
-  // And a NEW disagreement after that alerts again.
   f.total_slots.store(8);
-  f.health_down.store(true);
-  poller.tick(t_at(5000));
-  f.health_down.store(false);
-  poller.tick(t_at(6000));
-  CHECK_EQ(env.sink.count_alert("slot_count_mismatch"), std::size_t{2});
+  poller.tick(t_at(2000));
+  CHECK_EQ(cache.get("b1").props.total_slots, int64_t{8});
+  CHECK_EQ(env.sink.count_alert("slot_count_mismatch"), std::size_t{0});
+  CHECK(env.healthy(1, t_at(2000)));
 }
 
 TEST(test_props_unsupported_never_alerts) {
-  // A stock server with no /props is not a mismatch: no total_slots, so the
-  // comparison has no operand and the console stays quiet about it.
+  // A stock server with no /props is not a mismatch either: no total_slots, so
+  // the comparison has no operand. The state says `unsupported` with its note,
+  // and no alert of any kind is emitted.
   Flippable f;
   f.props_mode.store(2);  // 404
   CannedServer srv(make_handler(f));

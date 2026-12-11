@@ -47,13 +47,17 @@ struct EvAlert         { std::string code /* all_backends_down|erase_failed|
                                            slots_unsupported|evict_queue_overflow|
                                            probe_iteration_overrun|
                                            state_write_failed|
-                                           perf_drift_suspect|
-                                           slot_count_mismatch */,
+                                           perf_drift_suspect */,
                          util::LogLevel severity; std::string detail; };
                          // code list is SHARED across llmp variants (additive);
                          // the poll variant additionally produces loop_exception,
                          // loop_stall and bp_stall — reactor producers defined there
-                         // (llmp-spec §5.4)
+                         // (llmp-spec §5.4). slot_count_mismatch was RETIRED in
+                         // v0.4.1: a /props total_slots that disagrees with the
+                         // config is printed on the backend's card, not announced
+                         // (modules/llamacpp.md §1) — a retired code is a
+                         // subtraction no JSONL reader can trip over, since a
+                         // reader that keys on codes ignores what never arrives.
 struct EvSessionBound  { std::string session, backend, reason /*prefix|load|spill*/; };
 struct EvSessionEvicted{ std::string session, backend, reason /*ttl|lru|backend_down*/; };
 using StatusEvent = std::variant<EvBackendState, EvRequestStart, EvRequestProgress,

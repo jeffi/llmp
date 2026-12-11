@@ -294,27 +294,16 @@ void HealthPoller::poll_props(
         break;
     }
 
-    // The one number here that the config can get wrong quietly: a backend
-    // started with more slots than the config grants (or fewer). Every busy-
-    // bar denominator on the dashboard follows the CONFIG slots, so a
-    // disagreement is a real operator-facing surprise, not a curiosity.
-    // Emit ONCE per transition into disagreement; a corrected config or a
-    // restarted backend that agrees clears the latch silently.
-    if (e.props.total_slots >= 0 && i < opts_.backends.size()) {
-      const int configured = opts_.backends[i].slots;
-      const bool mismatch =
-          configured > 0 && e.props.total_slots != static_cast<int64_t>(configured);
-      if (mismatch && !st.slot_mismatch_latched) {
-        st.slot_mismatch_latched = true;
-        emit_alert("slot_count_mismatch",
-                   name + ": backend reports total_slots=" +
-                       std::to_string(e.props.total_slots) +
-                       " but config says slots=" + std::to_string(configured) +
-                       " (busy-bar denominators follow the config)");
-      } else if (!mismatch) {
-        st.slot_mismatch_latched = false;
-      }
-    }
+    // A config `slots=N` that disagrees with what the PROCESS reports is
+    // printed, not announced (v0.4.1): every busy-bar denominator follows the
+    // config, so the dashboard's identity line carries `config slots=1 ·
+    // backend 4` beside the rest of the card, unhighlighted. It is not an alert
+    // kind — a backend started with more `-np` than llmp is told to use is very
+    // often deliberate (a fleet whose compute does not scale past the first few
+    // streams keeps the extra slots for cache warmth and caps admission
+    // instead), and an operator who has read the line once learns nothing new
+    // from a console line about it on every restart. Routing never sees it: a
+    // panel fact is not a health fact.
     props_->put(name, std::move(e));
   }
 }

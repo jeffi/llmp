@@ -336,11 +336,13 @@ invent sentinels for.
     the answer. 500/timeouts never latch: that is a fact about right now.
   - **A failed fetch keeps the last good read with its real age** (SlotsCache's
     rule): "which build is this" is worth answering from a dated memory.
-  - **`EvAlert{slot_count_mismatch}` once per transition into disagreement**
-    between the backend's `total_slots` and the config's `slots=N`: every
-    busy-bar denominator on the dashboard follows the config number, so a
-    process started with a different `-np` is an operator-facing surprise —
-    and the console alert means a headless llmp sees it too. Routing is
+  - **A `total_slots` that disagrees with the config's `slots=N` is carried and
+    printed, not alerted** (v0.4.1 dropped `EvAlert{slot_count_mismatch}`): every
+    busy-bar denominator on the dashboard follows the config number, so the
+    identity line shows both when a process was started with a different `-np`.
+    Alerting on it was a false alarm more often than not — capping admission
+    below the slots a box has is a normal way to keep warm cache on compute that
+    stops scaling — and the reading is on the card either way. Routing is
     untouched: a panel fact is not a health fact.
 - **Backend scoreboard (`/metrics`, v0.4 — `--ui-backend-metrics`, DEFAULT
   OFF).** `HealthPoller::set_metrics_cache()` gives a poller somewhere to put the
