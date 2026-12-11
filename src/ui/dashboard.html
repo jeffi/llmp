@@ -190,7 +190,9 @@
     about itself.</p>
   <dl>
     <dt>slots</dt><dd>busy slots over configured slots — one slot is one request
-      this backend runs at once. More busy than configured means llmp is
+      this backend runs at once. Counted from the requests running now, so it
+      empties when they empty: a request this backend refused and llmp finished
+      elsewhere leaves no slot behind. More busy than configured means llmp is
       relaying more than the backend advertised, which the bar draws too.</dd>
     <dt>queued</dt><dd>callers waiting for a slot on this backend.</dd>
     <dt>tok/s</dt><dd>completion tokens/s this backend relayed, counted over the

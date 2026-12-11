@@ -16,6 +16,9 @@
 //   POST     /slots/{id}?action=erase    clear slot cache (+erase_count)
 //   POST     /v1/chat/completions        SSE (--speed pacing) or full object
 //   POST     /v1/completions             same, text-completion shapes
+//      (both are closed with ZERO response bytes under --fail-before-head,
+//       while every read above keeps answering 200 — the §7.3 pre-head failure
+//       on a backend the poller still calls healthy)
 //   GET|HEAD /control/release?n=N        complete oldest N held requests
 //   GET|HEAD /control/state              live JSON (same fields as --state-file)
 // Control endpoints are always mounted on the main port; with --control-port P
@@ -142,6 +145,14 @@ struct Cfg {
   int64_t metrics_output_tokens = 877611;
 
   bool fail_hang = false;
+  // The §7.3 retry window as a mode: /health, /props, /metrics, /slots and
+  // /v1/models all answer normally, while every model POST dies with ZERO
+  // response bytes. A backend can therefore be HEALTHY at admission and still
+  // refuse the proxied request before the head — the restarting/wedging
+  // llama-server that §7.3 says produces a retry (and the window #14 needed;
+  // --fail-connect cannot stand in, because a backend that never answers
+  // /health is never admitted and so never emits a Start at all).
+  bool fail_before_head = false;
   int64_t fail_after = 0;         // 0 = disabled
   bool echo_session = false;
   std::string state_file;
@@ -338,6 +349,9 @@ struct Mock {
   uint64_t requests_total = 0;
   uint64_t health_probe_count = 0;
   uint64_t erase_count = 0;
+  // --fail-before-head: model POSTs closed with no head. The witness that a
+  // test's retry was caused by the mode and not by something else on the box.
+  uint64_t dropped_before_head = 0;
   std::atomic<int> active_requests{0};
 
   // slot gate: enforces --slots concurrency, excess queued FIFO forever (§2)
@@ -817,6 +831,7 @@ json::Value state_json() {
   v["requests_total"] = json::Value(static_cast<int64_t>(g_mock.requests_total));
   v["health_probe_count"] = json::Value(static_cast<int64_t>(g_mock.health_probe_count));
   v["erase_count"] = json::Value(static_cast<int64_t>(g_mock.erase_count));
+  v["dropped_before_head"] = json::Value(static_cast<int64_t>(g_mock.dropped_before_head));
   lk.unlock();
   {
     std::lock_guard<std::mutex> gl(g_mock.gate_mtx);
@@ -1054,6 +1069,35 @@ bool handle_control(Request& req, Sink& sink) {
   return false;
 }
 
+// --fail-before-head's answer to a model POST: NOTHING on the wire, then the
+// connection closes. The public Sink surface has no "refuse" verb — finish()
+// writes a defensive 200 when no head was written — so the write-abort
+// predicate does it instead: net::write_all() consults the predicate BEFORE its
+// first write (src/http/src/net.cpp), so the defensive head inside write_chunk
+// never gets serialized, gone_ latches, finish() sees gone_ and writes nothing
+// either, and the worker closes the fd (src/http/src/server.cpp admit()). The
+// peer gets EOF on a socket it has just written its body into: exactly what
+// http::Client reports as RecvEof, the §7.3 "transport failure before the head"
+// that makes the proxy retry on another backend.
+void close_without_head(Sink& sink) {
+  {
+    std::lock_guard<std::mutex> lk(g_mock.stats_mtx);
+    ++g_mock.dropped_before_head;
+  }
+  util::log(util::LogLevel::Info, kModule,
+            "closing a model request before the head (--fail-before-head)");
+  sink.set_write_abort([] { return true; });
+  sink.write_chunk(bs("x"));  // → write_head(200) → aborted → gone_, no bytes
+}
+
+// A model request is the inference surface only: /v1/models, /health, /props,
+// /metrics, /slots and /control/* keep answering under --fail-before-head,
+// because the whole point of the mode is a backend the health poller still
+// believes in.
+bool is_generate_path(std::string_view path) {
+  return path == "/v1/chat/completions" || path == "/v1/completions";
+}
+
 void handle_main(Request&& req, Sink& sink) {
   note_request(req);
   const std::string& path = req.path;
@@ -1067,6 +1111,15 @@ void handle_main(Request&& req, Sink& sink) {
     while (!util::stop_requested().load(std::memory_order_relaxed) && !sink.probe_hangup())
       sleep_ms(25);
     return;  // no head written; the connection just dies
+  }
+
+  // --fail-before-head: die on the MODEL surface only, before any byte of a
+  // head, while /health and the other reads above keep answering. That gap is
+  // what §7.3 arms the retry for — a backend that is healthy at admission and
+  // refuses the proxied POST a moment later.
+  if (g_cfg.fail_before_head && is_generate_path(path)) {
+    close_without_head(sink);
+    return;
   }
 
   if (path == "/health") {
@@ -1134,7 +1187,11 @@ void usage() {
       "                 [--metrics-tok-s F] [--metrics-requests N]\n"
       "                 [--metrics-prompt-tokens N] [--metrics-reused N]\n"
       "                 [--metrics-output-tokens N]\n"
-      "                 [--fail-hang] [--fail-after N] [--echo-session]\n"
+      "                 [--fail-hang] [--fail-after N] [--fail-before-head]\n"
+      "                  (--fail-before-head: /health, /props, /metrics, /slots and\n"
+      "                  /v1/models answer, every model POST is closed with ZERO\n"
+      "                  response bytes = the §7.3 pre-head transport failure)\n"
+      "                 [--echo-session]\n"
       "                 [--state-file PATH] [--sse-ping-interval MS]\n"
       "                 [--log-level L] [--help]\n");
 }
@@ -1348,6 +1405,8 @@ bool parse_args(int argc, char** argv) {
       g_cfg.metrics_tok_s = v;
     } else if (key == "--fail-hang") {
       g_cfg.fail_hang = true;
+    } else if (key == "--fail-before-head") {
+      g_cfg.fail_before_head = true;
     } else if (key == "--echo-session") {
       g_cfg.echo_session = true;
     } else {

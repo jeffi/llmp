@@ -95,7 +95,17 @@ void StatusModel::emit(const StatusEvent& ev) {
             b.last_error = e.detail;  // "backend taddy-2 DOWN (connect refused)"
           }
         } else if constexpr (std::is_same_v<E, EvRequestStart>) {
-          mirror_for(e.backend).active += 1;
+          // NO `active += 1` here (#14). Start fires PER ATTEMPT and Done ONCE
+          // (§7.3, pipeline.cpp "per-attempt Start"): a Start/Done increment
+          // pair kept +1 for every request that retried, for the life of the
+          // process, and when the retry chose another backend the residue
+          // landed on the one that REFUSED the connect — a permanent busy slot
+          // on a backend carrying no traffic. §7.3 makes that normal operation
+          // rather than an incident corner: any transport failure before the
+          // response head retries, which is exactly what a restarting or
+          // wedging llama-server does. The event contract is untouched (§5.4
+          // keeps Start per attempt — it is what makes a failover visible in
+          // `live`); the DERIVATION is what changes, in snapshot()'s merge.
           auto& lr = s.live[e.session];  // Start replaces any stale entry
           lr.session = e.session;
           lr.backend = e.backend;
@@ -112,7 +122,10 @@ void StatusModel::emit(const StatusEvent& ev) {
           // request, and the peak means the same thing as the in_flight the
           // snapshot reports. Sampled at the transition because a high-water
           // mark that waited for a read would miss every burst that opened and
-          // closed in between (v0.3 dashboard, §5.3 totals.peak_active).
+          // closed in between (v0.3 dashboard, §5.3 totals.peak_active). This
+          // is also the reasoning that moved `active` itself to the same source
+          // in v0.4.1 — the counter this comment was avoiding is the one #14
+          // found drifting.
           int on_backend = 0;
           for (const auto& [who, lr_now] : s.live)
             if (lr_now.backend == e.backend) on_backend += 1;
@@ -153,7 +166,10 @@ void StatusModel::emit(const StatusEvent& ev) {
               it != s.live.end() ? it->second.tokens : 0;
           if (it != s.live.end()) s.live.erase(it);               // Start creates
           auto& b = mirror_for(e.backend);                        // + closes an
-          if (b.active > 0) b.active -= 1;                        // ephemeral
+          // ephemeral entry. And because `active` is DERIVED from `live`
+          // (#14), that erase IS the decrement: nothing is left to keep in
+          // step with events that arrive unpaired (§7.3 — Start per attempt,
+          // Done once), so nothing can drift.
           // The rest of this request's tokens reached the load meters here: a
           // stream reports every event already (fresh == 0), a one-shot response
           // emits NO Progress at all and arrives whole.
@@ -275,6 +291,19 @@ StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
   HeldGuard held;
   const auto& st = impl_;
 
+  // Requests RUNNING on a backend, counted from the session-keyed `live` map
+  // rather than mirrored from events (#14). The map is keyed by SESSION, so
+  // the per-attempt Start of a retry (§7.3) re-binds one entry instead of
+  // adding a second unit of "busy", and Done removes it exactly once. Same
+  // precedent as totals.peak_active (EvRequestStart) and tps_now (below);
+  // bounded work — the map is capped at kLiveCap.
+  auto live_on = [&st](const std::string& name) {
+    int n = 0;
+    for (const auto& [who, lr] : st.live)
+      if (lr.backend == name) n += 1;
+    return n;
+  };
+
   for (const auto& [name, m] : st.backends) {
     BackendSnap* bs = nullptr;
     for (auto& b : s.backends)
@@ -285,15 +314,20 @@ StatusModel::Snapshot StatusModel::snapshot(util::TimePoint now) const {
       bs->name = name;
       bs->url = m.url;
       bs->slots = m.slots;
-      bs->active = m.active;
-      bs->queued = m.queued;
+      bs->active = live_on(name);        // counted at the read, never accrued
+      bs->queued = m.queued;             // gauge PUSH (absolute depth) — and so
+      // self-correcting, which is the whole difference from `active`: a level
+      // rewrites itself, a counter of unpaired events does not (§5.3).
       bs->warm_holder = m.warm_holder;
       bs->erase_count = 0;             // gauge pull (C18) — none supplied
       bs->oldest_lease_age_s = 0.0;    // gauge pull (C18) — none supplied
       bs->tps_now = 0.0;
     }  // gauge-owned entry keeps url/slots/active/queued/warm_holder/
-    // erase_count/oldest_lease_age_s from C18. Event-bus-owned fields always
-    // win — health truth flows via C9 only:
+    // erase_count/oldest_lease_age_s from C18 — and that is no precedence
+    // contest over `active`, because the two now count the same thing: the
+    // gauge reports the leases themselves (RAII, so it cannot leak), the
+    // derivation above counts the sessions those leases belong to. Event-bus-
+    // owned fields always win — health truth flows via C9 only:
     bs->healthy = m.healthy_seen ? m.healthy : false;  // Unknown → unhealthy
     bs->last_error = m.last_error;                     // (§7.4 not a candidate)
     bs->last_ok = m.last_ok;

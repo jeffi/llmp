@@ -456,7 +456,7 @@ cost them the data they came for:
 | `name` | backend name as given in `--backend` | `"jaguar"` |
 | `url` | backend base URL | `"http://127.0.0.1:18001"` |
 | `slots` | advertised capacity (`-np N`) used for admission | `2` |
-| `active` | leases held right now (in-flight proxied requests) | `1` |
+| `active` | requests this backend is running **right now** — a count of live requests, so it falls back to 0 when they finish, including ones llmp retried onto another backend after this one refused | `1` |
 | `queued` | tickets waiting on **this** backend's bound FIFO | `1` |
 | `healthy` | health state; `false` excludes it from routing immediately | `true` |
 | `warm_holder` | session whose KV cache this backend holds warm (set at admit, refreshed at release; `""` = none) | `"p3f7d9a1c55e02b8"` |

@@ -524,7 +524,13 @@ exactly this; the pinned list is shared across llmp variants — identical
 golden in the threaded and future poll builds): per-backend
 `{name, url, slots, active, queued, healthy, warm_holder, last_error,
 down_since, tps_now, tok_per_s_ewma, erase_count, oldest_lease_age_s}`
-(`tps_now` = sum of live-request estimates; `tok_per_s_ewma` = EWMA over
+(`active` = requests the backend is RUNNING at the instant the document was
+built — a count of live state (the core leases where the app pulls that gauge via
+C18, the `live` sessions bound to the backend where it does not), never a total
+accrued from events: §7.3 emits `EvRequestStart` per attempt and `EvRequestDone`
+once, so an accrued Start/Done figure kept a busy slot for every retried request
+(#14, fixed v0.4.1). It follows that `sum(active)` and `requests_in_flight` are
+the same number by definition, not by luck; `tps_now` = sum of live-request estimates; `tok_per_s_ewma` = EWMA over
 completed `RequestRecord`s; feeds future measured routing;
 `oldest_lease_age_s` = age in seconds of the longest-held active lease on
 that backend, 0 when `active == 0` — wedged-request visibility, pure gauge,
