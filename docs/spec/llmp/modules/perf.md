@@ -79,7 +79,9 @@ app ticker (T3), which owns the clock the model never reads.
   `R = ln(1.4)²`, plus `(ln 2)²` when `k > 1` with no curve fit: the 1/k
   assumption is unverified there); **O2** — scoreboard deltas
   (`observe_scoreboard`): `Δoutput ÷ Δdecode` over the interval since the
-  last moved read, divided by the k̄ integrated from `observe_activity`,
+  last moved read — per-slot seconds, so it IS a per-slot decode rate —
+  inverted to solo through the curve ratio at the k̄ integrated from
+  `observe_activity` (k̄ < 1 ⇒ no attribution ⇒ the sample is discarded),
   weighted `R = ln(1.4)² / max(1, Δtokens/64)`; a counter DECREASE resets
   the baseline (restart), never a negative sample. **Trust** is computed
   at read: `n_eff = (ln 2)²/s2 ≥ 5` (Schmitt: a trusted estimate holds to

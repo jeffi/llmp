@@ -27,6 +27,23 @@ double age_seconds(util::TimePoint last, util::TimePoint now) {
   return s > 0.0 ? s : 0.0;
 }
 
+// ---- measured tier constants (perf.md §3, llmp-spec §7.1, decision #39) ------
+const double kLn2 = 0.69314718055994530942;  // ln 2
+const double kPriorVar = kLn2 * kLn2;        // prior σ_ln = ln 2: "factor-2 sure"
+const double kProcessQ = kPriorVar / 1800.0;  // random-walk variance per SECOND
+                                              // of silence (30 min to double
+                                              // uncertainty once)
+const double kRBase = std::log(1.4) * std::log(1.4);  // ln(1.4)²: the spread
+                                              // ONE decode sample can
+                                              // honestly claim (run-to-run)
+const double kTrustHi = 5.0;  // trust gate: n_eff = (ln 2)²/s2 ≥ 5 …
+const double kTrustLo = 3.0;  // … Schmitt: once trusted, holds to 3 (a flip
+                              // per sample at the boundary would thrash
+                              // placement — perf.md §3)
+const double kTrustAgeS = 300.0;  // last observation older ⇒ demote NOW: a
+                                  // fleet that stopped talking is not trusted
+                                  // on old news (probes re-open the gate)
+
 // The frozen json::Value API has no array-append (json.md §1) — established
 // doctrine (status/view.cpp, mockllama): compose via dump→concat→parse.
 json::Value array_of(const std::vector<json::Value>& elems) {
@@ -85,6 +102,22 @@ void PerfModel::ingest(const std::string& backend, const Sample& s,
     else if (s.k_admit > 0) b = s.k_admit;
     else if (s.k_end > 0) b = s.k_end;
     const int k = std::clamp(b, 1, cfg_.max_bins);
+    // M7 O1 (§7.1): every binned observation ALSO informs the solo-rate
+    // posterior — inverted to solo through the CURRENT curve (computed
+    // before this sample moves any bin: no self-reference), with the 1/k
+    // inversion paying an extra (ln 2)² of variance while the curve is
+    // unverified. Fusing before the EWMA update keeps the bin path and its
+    // counts exactly v0.4. OFF below --tune=measured: the lower tiers never
+    // spend a cycle here and their snapshots never grow the key (freeze).
+    if (cfg_.measured) {
+      const Curve c = curve_locked(st);
+      const double r = ratio_at(c, static_cast<double>(k));
+      if (r > 0.0 && std::isfinite(r)) {
+        const double z = std::log(s.tps) - std::log(r);
+        const double var = kRBase + (k > 1 && !c.fitted ? kPriorVar : 0.0);
+        fuse_locked(st, z, var, now);
+      }
+    }
     st.bp.tps_by_k[static_cast<size_t>(k)].update(s.tps, now, cfg_);
   }
   if (s.prompt_n > 0 && s.prompt_ms > 0.0) {
@@ -134,6 +167,264 @@ bool PerfModel::tps_at(const std::string& backend, int k, double& out) const {
   return true;
 }
 
+// ------------------------------------------------------------- measured tier --
+// (llmp-spec §7.1/§5.6, decision #39. All *_locked helpers run under mtx_;
+// nothing here reads a clock — `now` arrives with every call.)
+
+void PerfModel::set_measured_hint(const std::string& backend, double speed,
+                                  const std::string& pool_class, int slots) {
+  if (!cfg_.measured) return;  // tier gate (freeze doctrine): wiring below
+                            // --tune=measured stores NOTHING
+
+  std::lock_guard<std::mutex> g(mtx_);
+  State& st = states_[backend];
+  if (st.bp.name.empty()) st.bp.name = backend;  // curve pooling matches names
+  if (std::isfinite(speed) && speed > 0.0) st.md.speed = speed;
+  st.md.slots = slots > 0 ? slots : 1;  // the operator's knot (not fitted)
+  if (!pool_class.empty()) st.md.cls = pool_class;  // never clears: the
+                                                    // explicit hint outranks,
+                                                    // set_measured_class owns
+                                                    // assignment
+}
+
+void PerfModel::set_measured_class(const std::string& backend,
+                                   const std::string& pool_class,
+                                   bool pool_level) {
+  if (!cfg_.measured) return;  // tier gate (see set_measured_hint)
+
+  std::lock_guard<std::mutex> g(mtx_);
+  State& st = states_[backend];
+  if (st.bp.name.empty()) st.bp.name = backend;
+  st.md.cls = pool_class;  // "" ⇒ alone (own hot bins still fit its own shape)
+  st.md.pool_level = pool_level && !pool_class.empty();
+}
+
+void PerfModel::observe_activity(const std::string& backend, int active,
+                                 util::TimePoint now) {
+  if (!cfg_.measured) return;  // tier gate: no integrator below --tune=measured
+
+  std::lock_guard<std::mutex> g(mtx_);
+  State& st = states_[backend];
+  Measured& md = st.md;
+  const int a = active > 0 ? active : 0;
+  if (!md.act_seen) {  // first gauge sight: start the integrator here
+    md.act_seen = true;
+    md.act_last = a;
+    md.act_since = now;
+    return;
+  }
+  const double dt = std::chrono::duration<double>(now - md.act_since).count();
+  if (dt <= 0.0) return;  // idempotent redelivery at one instant: no move
+  md.kbar_num += static_cast<double>(md.act_last) * dt;  // the OLD gauge value
+  md.kbar_den += dt;                                     // covers the interval
+  md.act_last = a;
+  md.act_since = now;
+}
+
+void PerfModel::observe_scoreboard(const std::string& backend,
+                                   int64_t output_tokens, double decode_ms,
+                                   util::TimePoint now) {
+  if (!cfg_.measured) return;  // tier gate: no baseline, no O2 fusion below
+                            // --tune=measured
+
+  std::lock_guard<std::mutex> g(mtx_);
+  State& st = states_[backend];
+  Measured& md = st.md;
+  if (!md.sb_seen || output_tokens < md.sb_out || decode_ms < md.sb_dec_ms) {
+    // First sight, or a counter DECREASE = backend restarted: the delta
+    // against the old baseline is meaningless — re-baseline and move on,
+    // NEVER emit a negative sample.
+    md.sb_seen = true;
+    md.sb_out = output_tokens;
+    md.sb_dec_ms = decode_ms;
+    md.kbar_num = md.kbar_den = 0.0;
+    return;
+  }
+  const int64_t d_out = output_tokens - md.sb_out;
+  const double d_dec = decode_ms - md.sb_dec_ms;
+  if (d_out < 1 || !(d_dec > 0.0)) return;  // counters idle: baseline AND k̄
+                                            // integrator keep running
+  // k̄: llmp's own time-weighted active mean over the interval (O2's whole
+  // point is that the operator's accounting, not the vendor's, attributes
+  // the concurrency). No samples yet ⇒ fall back to the instantaneous gauge.
+  const double kbar = md.kbar_den > 0.0 ? md.kbar_num / md.kbar_den
+                                        : static_cast<double>(md.act_last);
+  if (!(kbar >= 1.0)) {  // tokens moved with no attribution: DISCARD (the k
+                         // is unobserved — same honesty doctrine as a probe
+                         // racing a request), but advance the baseline.
+    md.sb_out = output_tokens;
+    md.sb_dec_ms = decode_ms;
+    md.kbar_num = md.kbar_den = 0.0;
+    return;
+  }
+  // The vendor counters count PER-SLOT seconds, so this is already a per-slot
+  // decode rate: the curve ratio at k̄ inverts it to solo (no ÷k̄ — slots are
+  // in the denominator of both sides and cancel).
+  const double agg_tps = static_cast<double>(d_out) / (d_dec / 1000.0);
+  const double r = ratio_at(curve_locked(st), kbar);
+  const double solo = r > 0.0 ? agg_tps / r : 0.0;
+  if (solo > 0.0 && std::isfinite(solo)) {
+    // Token mass prices the observation: Δout tokens IS Δout samples' worth
+    // of aggregate noise (perf.md §3: R = ln(1.4)² / max(1, Δout/64)).
+    const double var =
+        kRBase / std::max(1.0, static_cast<double>(d_out) / 64.0);
+    fuse_locked(st, std::log(solo), var, now);
+  }
+  md.sb_out = output_tokens;
+  md.sb_dec_ms = decode_ms;
+  md.kbar_num = md.kbar_den = 0.0;
+}
+
+bool PerfModel::measured_rate(const std::string& backend, int k,
+                              util::TimePoint now, double& tps,
+                              double& sigma_log) const {
+  if (!cfg_.measured) return false;  // tier gate: the posterior does not
+                            // exist below --tune=measured
+
+  if (k < 1) return false;
+  std::lock_guard<std::mutex> g(mtx_);
+  auto it = states_.find(backend);
+  if (it == states_.end()) return false;
+  double sig = 0.0;
+  if (!trust_locked(it->second.md, now, &sig)) return false;
+  const double r = ratio_at(curve_locked(it->second), static_cast<double>(k));
+  const double level = std::exp(it->second.md.mu);
+  if (!(r > 0.0) || !(level > 0.0) || !std::isfinite(level) || !std::isfinite(r))
+    return false;
+  tps = level * r;
+  sigma_log = sig;
+  return tps > 0.0 && std::isfinite(tps);
+}
+
+PerfModel::Curve PerfModel::curve_locked(const State& self) const {
+  // Piecewise power law in log-log over the HOT bins, knot at the backend's
+  // own slots=. Class members pool their points (perf.md §3: fingerprint or
+  // explicit classes share the SHAPE) — but points from boxes of different
+  // level would fit the level gap, not the curve, so every member's points
+  // are divided by its own level first (posterior if it has one, else the
+  // geometric mean of its own hot bins: an unmeasured sibling still brings
+  // its shape).
+  struct Pt {
+    double x, y;
+  };
+  std::vector<Pt> left, right;  // k ≤ knot, k > knot
+  Curve c;
+  c.knot = self.md.slots > 0 ? static_cast<double>(self.md.slots) : 1.0;
+  for (const auto& [name, st] : states_) {
+    (void)name;
+    const bool member = self.md.cls.empty()
+                            ? (st.bp.name == self.bp.name)
+                            : (st.md.cls == self.md.cls);
+    if (!member || st.bp.tps_by_k.empty()) continue;
+    double log_level = 0.0;
+    size_t hot = 0;
+    double sum = 0.0;
+    for (int k = 1; k <= cfg_.max_bins; ++k) {
+      const Ewma& e = st.bp.tps_by_k[static_cast<size_t>(k)];
+      if (!e.hot(cfg_.min_samples) || e.slow <= 0.0) continue;
+      sum += std::log(e.slow);
+      ++hot;
+    }
+    if (hot == 0) continue;
+    log_level = st.md.has_mu ? st.md.mu : sum / static_cast<double>(hot);
+    for (int k = 1; k <= cfg_.max_bins; ++k) {
+      const Ewma& e = st.bp.tps_by_k[static_cast<size_t>(k)];
+      if (!e.hot(cfg_.min_samples) || e.slow <= 0.0) continue;
+      const double x = std::log(static_cast<double>(k));
+      const double y = std::log(e.slow) - log_level;
+      (x <= std::log(c.knot) ? left : right)
+          .push_back(Pt{x, std::isfinite(y) ? y : 0.0});
+    }
+  }
+  auto slope = [](const std::vector<Pt>& v, double& a_out) -> bool {
+    if (v.size() < 2) return false;  // no slope in log-log from one point
+    double mx = 0.0, my = 0.0;
+    for (const Pt& p : v) {
+      mx += p.x;
+      my += p.y;
+    }
+    mx /= static_cast<double>(v.size());
+    my /= static_cast<double>(v.size());
+    double num = 0.0, den = 0.0;
+    for (const Pt& p : v) {
+      num += (p.x - mx) * (p.y - my);
+      den += (p.x - mx) * (p.x - mx);
+    }
+    if (den < 1e-12) return false;  // all at one k: x has no spread
+    a_out = std::clamp(-(num / den), 0.0, 2.0);  // clamp: a steeper-than-1/k
+                                                 // by-6 or faster-than-flat
+                                                 // fit is noise, not physics
+    return true;
+  };
+  const bool f1 = slope(left, c.a1);
+  const bool f2 = slope(right, c.a2);
+  if (f1 && !f2) c.a2 = c.a1;  // shape continues past an unpopulated knot
+  c.fitted = f1 || f2;         // neither side fits ⇒ 1/k verbatim (a1=a2=1):
+  return c;                    // the §7.1 cold prior IS the fallback
+}
+
+double PerfModel::ratio_at(const Curve& c, double k) {
+  if (k <= 1.0) return 1.0;  // r(1) = 1 by definition (solo IS the level)
+  if (k <= c.knot) return std::pow(k, -c.a1);
+  return std::pow(c.knot, -c.a1) * std::pow(k / c.knot, -c.a2);
+}
+
+void PerfModel::fuse_locked(State& st, double z, double r,
+                            util::TimePoint now) {
+  Measured& md = st.md;
+  // Garbage never poisons the belief (the Ewma::update doctrine, one floor
+  // down): reject the observation, count nothing.
+  if (!std::isfinite(z) || !(r > 0.0) || !std::isfinite(r)) return;
+  if (!md.has_mu) {
+    // Lazy prior: N(ln speed, (ln 2)²) from the operator hint, or — with an
+    // explicit pool_level class — centered on the class level mean, the
+    // sibling's answer where this box has never answered (§7.1: newcomers
+    // start informed, not ignorant). Materialized at the FIRST observation,
+    // so hint/class wiring order never races it.
+    double prior = std::log(md.speed > 0.0 && std::isfinite(md.speed)
+                                ? md.speed
+                                : 1.0);
+    if (md.pool_level && !md.cls.empty()) {
+      double sum = 0.0;
+      size_t n = 0;
+      for (const auto& [name, s] : states_) {
+        (void)name;
+        if (s.md.has_mu && !s.md.cls.empty() && s.md.cls == md.cls) {
+          sum += s.md.mu;
+          ++n;
+        }
+      }
+      if (n > 0) prior = sum / static_cast<double>(n);
+    }
+    md.mu = prior;
+    md.s2 = kPriorVar;
+    md.has_mu = true;
+  } else {
+    const double age =
+        std::chrono::duration<double>(now - md.last_obs).count();
+    if (age > 0.0) md.s2 += kProcessQ * age;  // random walk: silence regrows
+  }
+  const double gain = md.s2 / (md.s2 + r);
+  md.mu += gain * (z - md.mu);
+  md.s2 *= (1.0 - gain);
+  if (!(md.s2 > 0.0)) md.s2 = 1e-12;  // never fully certain: gain must stay
+                                      // positive for every future sample
+  md.last_obs = now;
+  if (kPriorVar / md.s2 >= kTrustHi) md.trusted_once = true;  // latch on writes
+}
+
+bool PerfModel::trust_locked(const Measured& md, util::TimePoint now,
+                             double* sigma_out) const {
+  if (!md.has_mu) return false;
+  const double age = std::chrono::duration<double>(now - md.last_obs).count();
+  if (!(age >= 0.0) || age > kTrustAgeS) return false;  // stale ⇒ demote NOW
+  const double s2p = md.s2 + kProcessQ * age;           // projected, not stored
+  const double n_eff = kPriorVar / s2p;                 // (reads stay pure)
+  if (!(n_eff >= (md.trusted_once ? kTrustLo : kTrustHi))) return false;
+  if (sigma_out != nullptr) *sigma_out = std::sqrt(s2p);
+  return true;
+}
+
 namespace {
 
 json::Value ewma_json(const PerfModel::Ewma& e, const char* key,
@@ -173,6 +464,10 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
   all.reserve(states_.size());
   for (const auto& [name, st] : states_) {
     (void)name;
+    // A state that has seen neither a sample nor a posterior is wiring
+    // residue (set_measured_hint pre-creates): invisible, exactly as before
+    // the measured tier — the M6 snapshot output is unchanged for it.
+    if (st.bp.tps_by_k.empty() && !st.md.has_mu) continue;
     all.push_back(&st);
   }
   std::sort(all.begin(), all.end(),
@@ -200,6 +495,29 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
       bins.push_back(std::move(b));
     }
     o["tps_by_k"] = array_of(bins);
+    // Measured submodel (M7, §5.6): present once the backend has a belief.
+    // n_eff/sigma are PROJECTED to `now` (age prices uncertainty — the same
+    // projection measured_rate uses, so the dashboard and placement never
+    // disagree about trust).
+    if (st->md.has_mu) {
+      const Measured& md = st->md;
+      const double age = age_seconds(md.last_obs, now);
+      const double s2p = md.s2 + kProcessQ * age;
+      const double n_eff = s2p > 0.0 ? kPriorVar / s2p : 0.0;
+      json::Value m = json::Value::object();
+      m["level_tps"] = json::Value(round2(std::exp(md.mu)));
+      m["sigma_log"] = json::Value(round2(std::sqrt(s2p)));
+      m["n_eff"] = json::Value(round2(n_eff));
+      m["trusted"] = json::Value(age <= kTrustAgeS &&
+                                 n_eff >= (md.trusted_once ? kTrustLo : kTrustHi));
+      const Curve c = curve_locked(*st);
+      json::Value cu = json::Value::object();
+      cu["alpha1"] = json::Value(round2(c.a1));
+      cu["alpha2"] = json::Value(round2(c.a2));
+      cu["fitted"] = json::Value(c.fitted);
+      m["curve"] = std::move(cu);
+      o["measured"] = std::move(m);
+    }
     backends[bp.name] = std::move(o);
   }
   json::Value root = json::Value::object();
@@ -284,6 +602,28 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
     if (req.is_int() && req.as_int(0) > 0) {
       const auto r = static_cast<uint64_t>(req.as_int(0));
       if (r > st.bp.requests) st.bp.requests = r;
+    }
+    // Measured seed (M7; absent-key-tolerant — pre-M7 files read unchanged,
+    // and a file with the key loads into a pre-M7 model as ignorable extra).
+    // The snapshot's sigma_log is AGE-PROJECTED; the seed un-projects it back
+    // to the stored s2 and lets reads re-project from last_obs (= now −
+    // age_s), so the round-trip is exact instead of double-counting the age.
+    const json::Value& m = b.at("measured");
+    if (cfg_.measured && m.is_object()) {
+      const json::Value& lv = m.at("level_tps");
+      const json::Value& sg = m.at("sigma_log");
+      if (lv.is_number() && lv.as_double(0.0) > 0.0 &&
+          std::isfinite(lv.as_double()) && sg.is_number() &&
+          sg.as_double(-1.0) >= 0.0 && std::isfinite(sg.as_double())) {
+        st.md.has_mu = true;
+        st.md.mu = std::log(lv.as_double());
+        const double s = sg.as_double();
+        st.md.s2 = std::max(1e-12, s * s - kProcessQ * age);
+        st.md.last_obs = st.bp.last_update;  // same age_s as the backend entry
+        st.md.trusted_once = m.at("trusted").is_bool() &&
+                             m.at("trusted").as_bool(false);
+        ++loaded;
+      }
     }
   }
   return loaded > 0;

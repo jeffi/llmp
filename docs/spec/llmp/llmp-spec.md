@@ -1044,10 +1044,13 @@ standalone factor keeps (adding it double-counts queue + prefill). The belief is
 `ln(solo tps)` — prior `N(ln(speed hint), (ln 2)²)`, random-walk process noise
 `(ln 2)²/1800` per second so σ regrows while a box stays silent — fused from two
 observation kinds: **O1**, every decoded sample (the same `tps` that feeds the bins,
-inverted to solo through the concurrency curve), and **O2**, scoreboard deltas
-(Δ`output_tokens` ÷ Δ`decode_ms` from the vendor `/metrics`, divided by llmp's own
-time-weighted active mean k̄, with observation weight proportional to the token mass
-in the delta). Placement reads: a HOT bin is still used VERBATIM (every pinned
+inverted to solo through the concurrency curve), and **O2**, scoreboard deltas:
+vendor `decode_ms` accumulates PER-SLOT seconds, so Δ`output_tokens` ÷ Δ`decode_ms`
+is already a per-slot decode rate — attributed to solo through the curve ratio at
+llmp's own time-weighted active mean k̄ (which concurrency's ratio to divide by —
+and k̄ < 1 means the gauge saw no activity at all, so the sample is DISCARDED,
+never guessed), with observation weight proportional to the token mass in the
+delta. Placement reads: a HOT bin is still used VERBATIM (every pinned
 placement of the lower tiers survives at `measured`); a cold bin swaps the
 `speed/k` prior for the posterior mean carried through the curve ratio, and
 `warm_factor` keeps the cache tier's priced arithmetic untouched. Four commitments
