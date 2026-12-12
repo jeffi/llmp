@@ -35,9 +35,12 @@ add to the accepted-key set; neither set = open proxy). More options may adopt
 the LLMP_<FLAG> environment form later.
 
 Backends (at least one required):
-  --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
+  --backend NAME=URL[,slots=N][,speed=F][,model=M][,class=S]   repeatable
       URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
       must be %-encoded)
+      class=S: measured-tier pooling tag (§7.1) — backends with the same class
+      share the fitted concurrency curve, and a class sibling's trusted level
+      centers a newcomer's prior; informational at every lower tier
       example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
 Server:
@@ -78,7 +81,7 @@ Limits / logging / status:
   --no-backend-header             omit X-LLMP-Backend response header
 
 Self-tuning (M6):
-  --tune off|observe|speed|load|cache
+  --tune off|observe|speed|load|cache|measured
                                   default off = perf pipeline fully unwired
                                   (routing and /stats identical to v0.1.1);
                                   observe = collect stats, route unchanged;
@@ -89,7 +92,12 @@ Self-tuning (M6):
                                   queue wait) and scores throughput (§7.1);
                                   cache = load + measured arithmetic replaces
                                   the binary warm penalty where it can price
-                                  the stay-warm vs move trade (§7.1)
+                                  the stay-warm vs move trade (§7.1);
+                                  measured = cache + a Kalman posterior over
+                                  each backend's solo rate fills cold bins,
+                                  idle-time probing keeps it fresh, and a
+                                  sustained margin can move a bound session
+                                  (§7.1 measured tier, decision #39)
   --tune-min-samples N            default 20; hot gate: samples in a stat bin
                                   before a measurement outranks its hint
   --tune-half-life SEC            default 600; EWMA half-life of the estimates
@@ -103,6 +111,23 @@ Self-tuning (M6):
                                   during shutdown drain); 0 = shutdown only
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older
                                   than this are ignored
+
+Measured tier (M7 — only consulted at --tune=measured):
+  --probe-interval SEC            default 300; cadence of the idle-time decode
+                                  probes that keep the posterior fresh (§7.1);
+                                  inf disables probing entirely (floor 5 — a
+                                  probe is a real decode on a real box)
+  --probe-tokens N                default 32; decode length of one synthetic
+                                  probe (prices the decode phase, stays short —
+                                  the probe connection's cap is --probe-timeout)
+  --migrate-margin F              default 1.25; sustained score factor an
+                                  alternative must show before a BOUND session
+                                  is moved off its backend; 0 or <= 1 disables
+                                  the migration veto (§7.1 migration note)
+  --migrate-dwell SEC             default 45; how long the margin must persist
+                                  (per session witness) before the veto fires
+  --migrate-cooldown SEC          default 600; minimum gap between two
+                                  migrations of the same session
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
@@ -172,8 +197,9 @@ bool parse_u64(std::string_view sv, uint64_t& out) {
 }
 
 // ---------------- backend spec ----------------
-// NAME=URL[,slots=N][,speed=F][,model=M]. Strict: every failure names what
-// was wrong inside the offending spec. Returns the error text ("" = OK).
+// NAME=URL[,slots=N][,speed=F][,model=M][,class=S]. Strict: every failure
+// names what was wrong inside the offending spec. Returns the error text
+// ("" = OK).
 std::string parse_backend_into(std::string_view spec, Options& opts) {
   const std::vector<std::string_view> fields = split(spec, ',');
   if (fields.empty()) return "empty --backend spec";  // split never returns empty, belt & braces
@@ -240,14 +266,15 @@ std::string parse_backend_into(std::string_view spec, Options& opts) {
   // NOTE: the optional path prefix is accepted and ignored in v1 — BackendOpt
   // (frozen, llmp-spec §5.1) carries host+port only.
 
-  // Optional fields: slots=N, speed=F, model=M (each at most once).
-  bool have_slots = false, have_speed = false, have_model = false;
+  // Optional fields: slots=N, speed=F, model=M, class=S (each at most once).
+  bool have_slots = false, have_speed = false, have_model = false,
+       have_class = false;
   for (size_t i = 1; i < fields.size(); ++i) {
     const std::string_view f = fields[i];
     const size_t feq = f.find('=');
     if (feq == std::string_view::npos)
       return "unknown --backend field " + quoted(f) + " in " + quoted(spec) +
-             " (expected slots=, speed=, or model=)";
+             " (expected slots=, speed=, model=, or class=)";
     const std::string_view key = f.substr(0, feq);
     const std::string_view val = f.substr(feq + 1);
     if (key == "slots") {
@@ -272,9 +299,14 @@ std::string parse_backend_into(std::string_view spec, Options& opts) {
       if (have_model) return "duplicate 'model=' in " + quoted(spec);
       b.model = std::string(val);
       have_model = true;
+    } else if (key == "class") {
+      if (have_class) return "duplicate 'class=' in " + quoted(spec);
+      if (val.empty()) return "empty class= in " + quoted(spec);
+      b.pool_class = std::string(val);  // <= 64 chars enforced by validate()
+      have_class = true;
     } else {
       return "unknown --backend option '" + std::string(key) + "' in " + quoted(spec) +
-             " (expected slots=, speed=, or model=)";
+             " (expected slots=, speed=, model=, or class=)";
     }
   }
   opts.backends.push_back(std::move(b));
@@ -390,7 +422,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
                k == "--ui-interval" || k == "--ui-stream-max-age" ||
                k == "--ui-slots-interval" ||
                k == "--ui-backend-metrics-interval" ||
-               k == "--stat-ttl" || k == "--tune-half-life") {
+               k == "--stat-ttl" || k == "--tune-half-life" ||
+               k == "--probe-interval" || k == "--migrate-dwell" ||
+               k == "--migrate-cooldown") {
       if (!take(val)) return ParseResult{"missing value for " + k};
       Duration d;
       if (!parse_duration(val, d))
@@ -409,6 +443,9 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (k == "--state-save-interval") o.state_save_interval = d;
       else if (k == "--stat-ttl") o.stat_ttl = d;
       else if (k == "--tune-half-life") o.tune_half_life = d;
+      else if (k == "--probe-interval") o.probe_interval = d;
+      else if (k == "--migrate-dwell") o.migrate_dwell = d;
+      else if (k == "--migrate-cooldown") o.migrate_cooldown = d;
       else if (k == "--ui-interval") o.ui_interval = d;
       else if (k == "--ui-stream-max-age") o.ui_stream_max_age = d;
       else if (k == "--ui-slots-interval") o.ui_slots_interval = d;
@@ -476,15 +513,33 @@ ParseResult parse_args(int argc, char** argv, const Options& base) {
       else if (iequals(val, "speed")) o.tune = TuneLevel::Speed;
       else if (iequals(val, "load")) o.tune = TuneLevel::Load;
       else if (iequals(val, "cache")) o.tune = TuneLevel::Cache;
+      else if (iequals(val, "measured")) o.tune = TuneLevel::Measured;
       else
         return ParseResult{"invalid value for --tune: " + quoted(val) +
-                           " (expected off|observe|speed|load|cache)"};
+                           " (expected off|observe|speed|load|cache|measured)"};
     } else if (k == "--tune-min-samples") {
       if (!take(val)) return ParseResult{"missing value for --tune-min-samples"};
       uint64_t n = 0;
       if (!parse_u64(val, n))
         return ParseResult{"invalid value for --tune-min-samples: " + quoted(val)};
       o.tune_min_samples = n;  // >= 1 enforced by validate()
+    } else if (k == "--probe-tokens") {
+      if (!take(val)) return ParseResult{"missing value for --probe-tokens"};
+      uint64_t n = 0;
+      if (!parse_u64(val, n) || n > 0x7FFFFFFFull)
+        return ParseResult{"invalid value for --probe-tokens: " + quoted(val)};
+      o.probe_tokens = static_cast<int>(n);  // 1-4096 enforced by validate()
+    } else if (k == "--migrate-margin") {
+      if (!take(val)) return ParseResult{"missing value for --migrate-margin"};
+      if (val.empty() || val.size() > 64)
+        return ParseResult{"invalid value for --migrate-margin: " + quoted(val)};
+      const std::string vs(val);
+      char* end = nullptr;
+      const double d = std::strtod(vs.c_str(), &end);
+      if (end != vs.c_str() + vs.size() || !std::isfinite(d) || d < 0.0)
+        return ParseResult{"invalid value for --migrate-margin: " + quoted(val) +
+                           " (expected a finite factor >= 0)"};
+      o.migrate_margin = d;  // <= 1.0 disables the veto (documented off switch)
     } else if (k == "--state-file") {
       if (!take(val)) return ParseResult{"missing value for --state-file"};
       if (val.empty()) return ParseResult{"--state-file must not be empty"};

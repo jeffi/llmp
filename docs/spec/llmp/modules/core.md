@@ -117,6 +117,17 @@ class SelectionPolicy {
   virtual AffinityInfo affinity_info(const RouteRequest&) const;
   virtual double score(const Backend&, const RouteRequest&) const = 0;
       // §7.1 formula; returns -1.0 for "not a candidate"
+  // M7 (llmp-spec §7.1 migration note, decision #39): the bound-session veto
+  // seam. The Router calls it in the bound direct-admit branch under L3 after
+  // stamping queued_hint, and admits to the returned id (re-validating health
+  // and slots first); a different id is a migration — the binding follows
+  // service like on a spill. DEFAULT returns `bound`: every tier below
+  // `measured` is behavior-identical. Non-const on purpose (the measured tier
+  // keeps dwell/cooldown witnesses here, mutated only under L3) — unlike
+  // score(), which stays pure by contract.
+  virtual BackendId migration_target(const RouteRequest&,
+                                     std::span<Backend* const>,
+                                     BackendId bound) { return bound; }
 };
 class StaticWeightPolicy : public SelectionPolicy {
  public:
@@ -152,17 +163,33 @@ class TunedPolicy : public StaticWeightPolicy {
 // M6d load tier inputs: hot-gated reads for the predicted-time formula
 // (llmp-spec §7.1 load tier). false ⇒ "no trustworthy estimate" — the
 // policy substitutes documented priors; all-cold is §7.1 bit-identical.
+// M7: rate_estimate is NOT pure-virtual — existing fakes and callers compile
+// and behave unchanged (default false = "no posterior", the measured tier
+// then runs load/cache scoring verbatim).
+struct RateEst { double tps = 0.0;    // posterior mean carried through the
+                                       // fitted concurrency ratio at k
+                 double sigma_log = 0.0; };  // posterior std of ln-rate; the
+                                       // policy turns it into optimism
 class PlacementOracle {
  public:
   virtual ~PlacementOracle() = default;
   virtual bool tps_at(std::string_view backend, int k, double& out) const = 0;
   virtual bool prefill_tps(std::string_view backend, double& out) const = 0;
   virtual bool gen_tokens(double& out) const = 0;  // deployment-wide
+  // M7 measured tier (§7.1): true ONLY under the trust gate (n_eff ≥ 5 with
+  // the Schmitt band, last observation ≤ 300 s). Short leaf read (L9), same
+  // contract as tps_at.
+  virtual bool rate_estimate(std::string_view backend, int k,
+                             RateEst& out) const { return false; }
 };
 class LoadPolicy : public StaticWeightPolicy {
  public:
   LoadPolicy(const AffinityIndex&, const util::Options&,
              const PlacementOracle*);  // nullptr ⇒ identical to base
+ protected:
+  // M7: the tps(k|b) line of §7.1 factored out verbatim (hot bin else
+  // speed/k) so the measured tier overrides ONLY the cold-bin rate source.
+  virtual double tps_for(const Backend&, int k_after) const;
 };
 // M6e cache tier (llmp-spec §7.1, self-tuning.md §17): load scoring, with
 // the binary warm penalty dropped ONLY where the stay-warm vs move trade is
@@ -173,6 +200,26 @@ class LoadPolicy : public StaticWeightPolicy {
 class CachePolicy : public LoadPolicy {
  public:
   using LoadPolicy::LoadPolicy;
+};
+// M7 measured tier (llmp-spec §7.1, decision #39): cache scoring with the
+// posterior filling COLD bins (hot bins stay verbatim), the uncertainty
+// multiplier exp(0.5·σ_log) on posterior-sourced candidates only (anti-exile;
+// all-cold ⇒ no trusted estimate anywhere ⇒ bit-identical §7.1 — the lower
+// tiers' doctrine survives unamended), and the migration veto behind
+// migration_target (sustained --migrate-margin over --migrate-dwell, out of
+// --migrate-cooldown). Stateless w.r.t. scoring; dwell/cooldown witnesses are
+// bounded (LRU cap 1024 sessions).
+struct MigrationConfig { double margin = 1.25;   // ≤ 1.0 disables the veto
+                         util::Duration dwell = std::chrono::seconds(45);
+                         util::Duration cooldown = std::chrono::seconds(600); };
+class MeasuredPolicy : public CachePolicy {
+ public:
+  MeasuredPolicy(const AffinityIndex&, const util::Options&,
+                 const PlacementOracle*, MigrationConfig);
+  double score(const Backend&, const RouteRequest&) const override;
+  BackendId migration_target(const RouteRequest&,
+                             std::span<Backend* const>,
+                             BackendId bound) override;
 };
 ```
 
@@ -450,6 +497,18 @@ now literally implementable.
   digest) keeps it; chain-hit-on-candidate and bound-overflow escape EXACTLY
   the 0.25 (×4 exactness asserted); per-candidate gating in one pass (a
   measured box escapes while its unmeasured neighbour keeps its penalty).
+- `test_measured_policy` (M7, fake oracle): all-cold (rate_estimate false) ⇒
+  bit-identical to CachePolicy/static incl. ties (the doctrine, unamended); a
+  trusted posterior fills ONLY cold bins (a hot bin at k wins verbatim over it);
+  the multiplier is exactly exp(0.5·σ_log) and lands ONLY on posterior-sourced
+  candidates (hot-bin candidates carry none); the anti-exile flip (an exiled
+  box's regrown σ eventually outscores the incumbent); filters still
+  short-circuit before every oracle read.
+- `test_measured_migration` (M7, real Router, fake clock): bound direct-admit
+  keeps its backend when the margin is under threshold, under dwell, or inside
+  cooldown; a sustained margin ≥ threshold moves the admit AND re-binds
+  (binding follows service); margin ≤ 1.0 disables the seam; every non-measured
+  policy keeps the binding verbatim (default `migration_target`).
 
 **THREADED-ONLY WRAPPER SUITE** (blocking-wrapper and transport tests are
 threaded-only; not compiled in the poll build):

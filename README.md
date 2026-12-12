@@ -156,11 +156,11 @@ there is no inline script anywhere and nothing cross-origin to fetch.
 
 ## CLI reference
 
-Generated verbatim from `llmp --help` (output as of v0.4; regenerate with
+Generated verbatim from `llmp --help` (output as of v0.5; regenerate with
 `llmp --help` and paste — this block is documentation, not a duplicate of argparse).
 
 ```
-usage: llmp [options]
+usage: ./build/mac-release/llmp [options]
 
 All SEC arguments accept fractional seconds: "120", "0.2", "1.5s", "5m", "inf".
 
@@ -171,9 +171,12 @@ add to the accepted-key set; neither set = open proxy). More options may adopt
 the LLMP_<FLAG> environment form later.
 
 Backends (at least one required):
-  --backend NAME=URL[,slots=N][,speed=F][,model=M]   repeatable
+  --backend NAME=URL[,slots=N][,speed=F][,model=M][,class=S]   repeatable
       URL: http://host[:port][/prefix]  (omitted port -> 80; commas inside URLs
       must be %-encoded)
+      class=S: measured-tier pooling tag (§7.1) — backends with the same class
+      share the fitted concurrency curve, and a class sibling's trusted level
+      centers a newcomer's prior; informational at every lower tier
       example: --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0
 
 Server:
@@ -214,7 +217,7 @@ Limits / logging / status:
   --no-backend-header             omit X-LLMP-Backend response header
 
 Self-tuning (M6):
-  --tune off|observe|speed|load|cache
+  --tune off|observe|speed|load|cache|measured
                                   default off = perf pipeline fully unwired
                                   (routing and /stats identical to v0.1.1);
                                   observe = collect stats, route unchanged;
@@ -225,7 +228,12 @@ Self-tuning (M6):
                                   queue wait) and scores throughput (§7.1);
                                   cache = load + measured arithmetic replaces
                                   the binary warm penalty where it can price
-                                  the stay-warm vs move trade (§7.1)
+                                  the stay-warm vs move trade (§7.1);
+                                  measured = cache + a Kalman posterior over
+                                  each backend's solo rate fills cold bins,
+                                  idle-time probing keeps it fresh, and a
+                                  sustained margin can move a bound session
+                                  (§7.1 measured tier, decision #39)
   --tune-min-samples N            default 20; hot gate: samples in a stat bin
                                   before a measurement outranks its hint
   --tune-half-life SEC            default 600; EWMA half-life of the estimates
@@ -239,6 +247,23 @@ Self-tuning (M6):
                                   during shutdown drain); 0 = shutdown only
   --stat-ttl SEC                  default 604800 (7 d); loaded samples older
                                   than this are ignored
+
+Measured tier (M7 — only consulted at --tune=measured):
+  --probe-interval SEC            default 300; cadence of the idle-time decode
+                                  probes that keep the posterior fresh (§7.1);
+                                  inf disables probing entirely (floor 5 — a
+                                  probe is a real decode on a real box)
+  --probe-tokens N                default 32; decode length of one synthetic
+                                  probe (prices the decode phase, stays short —
+                                  the probe connection's cap is --probe-timeout)
+  --migrate-margin F              default 1.25; sustained score factor an
+                                  alternative must show before a BOUND session
+                                  is moved off its backend; 0 or <= 1 disables
+                                  the migration veto (§7.1 migration note)
+  --migrate-dwell SEC             default 45; how long the margin must persist
+                                  (per session witness) before the veto fires
+  --migrate-cooldown SEC          default 600; minimum gap between two
+                                  migrations of the same session
 
 Dashboard (browser status page + JSON/SSE stats):
   --no-ui                         serve no dashboard: /ui and /stats/stream
@@ -327,7 +352,7 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.4.1", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.5.0", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,

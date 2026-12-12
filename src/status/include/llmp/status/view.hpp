@@ -47,7 +47,7 @@ struct StatsMeta {
   std::string version;              // llmp --version
   std::string build;                // build type
   std::string listen;               // "host:port" actually bound
-  std::string tune;                 // off|observe|speed|load|cache
+  std::string tune;                 // off|observe|speed|load|cache|measured
   util::TimePoint started{};        // uptime_s = now - started
   bool ui = false;                  // dashboard routes served
   bool ui_slots = false;            // llama-server /slots polling enabled

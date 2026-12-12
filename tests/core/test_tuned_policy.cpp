@@ -29,7 +29,7 @@ Backend bare(unsigned id, std::string name, double speed, int slots,
              HealthState hs = HealthState::Healthy) {
   Backend b;
   b.id = id;
-  b.cfg = util::BackendOpt{std::move(name), "127.0.0.1", 18000, slots, speed, ""};
+  b.cfg = util::BackendOpt{std::move(name), "127.0.0.1", 18000, slots, speed, "", ""};
   b.health = hs;
   return b;
 }

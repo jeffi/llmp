@@ -540,6 +540,16 @@ json::Value render_stats(const StatusModel::Snapshot& s, const StatsRequest& req
       m["conv_budget_mib"] = json::Value(b.metrics.conv_budget_mib);
       e["metrics"] = std::move(m);
     }
+    // M7 idle probe ledger (§7.1): the measured tier's synthetic solo
+    // decodes. ABSENT until the first attempt — a backends[] row for a
+    // gateway that never probes renders exactly as it did pre-v0.5.
+    if (b.probing_requests > 0) {
+      json::Value p = json::Value::object();
+      p["requests"] = json::Value(static_cast<int64_t>(b.probing_requests));
+      p["ok"] = json::Value(static_cast<int64_t>(b.probing_ok));
+      p["tokens"] = json::Value(static_cast<int64_t>(b.probing_tokens));
+      e["probing"] = std::move(p);
+    }
     e["totals"] = totals_json(b.totals);
     backends.push_back(std::move(e));
   }

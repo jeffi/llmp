@@ -43,6 +43,13 @@ class Client {                  // one instance per backend (owns its pool)
   std::variant<Response, Error> probe(std::string_view path, const Headers&);
   std::variant<Response, Error> probe_post(std::string_view path,
                                            const Headers&);
+  // M7 (decision #39): the measured tier's idle rate probe POSTs a small
+  // JSON /completion body on the SAME dedicated-connection + probe_timeout
+  // doctrine — a wedged backend costs one --probe-timeout tick, never the
+  // 600 s request-path read timeout, and never touches the pool.
+  std::variant<Response, Error> probe_post(std::string_view path,
+                                           const Headers&,
+                                           std::span<const std::byte> body);
   // Streaming POST (amendment #22): the head is delivered via `on_head` AT
   // RECEIPT — before any chunk_cb call — so the caller can write_head before
   // streaming bytes. Then chunk_cb per socket read (raw bytes, unframed

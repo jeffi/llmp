@@ -4,7 +4,7 @@
 # — "violations fail review".
 
 cmake_minimum_required(VERSION 3.25)
-project(llmp VERSION 0.4.1 LANGUAGES CXX)
+project(llmp VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -221,6 +221,17 @@ endif()
 foreach(tunesuite test_tune_cache test_tune_load test_tune_placement test_perf_observations)
   if(TEST ${tunesuite})
     set_tests_properties(${tunesuite} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()
+
+# test_mockllama_pow holds a paced stream on a mock slot for ~1.5 s to keep
+# k=2 honest while it reads the SECOND request's timings, and test_tune_measured
+# choreographs multi-second hold/release/poll cycles against poller cadence —
+# same measurement-isolation doctrine as the tune suites above: isolate the
+# measurement, do not widen the bound.
+foreach(choreo test_mockllama_pow test_tune_measured)
+  if(TEST ${choreo})
+    set_tests_properties(${choreo} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()
 

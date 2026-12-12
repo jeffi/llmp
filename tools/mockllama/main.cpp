@@ -16,7 +16,9 @@
 //   POST     /slots/{id}?action=erase    clear slot cache (+erase_count)
 //   POST     /v1/chat/completions        SSE (--speed pacing) or full object
 //   POST     /v1/completions             same, text-completion shapes
-//      (both are closed with ZERO response bytes under --fail-before-head,
+//   POST     /completion                 legacy shape, NON-streaming only
+//      (M7: n_predict overrides --tokens; the measured tier's idle rate
+//       probe targets it. All three are closed with ZERO response bytes under --fail-before-head,
 //       while every read above keeps answering 200 — the §7.3 pre-head failure
 //       on a backend the poller still calls healthy)
 //   GET|HEAD /control/release?n=N        complete oldest N held requests
@@ -43,6 +45,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -95,11 +98,21 @@ struct Cfg {
   // that got faster/slower mid-life so the M6c drift witness can be pinned.
   int64_t speed_after = 0;        // 0 = disabled
   double speed_after_val = 0.0;
-  // --load-curve reciprocal (M6d): the REPORTED per-stream tps follows
-  // speed/k at k concurrent streams (taddy-class, decision #31). "flat"
-  // (default) = speed regardless of k (jaguar-class). Timings-only like
-  // --speed-after: streaming pacing and prompt_ms keep the nominal --speed.
-  bool load_reciprocal = false;
+  // --load-curve (M6d, decision #31; M7 generalized, decision #39): the
+  // REPORTED per-stream tps falls with the number of streams sharing the box.
+  // "flat" (default) = speed regardless of k (jaguar-class). "reciprocal" =
+  // speed ÷ k (taddy-class; the v0.4 identity form, kept bit-exact).
+  // "pow:<a1>:<kstar>:<a2>" = the piecewise power law llmp itself fits at
+  // --tune=measured — ratio r(k) = k^-a1 up to the knot kstar,
+  // kstar^-a1·(k/kstar)^-a2 beyond — so integration tests can PLANT a curve
+  // the measured tier must recover. Timings-only like --speed-after:
+  // streaming pacing and prompt_ms keep the nominal --speed.
+  bool curve_flat = true;
+  bool curve_recip = false;
+  bool curve_pow = false;
+  double pow_a1 = 1.0;      // meaningful only with curve_pow
+  int pow_kstar = 1;
+  double pow_a2 = 1.0;
   int64_t first_token_delay_ms = 0;
   int64_t tokens = 8;             // --tokens (completion length)
   bool hold = false;
@@ -143,6 +156,14 @@ struct Cfg {
   int64_t metrics_prompt_tokens = 1000000;
   int64_t metrics_reused = 978000;     // 97.8%: the mason-class reuse ratio
   int64_t metrics_output_tokens = 877611;
+  // --metrics-count-load (M7, decision #39): totals.output_tokens and
+  // totals.decode_ms ACCRUE from the simulated decodes on top of the static
+  // replay base — what a REAL llama.cpp --metrics does. Per-slot accounting
+  // exactly as the vendor's: each generation contributes its own reported
+  // decode window (predicted_ms), so at k streams the delta ratio comes out
+  // the curve ratio, no ÷k anywhere. OFF by default: the captured static
+  // replay (v0.4 parse tests) is untouched.
+  bool metrics_count_load = false;
 
   bool fail_hang = false;
   // The §7.3 retry window as a mode: /health, /props, /metrics, /slots and
@@ -480,6 +501,13 @@ struct Mock {
 
 Mock g_mock;
 
+// --metrics-count-load scoreboard accrual (see Cfg): per-slot decode windows
+// and output tokens summed since start; the /metrics render adds them on top
+// of the static replay base (deltas are what the measured tier reads — the
+// base is irrelevant to them, which is why the replay fiction may stand).
+std::atomic<int64_t> g_count_out{0};
+std::atomic<int64_t> g_count_dec_us{0};
+
 // ------------------------------------------------------------- json shapes ---
 
 json::Value usage_object(int64_t prompt_chars, int64_t tokens) {
@@ -506,22 +534,45 @@ json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
           static_cast<uint64_t>(g_cfg.speed_after))
     es = g_cfg.speed_after_val;
   const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / es;
-  // --load-curve reciprocal (M6d, decision #31): the reported DECODE rate
-  // falls with the number of streams sharing the box (self included — the
-  // slot gate has not released yet at timing time). Prefill timings stay
-  // nominal: prefill bandwidth is not what the curve models.
+  // --load-curve (M6d decision #31; M7 pow-form generalization, decision
+  // #39): the reported DECODE rate falls with the number of streams sharing
+  // the box (self included — the slot gate has not released yet at timing
+  // time). "reciprocal" keeps the v0.4 identity form (es ÷ k) bit-exact;
+  // "pow:" traces the piecewise law llmp fits at --tune=measured. Prefill
+  // timings stay nominal: prefill bandwidth is not what the curve models.
   double decode = es;
-  if (g_cfg.load_reciprocal) {
+  if (g_cfg.curve_recip || g_cfg.curve_pow) {
     int k = 1;
     {
       std::lock_guard<std::mutex> lk(g_mock.gate_mtx);
       k = g_mock.inflight > 0 ? g_mock.inflight : 1;
     }
-    if (k > 1) decode = es / static_cast<double>(k);
+    if (k > 1) {
+      if (g_cfg.curve_recip) {
+        decode = es / static_cast<double>(k);
+      } else {
+        const double kk = static_cast<double>(k);
+        const double s = static_cast<double>(g_cfg.pow_kstar);
+        const double r =
+            kk <= s
+                ? std::pow(kk, -g_cfg.pow_a1)
+                : std::pow(s, -g_cfg.pow_a1) * std::pow(kk / s, -g_cfg.pow_a2);
+        decode = es * r;
+      }
+    }
   }
   json::Value t = json::Value::object();
+  const double predicted_ms = static_cast<double>(tokens) * 1000.0 / decode;
+  // --metrics-count-load: ONE call == one reported generation == one slot
+  // decode window added to the scoreboard (microseconds as an integer so a
+  // relaxed atomic suffices; the /metrics render divides back out).
+  if (g_cfg.metrics_count_load) {
+    g_count_out.fetch_add(tokens, std::memory_order_relaxed);
+    g_count_dec_us.fetch_add(static_cast<int64_t>(predicted_ms * 1000.0),
+                             std::memory_order_relaxed);
+  }
   t["prompt_eval_ms"] = json::Value(prompt_ms);
-  t["predicted_ms"] = json::Value(static_cast<double>(tokens) * 1000.0 / decode);
+  t["predicted_ms"] = json::Value(predicted_ms);
   t["prompt_n"] = json::Value(uncached_chars);
   t["prompt_ms"] = json::Value(prompt_ms);
   t["cache_n"] = json::Value(prompt_chars > uncached_chars
@@ -726,9 +777,21 @@ void handle_metrics(Sink& sink) {
   totals["requests"] = json::Value(g_cfg.metrics_requests);
   totals["prompt_tokens"] = json::Value(g_cfg.metrics_prompt_tokens);
   totals["reused"] = json::Value(g_cfg.metrics_reused);
-  totals["output_tokens"] = json::Value(g_cfg.metrics_output_tokens);
+  // --metrics-count-load (M7): static replay base + the live accrual of the
+  // simulated decodes. decode_ms stays PER-SLOT seconds (each generation
+  // added its own decode window in timing_object) — the vendor semantics
+  // llmp's O2 path reads. Without the flag: byte-identical v0.4 replay.
+  int64_t out_tokens = g_cfg.metrics_output_tokens;
+  double dec_ms = 28535712.3;
+  if (g_cfg.metrics_count_load) {
+    out_tokens += g_count_out.load(std::memory_order_relaxed);
+    dec_ms +=
+        static_cast<double>(g_count_dec_us.load(std::memory_order_relaxed)) /
+        1000.0;
+  }
+  totals["output_tokens"] = json::Value(out_tokens);
   totals["prompt_ms"] = json::Value(3341037.8);
-  totals["decode_ms"] = json::Value(28535712.3);
+  totals["decode_ms"] = json::Value(dec_ms);
   totals["drafts_offered"] = json::Value(int64_t{737462});
   totals["drafts_accepted"] = json::Value(int64_t{480083});
   v["totals"] = std::move(totals);
@@ -1029,6 +1092,57 @@ void handle_generate(Request& req, Sink& sink, bool chat) {
   g_mock.gate_release(ticket);
 }
 
+// POST /completion — llama.cpp's LEGACY completion endpoint, the shape real
+// llama-server still answers and the target of llmp's measured-tier idle
+// rate probe (llmp-spec §7.1, decision #39). NON-STREAMING by design here:
+// the probe asks for a bounded decode and reads the box's own timing
+// accounting ("timings", modern key) back in one object. n_predict (or
+// max_tokens) overrides --tokens for this request; slot gate, cache slots
+// and --hold behave as on the /v1 surface.
+void handle_completion_legacy(Request& req, Sink& sink) {
+  if (req.method != Method::Post) { method_not_allowed(sink, "POST"); return; }
+  const auto parsed = json::parse(sv(req.body));
+  const json::Value* body = std::get_if<json::Value>(&parsed);
+  if (!body || !body->is_object()) {
+    send_json(sink, 400, error_body(400, "request body is not a JSON object"));
+    return;
+  }
+  if (body->at("stream").as_bool(false)) {
+    send_json(sink, 400, error_body(400, "mock: /completion is non-streaming"));
+    return;
+  }
+  int64_t n = g_cfg.tokens;  // legacy key is n_predict; max_tokens accepted
+  if (body->at("n_predict").is_number()) n = body->at("n_predict").as_int(n);
+  else if (body->at("max_tokens").is_number()) n = body->at("max_tokens").as_int(n);
+  if (n < 0) n = 0;
+  const std::string model(body->at("model").as_string(g_cfg.models[0]));
+  const std::string prompt = prompt_text(*body, /*chat=*/false);
+
+  uint64_t ticket = 0;
+  if (!g_mock.gate_acquire(ticket, sink)) {
+    if (!sink.client_gone()) send_json(sink, 503, error_body(503, "server busy (mock queue)"));
+    return;
+  }
+  size_t uncached = 0;
+  const size_t slot = g_mock.pick_slot(prompt, uncached);
+  if (g_cfg.hold && !g_mock.park_until_release(ticket, sink, false)) {
+    g_mock.finish_slot(slot, prompt, n);
+    g_mock.gate_release(ticket);
+    return;  // client left during the park; sink already dead
+  }
+  std::string content;
+  for (int64_t i = 0; i < n; ++i) content += token_text(i);
+  json::Value root = json::Value::object();
+  root["content"] = json::Value(content);
+  root["stopped"] = json::Value(true);
+  root["model"] = json::Value(model);
+  root["timings"] = timing_object(static_cast<int64_t>(uncached),
+                                  static_cast<int64_t>(prompt.size()), n);
+  g_mock.finish_slot(slot, prompt, n);
+  g_mock.gate_release(ticket);
+  send_json(sink, 200, root);
+}
+
 // ------------------------------------------------------------------ router ---
 
 // Stats entry: conns seen (§2), request count, health probe count.
@@ -1093,9 +1207,10 @@ void close_without_head(Sink& sink) {
 // A model request is the inference surface only: /v1/models, /health, /props,
 // /metrics, /slots and /control/* keep answering under --fail-before-head,
 // because the whole point of the mode is a backend the health poller still
-// believes in.
+// believes in. The legacy /completion (M7 probe target) is inference too.
 bool is_generate_path(std::string_view path) {
-  return path == "/v1/chat/completions" || path == "/v1/completions";
+  return path == "/v1/chat/completions" || path == "/v1/completions" ||
+         path == "/completion";
 }
 
 void handle_main(Request&& req, Sink& sink) {
@@ -1148,6 +1263,8 @@ void handle_main(Request&& req, Sink& sink) {
     handle_generate(req, sink, true);
   } else if (path == "/v1/completions") {
     handle_generate(req, sink, false);
+  } else if (path == "/completion") {
+    handle_completion_legacy(req, sink);
   } else {
     send_json(sink, 404, error_body(404, "unknown path"));
   }
@@ -1272,14 +1389,64 @@ bool parse_args(int argc, char** argv) {
         return false;
       }
     } else if (key == "--load-curve") {
-      // M6d: reported per-stream tps vs concurrency (timings only, see Cfg).
+      // Reported per-stream tps vs concurrency (timings only, see Cfg):
+      // flat | reciprocal | pow:<a1>:<kstar>:<a2> (M7, decision #39 — the
+      // same piecewise law llmp fits at --tune=measured).
       if (!take_value(argc, argv, i, arg, val)) return false;
-      if (val == "flat") g_cfg.load_reciprocal = false;
-      else if (val == "reciprocal") g_cfg.load_reciprocal = true;
-      else {
-        std::fprintf(stderr, "mockllama: --load-curve wants flat|reciprocal\n");
+      g_cfg.curve_flat = g_cfg.curve_recip = g_cfg.curve_pow = false;
+      if (val == "flat") {
+        g_cfg.curve_flat = true;
+      } else if (val == "reciprocal") {
+        g_cfg.curve_recip = true;
+      } else if (val.rfind("pow:", 0) == 0) {
+        const std::string s = val.substr(4);
+        const size_t c1 = s.find(':'), c2 = c1 == std::string::npos
+                                              ? std::string::npos
+                                              : s.find(':', c1 + 1);
+        if (c1 == std::string::npos || c2 == std::string::npos ||
+            s.find(':', c2 + 1) != std::string::npos) {
+          std::fprintf(stderr,
+                       "mockllama: --load-curve pow wants <a1>:<kstar>:<a2>\n");
+          return false;
+        }
+        // NAMED locals: strtod's endptr must outlive the parse — pointing e1
+        // into a dead substr() temporary is a use-after-scope (ASan caught
+        // exactly that here). EMPTY fields are rejected outright: strtod("")
+        // succeeds with endptr at the NUL, so "pow::1:1" would otherwise
+        // parse as a1=0 and BOOT instead of failing.
+        const std::string a1s = s.substr(0, c1);
+        const std::string kss = s.substr(c1 + 1, c2 - c1 - 1);
+        const std::string a2s = s.substr(c2 + 1);
+        if (a1s.empty() || kss.empty() || a2s.empty()) {
+          std::fprintf(stderr, "mockllama: empty --load-curve pow field\n");
+          return false;
+        }
+        char* e1 = nullptr;
+        char* e2 = nullptr;
+        char* e3 = nullptr;
+        const double a1 = std::strtod(a1s.c_str(), &e1);
+        const long long ks = std::strtoll(kss.c_str(), &e2, 10);
+        const double a2 = std::strtod(a2s.c_str(), &e3);
+        const bool tail_ok = e1 && *e1 == '\0' && e2 && *e2 == '\0' && e3 &&
+                             *e3 == '\0';
+        if (!tail_ok || !std::isfinite(a1) || !std::isfinite(a2) || a1 < 0.0 ||
+            a1 > 4.0 || a2 < 0.0 || a2 > 4.0 || ks < 1 || ks > 1024) {
+          std::fprintf(stderr, "mockllama: bad --load-curve pow values\n");
+          return false;
+        }
+        g_cfg.pow_a1 = a1;
+        g_cfg.pow_kstar = static_cast<int>(ks);
+        g_cfg.pow_a2 = a2;
+        g_cfg.curve_pow = true;
+      } else {
+        std::fprintf(stderr,
+                     "mockllama: --load-curve wants flat|reciprocal|"
+                     "pow:<a1>:<kstar>:<a2>\n");
         return false;
       }
+    } else if (key == "--metrics-count-load") {
+      g_cfg.metrics_count_load = true;
+      if (arg.find('=') != std::string::npos) { std::fprintf(stderr, "mockllama: --metrics-count-load takes no value\n"); return false; }
     } else if (key == "--first-token-delay") {
       if (!take_value(argc, argv, i, arg, val)) return false;
       if (!parse_i64(val, g_cfg.first_token_delay_ms) || g_cfg.first_token_delay_ms < 0) {

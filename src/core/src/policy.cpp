@@ -9,6 +9,7 @@
 #include <llmp/core/policy.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace llmp::core {
@@ -99,18 +100,24 @@ LoadPolicy::LoadPolicy(const AffinityIndex& affinity, const util::Options& opts,
                        const PlacementOracle* oracle)
     : StaticWeightPolicy(affinity, opts), oracle_(oracle) {}
 
+// §7.1's tps(k|b) line verbatim (M7 factoring — the measured tier swaps ONLY
+// this source): a hot bin replaces the prior for exactly that k (per-bin
+// congestion IS the curve); the cold fallback is the unclamped speed/k prior,
+// the same division as §7.1 (bit-identical doctrine — do not "improve" it).
+double LoadPolicy::tps_for(const Backend& b, int k_after) const {
+  double tps = 0.0;
+  if (oracle_ != nullptr && oracle_->tps_at(b.cfg.name, k_after, tps) &&
+      tps > 0.0)
+    return tps;
+  return b.cfg.speed / static_cast<double>(k_after);
+}
+
 double LoadPolicy::score(const Backend& b, const RouteRequest& req) const {
   if (!candidate_ok(b, req)) return -1.0;  // §7.1 filters verbatim
   // Predicted completion time T, then score = tokens_est ÷ T (a rate — the
   // kernel's MAX law and the §7.1 tie-break chain are untouched).
   const int k = b.active + 1;  // k_after: this request would be stream #k
-  double tps = 0.0;
-  const bool tps_hot =
-      oracle_ != nullptr && oracle_->tps_at(b.cfg.name, k, tps) && tps > 0.0;
-  if (!tps_hot) tps = b.cfg.speed / static_cast<double>(k);  // §7.1-consistent
-                                                              // cold prior —
-                                                              // bit-identical
-                                                              // to §7.1's div
+  const double tps = tps_for(b, k);
   double tokens_est = kDefaultTokensEst;
   if (oracle_ != nullptr) {
     double g = 0.0;
@@ -169,6 +176,115 @@ bool CachePolicy::arithmetic_covers(const Backend& b,
 double CachePolicy::warm_factor(const Backend& b, const RouteRequest& req) const {
   if (arithmetic_covers(b, req)) return 1.0;
   return StaticWeightPolicy::warm_factor(b, req);  // §7.1 penalty verbatim
+}
+
+// ---------------------------------------------------------- MeasuredPolicy ----
+namespace {
+// Anti-exile constant (§7.1, decision #39): score *= exp(C·σ_log) on
+// posterior-sourced candidates. UNCAPPED on purpose — σ regrows with silence
+// (perf.md §3 process noise), so any exiled box's multiplier eventually wins
+// and the win is itself the re-probe. 0.5 keeps a fully-ignorant prior's bias
+// at exp(0.5·ln 2) = √2, a factor no plausible σ exceeds before samples land.
+constexpr double kOptimismC = 0.5;
+}  // namespace
+
+MeasuredPolicy::MeasuredPolicy(const AffinityIndex& affinity,
+                               const util::Options& opts,
+                               const PlacementOracle* oracle,
+                               MigrationConfig mig)
+    : CachePolicy(affinity, opts, oracle), mig_(mig) {}
+
+// The §7.1 read order, tier-wide: a HOT bin wins verbatim (test_tune_load's
+// pinned placements survive at `measured`); else the trusted posterior,
+// carried through the fitted curve ratio by the oracle itself; else the
+// unclamped speed/k cold prior — which is exactly what an UNtrusted
+// posterior means (gate closed ⇒ answer nothing, doctrine intact).
+double MeasuredPolicy::tps_for(const Backend& b, int k_after) const {
+  double t = 0.0;
+  if (oracle() != nullptr && oracle()->tps_at(b.cfg.name, k_after, t) && t > 0.0)
+    return t;
+  RateEst r;
+  if (oracle() != nullptr && oracle()->rate_estimate(b.cfg.name, k_after, r) &&
+      r.tps > 0.0)
+    return r.tps;
+  return b.cfg.speed / static_cast<double>(k_after);
+}
+
+// Cache arithmetic untouched below the multiplier; the multiplier applies
+// ONLY to candidates whose rate this tier sourced from the posterior. Rate
+// first, optimism second: T(b)'s queue and prefill terms divide by the REAL
+// estimated rate — optimism must never make a congested queue look cheap.
+double MeasuredPolicy::score(const Backend& b, const RouteRequest& req) const {
+  const double s = CachePolicy::score(b, req);
+  if (s < 0.0 || oracle() == nullptr) return s;
+  const int k = b.active + 1;
+  double t = 0.0;
+  if (oracle()->tps_at(b.cfg.name, k, t) && t > 0.0) return s;  // hot bin: none
+  RateEst r;
+  if (!oracle()->rate_estimate(b.cfg.name, k, r) || r.tps <= 0.0) return s;
+  return s * std::exp(kOptimismC * r.sigma_log);
+}
+
+// Insert-or-touch with FIFO eviction at kWitnessCap sessions (the bindings
+// cap's shape; the witness table is advisory, so evicting the oldest is a
+// lost dwell streak, never an incorrect admit). Caller holds L3 (Router).
+MeasuredPolicy::Witness& MeasuredPolicy::witness_locked(
+    const std::string& session) {
+  auto it = witness_.find(session);
+  if (it != witness_.end()) return it->second;
+  if (witness_.size() >= kWitnessCap) {
+    witness_.erase(witness_order_.front());
+    witness_order_.pop_front();
+  }
+  witness_order_.push_back(session);
+  return witness_[session];
+}
+
+// The bound-session veto (§7.1 migration note, decision #39). Called under
+// L3 with queued_hint stamped (the Router owns that projection); scoring is
+// the tier's own arithmetic, so the margin is measured in the SAME numbers
+// that decide unbound placement — a migration is simply "this request would
+// score margin× better elsewhere, sustained".
+BackendId MeasuredPolicy::migration_target(const RouteRequest& req,
+                                           std::span<Backend* const> backends,
+                                           BackendId bound) {
+  if (!(mig_.margin > 1.0)) return bound;  // documented off switch (also
+                                           // swallows NaN via the inverted
+                                           // test — inert is the contract)
+  double s_bound = -1.0;
+  BackendId best = 0;
+  double s_best = -1.0;
+  for (Backend* b : backends) {
+    if (b->id == bound) {
+      s_bound = score(*b, req);  // the bound box is scored like any
+      continue;                  // candidate: warm-for-self ⇒ no penalty,
+    }                            // non-holders honestly carry the prefill.
+    const double s = score(*b, req);
+    if (s < 0.0) continue;       // not a candidate (filters verbatim)
+    if (s > s_best) { s_best = s; best = b->id; }
+  }
+  Witness& w = witness_locked(std::string(req.session.id));
+  if (best == 0 || !(s_bound > 0.0) || !(s_best >= mig_.margin * s_bound)) {
+    w.better = 0;  // margin broke (or nothing beat it): dwell restarts fresh
+    w.since = util::TimePoint{};
+    return bound;
+  }
+  // A different target restarts the dwell: "sustained" means sustained
+  // AGAINST the box we would actually move to. (Flags, not epoch sentinels:
+  // a fake-clock test's t=0 is a real instant, never "unset".)
+  if (!w.dwelling || w.better != best) {
+    w.better = best;
+    w.since = req.now;
+    w.dwelling = true;
+  }
+  if (req.now - w.since < mig_.dwell) return bound;  // margin not sustained
+  if (w.ever_moved && req.now - w.moved < mig_.cooldown)
+    return bound;  // cooling: the dwell KEEPS accruing while the last move
+  w.moved = req.now;  // proves itself — the earliest next move is the first
+  w.ever_moved = true;  // instant BOTH gates hold (max, not a sum)
+  w.better = 0;
+  w.dwelling = false;
+  return best;
 }
 
 }  // namespace llmp::core
