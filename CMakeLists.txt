@@ -235,6 +235,14 @@ foreach(choreo test_mockllama_pow test_tune_measured)
   endif()
 endforeach()
 
+# The measured suite is EIGHT full fleets with seconds of choreography each
+# (metrics cadence, dwell, trust gates) — under the CI slack it legitimately
+# outlives the 240 s hang detector. Raise the detector for this one binary;
+# the per-test timeout turns hangs into failures, and this is not one.
+if(TEST test_tune_measured)
+  set_tests_properties(test_tune_measured PROPERTIES TIMEOUT 900)
+endif()
+
 # Purity: every public header must compile standalone (00-infra §4).
 add_test(NAME header_purity
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/header-purity.sh
