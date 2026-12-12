@@ -224,6 +224,17 @@ foreach(tunesuite test_tune_cache test_tune_load test_tune_placement test_perf_o
   endif()
 endforeach()
 
+# test_mockllama_pow holds a paced stream on a mock slot for ~1.5 s to keep
+# k=2 honest while it reads the SECOND request's timings, and test_tune_measured
+# choreographs multi-second hold/release/poll cycles against poller cadence —
+# same measurement-isolation doctrine as the tune suites above: isolate the
+# measurement, do not widen the bound.
+foreach(choreo test_mockllama_pow test_tune_measured)
+  if(TEST ${choreo})
+    set_tests_properties(${choreo} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endforeach()
+
 # Purity: every public header must compile standalone (00-infra §4).
 add_test(NAME header_purity
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/header-purity.sh
