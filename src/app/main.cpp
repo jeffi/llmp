@@ -788,7 +788,18 @@ int main(int argc, char** argv) {
       : opts.tune == util::TuneLevel::Measured
           ? static_cast<core::SelectionPolicy&>(measured_policy)
           : static_cast<core::SelectionPolicy&>(static_policy);
-  core::Router router(registry, affinity, policy, opts, &model, nullptr);
+  // Router-emitted facts reach the audit tap too (M7.1, decision #40): the
+  // migration seam fires HERE, not in the pipeline, and the fleet ledger
+  // must count exactly what the stream carries — ONE fan-out, not a second
+  // channel that could disagree with the log. Below the tuned tier the tap
+  // is unwired and the router keeps the bare model (v0.1.1's path).
+  status::FanoutSink router_sinks(
+      tuned ? std::vector<status::StatusSink*>{&model, &perf_tap}
+            : std::vector<status::StatusSink*>{&model});
+  core::Router router(registry, affinity, policy, opts,
+                      tuned ? static_cast<status::StatusSink*>(&router_sinks)
+                            : static_cast<status::StatusSink*>(&model),
+                      nullptr);
 
   // M7 startup wiring of the operator's facts (§7.1): the speed= hint IS the
   // level prior in tok/s at this tier (static tier reads it as a relative
