@@ -153,6 +153,27 @@ main { padding: 12px 14px 0; display: grid; gap: 12px; }
    difference between "off" and "nothing to say". */
 .props.says { color: var(--fg-dim); }
 
+/* The tuner's line (--tune=measured, decision #40): llmp talking about its
+   OWN beliefs, so it sits at the dim tier of the scoreboard line — it moves
+   as evidence arrives. The k-bars are a shape, not a chart: one thin bar per
+   LIVED concurrency bin, height against the box's own max (the comparison
+   across k is the point; the cross-box one would need a shared axis, which
+   is what the load panel is for). Solid = a hot bin placement prices from
+   verbatim; faded = the bin is still priced from the belief. */
+.props.tuner { color: var(--fg-dim); display: flex; align-items: flex-end;
+  gap: 6px; flex-wrap: wrap; }
+.tbin { display: inline-block; width: 5px; min-height: 2px; margin-right: 1px;
+  background: color-mix(in srgb, var(--fg-faint) 35%, transparent);
+  border-radius: 1px; }
+.tbin.hot { background: var(--fg-dim); }
+
+/* The fleet tuning strip: one line, present only when the tuner exists;
+   `hidden` is its absence below --tune=measured (the tier freeze rendered
+   as an absence, not an empty box). */
+.tuner-strip { color: var(--fg-dim); font-size: 11px; margin-bottom: 8px; }
+.tuner-strip[hidden] { display: none; }
+.tuner-strip .backend-metrics { gap: 14px; }
+
 /* One backend's since-start ledger: counts, not rates, so it is quieter than the
    metrics above it — those change every second, this only changes when a request
    finishes. */

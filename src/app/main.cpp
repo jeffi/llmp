@@ -159,6 +159,25 @@ class PerfTap final : public status::StatusSink {
       : model_(&model), alerts_(alerts) {}
 
   void emit(const status::StatusEvent& ev) override {
+    // M7.1 audit forwarding (decision #40): the tap that already samples
+    // completions also sees the decision records — the fleet tuning ledger
+    // accumulates from the SAME events the operator's JSONL carries, not
+    // from a second channel that could disagree with the log.
+    if (const auto* s = std::get_if<status::EvRequestStart>(&ev)) {
+      if (!s->tune_via.empty()) {
+        perf::PerfModel::TunePlacement p;
+        p.backend = s->backend;
+        p.via = s->tune_via;
+        p.div_hint = s->tune_div_hint;
+        p.div_rr = s->tune_div_rr;
+        p.price = s->tune_price;
+        p.alt_hint = s->tune_alt_hint;
+        p.alt_rr = s->tune_alt_rr;
+        model_->note_tune_placement(s->session, p, util::now());
+      }
+    } else if (std::holds_alternative<status::EvTuneMigrate>(ev)) {
+      model_->note_tune_migrated();
+    }
     const auto* d = std::get_if<status::EvRequestDone>(&ev);
     if (d == nullptr) return;
     perf::Sample s;
@@ -171,6 +190,8 @@ class PerfTap final : public status::StatusSink {
     s.k_admit = d->k_admit;
     s.k_end = d->k_end;
     model_->ingest(d->backend, s, util::now());
+    // The quote closes where the tokens are known (M7.1, decision #40).
+    model_->note_tune_done_quote(d->session, d->backend, d->tokens);
     if (alerts_ == nullptr) return;
     // Drift alert (M6c, perf.md §3): EDGE-triggered, debounced per backend —
     // one Warn on the rising edge, one INFO line on recovery, nothing while
@@ -1165,6 +1186,11 @@ int main(int argc, char** argv) {
           const bool ok =
               it->second->probe_decode(opts.probe_tokens, t_start, util::now(),
                                        pr, perr);
+          const util::TimePoint t_probe_end = util::now();
+          const int64_t probe_ms = static_cast<int64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  t_probe_end - t_start)
+                  .count());
           // The probe never enters the Pipeline, so it is INVISIBLE to the
           // Router gauge — the active pair (b.active here, re-read after)
           // is the only k=1 witness. A box that took real traffic mid-probe
@@ -1180,11 +1206,31 @@ int main(int argc, char** argv) {
             smp.tokens = pr.tokens;
             smp.k_admit = 1;  // claimed solo by the pair above
             smp.k_end = 1;
+            smp.probe = true;  // provenance (M7.1 decision #40): the belief
+                               // says WHO told it — this box answered a
+                               // question, it did not just live traffic
             perf_model.ingest(name, smp, util::now());
             it->second->note_probe_ok(pr.tokens);
-          } else if (!ok) {
-            util::log(util::LogLevel::Debug, kModule,
-                      "measured: probe " + name + " failed: " + perr);
+            // The probe FACT on the bus (decision #40): an asked-and-adopted
+            // decode. One line per --probe-interval on the console; JSONL
+            // carries tps/tokens/ms.
+            model.emit(status::EvTuneProbe{name, true, pr.tps, pr.tokens,
+                                           probe_ms, std::string()});
+          } else {
+            if (!ok) {
+              util::log(util::LogLevel::Debug, kModule,
+                        "measured: probe " + name + " failed: " + perr);
+              model.emit(status::EvTuneProbe{name, false, 0.0, 0, probe_ms, perr});
+            } else {
+              // The decode SUCCEEDED but the sample was discarded — traffic
+              // raced the probe (the k=1 witness broke) or the box reported
+              // no usable rate. The ledger stays clean; the event says so
+              // out loud (an audit that hides its own discards is a
+              // brochure) — decision #40.
+              model.emit(status::EvTuneProbe{
+                  name, false, 0.0, pr.tokens, probe_ms,
+                  "sample discarded (probe raced traffic, or no usable rate)"});
+            }
           }
           // O2 across the probe window, pushed NOW: the probe's tokens rode
           // the vendor counters while our gauge honestly read 0, so the
@@ -1196,6 +1242,18 @@ int main(int argc, char** argv) {
           if (me2.state == llamacpp::MetricsCache::State::Ok)
             perf_model.observe_scoreboard(name, me2.metrics.output_tokens,
                                           me2.metrics.decode_ms, util::now());
+        }
+        // Transition drain (M7.1 decision #40): the ticker is the ONLY
+        // drainer, so every trust crossing and material refit becomes exactly
+        // one bus event — the moment it happens, not the moment someone
+        // reads the dashboard. The model is the sink: JSONL, SSE and the
+        // console line all come from the one record (status.md §5.4 MVC).
+        for (const perf::PerfModel::TuneNote& n :
+             perf_model.drain_tune_notes(now)) {
+          if (std::string_view(n.kind) == "trust")
+            model.emit(status::EvTuneTrust{n.backend, n.b, n.v1});
+          else
+            model.emit(status::EvTuneFit{n.backend, n.b, n.v1, n.v2});
         }
       }
     }

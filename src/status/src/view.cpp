@@ -139,6 +139,23 @@ void event_fields(json::Value& o, const StatusEvent& ev) {
           o["kind"] = json::Value(e.kind);
           o["stream"] = json::Value(e.stream);
           o["req_bytes"] = json::Value(static_cast<int64_t>(e.req_bytes));
+          // M7.1 placement audit (decision #40): nested object, present ONLY
+          // when the measured tier stamped the decision — an unstamped start
+          // stays byte-identical to the pre-audit record (the freeze).
+          if (!e.tune_via.empty()) {
+            json::Value t = json::Value::object();
+            t["via"] = json::Value(e.tune_via);
+            if (!e.tune_runner.empty()) {
+              t["runner"] = json::Value(e.tune_runner);
+              t["ratio"] = json::Value(e.tune_ratio);
+            }
+            t["price"] = json::Value(e.tune_price);
+            if (e.tune_alt_hint > 0.0) t["alt_hint"] = json::Value(e.tune_alt_hint);
+            if (e.tune_alt_rr > 0.0) t["alt_rr"] = json::Value(e.tune_alt_rr);
+            if (e.tune_div_hint) t["div_hint"] = json::Value(true);
+            if (e.tune_div_rr) t["div_rr"] = json::Value(true);
+            o["tune"] = std::move(t);
+          }
         } else if constexpr (std::is_same_v<E, EvRequestProgress>) {
           o["ev"] = json::Value(std::string("progress"));
           o["session"] = json::Value(e.session);
@@ -188,6 +205,36 @@ void event_fields(json::Value& o, const StatusEvent& ev) {
           o["session"] = json::Value(e.session);
           o["backend"] = json::Value(e.backend);
           o["reason"] = json::Value(e.reason);
+        } else if constexpr (std::is_same_v<E, EvTuneProbe>) {
+          o["ev"] = json::Value(std::string("probe"));
+          o["backend"] = json::Value(e.backend);
+          o["ok"] = json::Value(e.ok);
+          if (e.ok) {
+            o["tps"] = json::Value(e.tps);
+            o["tokens"] = json::Value(e.tokens);
+            o["ms"] = json::Value(e.ms);
+          } else {
+            o["err"] = json::Value(e.err);
+          }
+        } else if constexpr (std::is_same_v<E, EvTuneTrust>) {
+          o["ev"] = json::Value(std::string("trust"));
+          o["backend"] = json::Value(e.backend);
+          o["trusted"] = json::Value(e.trusted);
+          o["n_eff"] = json::Value(e.n_eff);
+        } else if constexpr (std::is_same_v<E, EvTuneMigrate>) {
+          o["ev"] = json::Value(std::string("migrate"));
+          o["session"] = json::Value(e.session);  // FULL id (§3 rule)
+          o["from"] = json::Value(e.from);
+          o["to"] = json::Value(e.to);
+          o["ratio"] = json::Value(e.ratio);
+        } else if constexpr (std::is_same_v<E, EvTuneFit>) {
+          o["ev"] = json::Value(std::string("fit"));
+          o["backend"] = json::Value(e.backend);
+          o["fitted"] = json::Value(e.fitted);
+          if (e.fitted) {
+            o["a1"] = json::Value(e.a1);
+            o["a2"] = json::Value(e.a2);
+          }
         }
       },
       ev);
@@ -243,6 +290,25 @@ void console_event(std::string& out, const std::string& ts, const StatusEvent& e
           if (e.severity > util::LogLevel::Info) return;
           line = "warn    " + e.code;
           if (!e.detail.empty()) line += " " + e.detail;
+        } else if constexpr (std::is_same_v<E, EvTuneProbe>) {
+          // M7.1 (decision #40): the tuner ASKING is an action the operator
+          // should see — at --probe-interval cadence this never floods.
+          line = "probe   " + e.backend;
+          if (e.ok)
+            line += " " + fmt_1dp(e.tps) + " t/s (" + std::to_string(e.tokens) +
+                    " tok, " + std::to_string(e.ms) + " ms)";
+          else
+            line += " FAILED" + (e.err.empty() ? std::string() : " (" + e.err + ")");
+        } else if constexpr (std::is_same_v<E, EvTuneTrust>) {
+          line = "trust   " + e.backend + (e.trusted ? " up" : " lost") +
+                 " (n_eff " + fmt_1dp(e.n_eff) + ")";
+        } else if constexpr (std::is_same_v<E, EvTuneMigrate>) {
+          line = "migrate " + trunc8(e.session) + " " + e.from + "\u2192" + e.to +
+                 " x" + fmt_1dp(e.ratio);
+        } else if constexpr (std::is_same_v<E, EvTuneFit>) {
+          line = "fit     " + e.backend;
+          line += e.fitted ? " a1=" + fmt_1dp(e.a1) + " a2=" + fmt_1dp(e.a2)
+                           : std::string(" unfitted (1/k)");
         }
         // EvRequestStart: DEBUG-only per §3 — the v1 console never renders it
         //   (no level query in the frozen View API; JSONL carries it).

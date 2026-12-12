@@ -38,6 +38,7 @@
       <b class="busy">▮</b> busy <b class="err">▮</b> down · rows under them:
       what the backend says about itself</span></h2>
     <button class="help-btn" data-help="backends" aria-label="help: backends">?</button>
+    <div id="tuner-strip" class="tuner-strip" hidden></div>
     <div id="backend-rows"></div>
   </section>
 
@@ -239,6 +240,35 @@
       an idle fleet were flat lines that still scrolled leftward — motion the
       eye reads as traffic. History with units on its axes lives in the
       <i>load</i> panel.</dd>
+    <dt>the tuner line</dt><dd>what llmp’s <i>measurements</i> say about this
+      box (<code>--tune=measured</code> only — below that tier the tuner does
+      not exist, so the line does not either). <i>believes 46–54 tok/s
+      (reliable)</i> is the range the tuner holds for the box’s solo speed:
+      <i>reliable</i> means a cold concurrency level gets priced from it right
+      now; <i>learning</i> means the belief exists but placement still leans
+      on your <code>speed=</code> hint. <i>curve a/kᵇ</i> is the fitted
+      concurrency shape (<i>1/k</i> unfitted = the cold assumption). The
+      sample split names WHO told the tuner — live requests, idle probes, the
+      vendor’s own scoreboard — because a belief a box answered on real
+      traffic and one llmp measured by asking are different witnesses.
+      <i>rejected</i> counts (amber) are evidence NOT used: completions under
+      the noise gate, scoreboard tokens nobody was holding, counter resets.
+      The small bars are the per-concurrency rates — solid bins are measured
+      enough that placement uses them verbatim, faded bins are still priced
+      from the belief; hover a bar for its samples and average request
+      length.</dd>
+    <dt>the tuning strip</dt><dd>the tuner’s scoreboard over itself, one line
+      above the cards: where placement’s rates came from (measured bin /
+      belief / prior), how many sessions it moved, how often it would have
+      chosen a different box than a <code>speed=</code>-hint policy or
+      round-robin would have, and how honest the beliefs’ error bars look
+      (<i>calibration</i>: bias and consistency of the predictions against
+      what arrived). The <i>tok/s quoted</i> figure is <b>quoted, not
+      billed</b>: what the same completed requests <i>would</i> have paid the
+      naive policies, priced by the very scores that decided — so it inherits
+      the tuner’s own beliefs and is no proof of beating them. The honest,
+      model-free claims on this line are the disagreement and calibration
+      counts.</dd>
     <dt>parked · released (event counts)</dt><dd>the two claims two
       consecutive fresh reads can honestly establish, printed on the read
       that saw them: <i>parked</i> — an idle slot's resident count changed:

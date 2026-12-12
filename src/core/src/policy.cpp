@@ -225,6 +225,20 @@ double MeasuredPolicy::score(const Backend& b, const RouteRequest& req) const {
   return s * std::exp(kOptimismC * r.sigma_log);
 }
 
+// The stamp's `via`: re-walk tps_for's branch chain (hot bin → belief → cold
+// prior) so the audit names the rate's SOURCE without the score path ever
+// writing state (purity, core.md §2). The oracle reads repeat within one
+// decision — L9 leaf reads at the same instant under the same L3 return the
+// same answers this decision just got; placement never consults the result.
+int MeasuredPolicy::price_source(const Backend& b, int k_after) const {
+  if (oracle() == nullptr) return 3;  // no oracle ⇒ score() ran the prior
+  double t = 0.0;
+  if (oracle()->tps_at(b.cfg.name, k_after, t) && t > 0.0) return 1;
+  RateEst r;
+  if (oracle()->rate_estimate(b.cfg.name, k_after, r) && r.tps > 0.0) return 2;
+  return 3;
+}
+
 // Insert-or-touch with FIFO eviction at kWitnessCap sessions (the bindings
 // cap's shape; the witness table is advisory, so evicting the oldest is a
 // lost dwell streak, never an incorrect admit). Caller holds L3 (Router).
