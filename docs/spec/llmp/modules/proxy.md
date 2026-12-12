@@ -148,7 +148,13 @@ Pipeline sequence (chat/completions; completions identical modulo digest):
    `Retry-After: 1`) /
    503.
 6. `affinity.index(session_id, digest, lease.backend(), now)`;
-   `affinity.add_ref(session_id)`. Emit `EvRequestStart`.
+   `affinity.add_ref(session_id)`. Emit `EvRequestStart`, copying the Lease's
+   `tune_stamp()` onto the event's `tune_*` fields when it is stamped (M7.1,
+   decision #40): core knows the fact only under L3, the Lease carries it out,
+   and the proxy is its ONLY writer — a copy, never a recomputation, so what
+   the log says the decision knew is what the decision actually knew. An
+   unstamped Lease (every tier below `measured`, every path that made no
+   choice) emits exactly the pre-audit record.
 7. Forward: path on backend = backend cfg path-prefix joined with original path
    (§8 grammar); headers rebuilt: `Host` from backend cfg,
    `Authorization` = backend key (v1: none), `Content-Type/Accept` copied from
