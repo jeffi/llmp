@@ -83,14 +83,19 @@ void PerfModel::Ewma::update(double v, util::TimePoint now, const Config& c) {
   ++samples;
 }
 
-void PerfModel::ingest(const std::string& backend, const Sample& s,
-                       util::TimePoint now) {
-  std::lock_guard<std::mutex> g(mtx_);
+PerfModel::State& PerfModel::state_locked(const std::string& backend) {
   State& st = states_[backend];
   if (st.bp.tps_by_k.empty()) {  // first sight: size the bin vector
     st.bp.name = backend;
     st.bp.tps_by_k.assign(static_cast<size_t>(cfg_.max_bins) + 1, Ewma{});
   }
+  return st;
+}
+
+void PerfModel::ingest(const std::string& backend, const Sample& s,
+                       util::TimePoint now) {
+  std::lock_guard<std::mutex> g(mtx_);
+  State& st = state_locked(backend);
   ++st.bp.requests;
   st.bp.last_update = now;
 
@@ -177,8 +182,7 @@ void PerfModel::set_measured_hint(const std::string& backend, double speed,
                             // --tune=measured stores NOTHING
 
   std::lock_guard<std::mutex> g(mtx_);
-  State& st = states_[backend];
-  if (st.bp.name.empty()) st.bp.name = backend;  // curve pooling matches names
+  State& st = state_locked(backend);  // curve pooling matches names
   if (std::isfinite(speed) && speed > 0.0) st.md.speed = speed;
   st.md.slots = slots > 0 ? slots : 1;  // the operator's knot (not fitted)
   if (!pool_class.empty()) st.md.cls = pool_class;  // never clears: the
@@ -193,8 +197,7 @@ void PerfModel::set_measured_class(const std::string& backend,
   if (!cfg_.measured) return;  // tier gate (see set_measured_hint)
 
   std::lock_guard<std::mutex> g(mtx_);
-  State& st = states_[backend];
-  if (st.bp.name.empty()) st.bp.name = backend;
+  State& st = state_locked(backend);
   st.md.cls = pool_class;  // "" ⇒ alone (own hot bins still fit its own shape)
   st.md.pool_level = pool_level && !pool_class.empty();
 }
@@ -204,7 +207,7 @@ void PerfModel::observe_activity(const std::string& backend, int active,
   if (!cfg_.measured) return;  // tier gate: no integrator below --tune=measured
 
   std::lock_guard<std::mutex> g(mtx_);
-  State& st = states_[backend];
+  State& st = state_locked(backend);
   Measured& md = st.md;
   const int a = active > 0 ? active : 0;
   if (!md.act_seen) {  // first gauge sight: start the integrator here
@@ -228,7 +231,7 @@ void PerfModel::observe_scoreboard(const std::string& backend,
                             // --tune=measured
 
   std::lock_guard<std::mutex> g(mtx_);
-  State& st = states_[backend];
+  State& st = state_locked(backend);
   Measured& md = st.md;
   if (!md.sb_seen || output_tokens < md.sb_out || decode_ms < md.sb_dec_ms) {
     // First sight, or a counter DECREASE = backend restarted: the delta
@@ -578,11 +581,7 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
     const double age = b.at("age_s").as_double(-1.0);
     if (age < 0.0 || age > max_age_s) continue;  // stale ⇒ ignore
     const double discount = std::pow(0.5, age / cfg_.half_life_s);
-    State& st = states_[name];
-    if (st.bp.tps_by_k.empty()) {
-      st.bp.name = name;
-      st.bp.tps_by_k.assign(static_cast<size_t>(cfg_.max_bins) + 1, Ewma{});
-    }
+    State& st = state_locked(name);
     st.bp.last_update = now - std::chrono::duration_cast<util::Duration>(
                                   std::chrono::duration<double>(age));
 

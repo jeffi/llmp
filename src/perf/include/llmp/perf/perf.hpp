@@ -176,6 +176,13 @@ class PerfModel {
     bool fitted = false;
   };
   Curve curve_locked(const State& self) const;  // mtx_ held
+
+  // Every states_ creator goes through HERE: tps_at indexes tps_by_k after
+  // a cfg_.max_bins RANGE guard, not a size check — a State created without
+  // its bins sized is a null-vector read on the FIRST scored request.
+  // (The crash the measured-tier fleet's first request produced: startup
+  // hints created bin-less States.)
+  State& state_locked(const std::string& backend);  // mtx_ held
   static double ratio_at(const Curve& c, double k);  // continuous in k ≥ 1
   // One Kalman update (z = ln solo-rate observation, r = its variance):
   // random-walk prediction to `now`, lazy prior seeding, then fusion.
