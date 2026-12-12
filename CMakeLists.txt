@@ -228,8 +228,10 @@ endforeach()
 # k=2 honest while it reads the SECOND request's timings, and test_tune_measured
 # choreographs multi-second hold/release/poll cycles against poller cadence —
 # same measurement-isolation doctrine as the tune suites above: isolate the
-# measurement, do not widen the bound.
-foreach(choreo test_mockllama_pow test_tune_measured)
+# measurement, do not widen the bound. test_audit_measured reads the JSONL
+# stream and the accrued tuning ledger a few seconds after probe cadence, so it
+# belongs to this group too.
+foreach(choreo test_mockllama_pow test_tune_measured test_audit_measured)
   if(TEST ${choreo})
     set_tests_properties(${choreo} PROPERTIES RUN_SERIAL TRUE)
   endif()

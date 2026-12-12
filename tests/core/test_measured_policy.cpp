@@ -37,6 +37,7 @@ using llmp::core::PlacementOracle;
 using llmp::core::PromptDigest;
 using llmp::core::RateEst;
 using llmp::core::RouteRequest;
+using llmp::core::SelectionPolicy;
 using llmp::core::StaticWeightPolicy;
 namespace util = llmp::util;
 
@@ -324,6 +325,48 @@ TEST(load_tier_formula_is_shared_verbatim) {
   CHECK_EQ(pol.score(a, hit), load.score(a, hit));
   a.active = 4;  // cold k ⇒ cold prior path for both
   CHECK_EQ(pol.score(a, hit), load.score(a, hit));
+}
+
+TEST(price_source_names_the_branch_score_took) {
+  // M7.1 audit (decision #40): the stamp's `via` is the score()'s OWN branch
+  // chain re-walked, so it cannot claim a rate came from somewhere the score
+  // did not read it.
+  Fixture f;
+  FakeOracle src;
+  src.tps["a"][2] = 30.0;  // hot at k=2 only
+  src.rate["b"] = {40.0, 0.2};
+  const MeasuredPolicy pol = measured(f, &src);
+
+  Backend a = bare(1, "a", 100.0, 4);
+  CHECK_EQ(pol.price_source(a, 2), 1);  // hot bin answers
+  CHECK_EQ(pol.price_source(a, 1), 3);  // no bin, no posterior: the prior
+
+  Backend b = bare(2, "b", 1.0, 2);
+  CHECK_EQ(pol.price_source(b, 1), 2);  // cold bin, trusted posterior
+  src.rate["b"].trusted = false;        // the gate closes → the prior stands
+  CHECK_EQ(pol.price_source(b, 1), 3);
+
+  const MeasuredPolicy no_orc = measured(f, nullptr);
+  CHECK_EQ(no_orc.price_source(a, 2), 3);  // no oracle ⇒ score ran the prior
+
+  // Every tier below `measured` declines to explain itself: the stamps stay
+  // empty and the records byte-frozen (the freeze as a policy default).
+  StaticWeightPolicy st{f.idx, f.opts};
+  LoadPolicy load{f.idx, f.opts, &src};
+  CachePolicy cache{f.idx, f.opts, &src};
+  for (const SelectionPolicy* p : {static_cast<const SelectionPolicy*>(&st),
+                                   static_cast<const SelectionPolicy*>(&load),
+                                   static_cast<const SelectionPolicy*>(&cache)})
+    CHECK_EQ(p->price_source(b, 1), 0);
+
+  // PURE like score(): asking is not a placement input. If a price_source read
+  // moved a score, the audit would be steering and explaining nothing.
+  src.rate["b"].trusted = true;
+  const RouteRequest r = req_of("S", t_at(0));
+  const double before = pol.score(b, r);
+  (void)pol.price_source(b, 1);
+  (void)pol.price_source(b, 2);
+  CHECK_EQ(pol.score(b, r), before);
 }
 
 TEST_MAIN()
