@@ -153,12 +153,38 @@ std::string chat_releasing(uint16_t port, uint16_t ctrl_a, uint16_t ctrl_b,
 }
 
 // Park a non-stream request (send only — the open conn is what keeps
-// llmp's active gauge, and thus the k̄ witness, up).
+// llmp's active gauge, and thus the k̄ witness, up). The park's PLACE in
+// the mock's release-oldest queue is its ARRIVAL order at the mock, which
+// is NOT my POST order — llmp relays each conn on its own thread and they
+// race. Anything indexed against the queue must confirm the park landed
+// (wait_held) before posting the next one; the ubuntu CI flake was an
+// overtaken hold whose release went to its neighbor and whose 10 s await
+// honestly failed.
 std::unique_ptr<RawConn> hold(uint16_t port, const std::string& prompt) {
   auto c = std::make_unique<RawConn>();
   REQUIRE_MSG(c->connect(port), "hold connect failed");
   REQUIRE(c->post("/v1/chat/completions", mtest::chat_body(prompt, false)));
   return c;
+}
+
+// The mock's PARK QUEUE, from its own mouth: requests parked right now,
+// waiting on a release. (A released-but-still-draining request is already
+// out of this queue, so a count of N means exactly N tickets sit in
+// release-oldest order.)
+int held_at(uint16_t ctrl) {
+  RawConn r;
+  if (!r.connect(ctrl)) return -1;
+  if (!r.get("/control/state")) return -1;
+  if (!r.await_complete(latency(2000))) return -1;
+  const auto parsed = llmp::json::parse(r.body());
+  const auto* v = std::get_if<Value>(&parsed);
+  if (!v || !v->is_object()) return -1;
+  return static_cast<int>(v->at("held_requests").as_int(-1));
+}
+
+void wait_held(uint16_t ctrl, int want) {
+  REQUIRE_MSG(wait_until([&] { return held_at(ctrl) == want; }, latency(8000)),
+              "mock park queue never reached " + num(want));
 }
 
 // Park a request on a --hold box and prove the Router admitted it — this
@@ -375,6 +401,10 @@ bool o2_cycle(uint16_t p, uint16_t ctrl,
   REQUIRE(held[static_cast<size_t>(released)]->await_complete(latency(10000)));
   ++released;
   held.push_back(hold(p, "o2 hold" + num(released + 100)));
+  // Confirm the replacement PARKED before the cycle can release again: the
+  // queue index is arrival order (hold()'s note), and this cycle's release
+  // must find this ticket at the front when its turn comes.
+  wait_held(ctrl, static_cast<int>(held.size()) - released);
   // A poll can legitimately MISS the increment (release just after a read) —
   // that no-ops the cycle; the counters keep accruing for the next one.
   wait_until(
@@ -426,7 +456,10 @@ TEST(o2_reaches_below_the_noise_gate) {
   int64_t prev_out = metrics_out(p, "alpha");
 
   std::vector<std::unique_ptr<RawConn>> held;
-  for (int i = 1; i <= 3; ++i) held.push_back(hold(p, "o2 hold" + num(i)));
+  for (int i = 1; i <= 3; ++i) {
+    held.push_back(hold(p, "o2 hold" + num(i)));
+    wait_held(ctrl, i);  // one park lands before the next POST: index == queue
+  }
   REQUIRE_MSG(wait_until([&] { return active_of(p, "alpha") == 3; }, latency(5000)),
               "holds never went active on alpha");
 
@@ -481,7 +514,10 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
   park_window(p, ctrlb, window, "o2 window c");
 
   std::vector<std::unique_ptr<RawConn>> held;
-  for (int i = 1; i <= 3; ++i) held.push_back(hold(p, "hold c" + num(i)));
+  for (int i = 1; i <= 3; ++i) {
+    held.push_back(hold(p, "hold c" + num(i)));
+    wait_held(ctrl, i);  // index == arrival-order queue (test B's note)
+  }
   REQUIRE_MSG(wait_until([&] { return active_of(p, "alpha") == 3; }, latency(5000)),
               "holds never went active (cache contrast)");
   int64_t saw_metrics = -1;
@@ -489,6 +525,7 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
     release_one(ctrl);
     REQUIRE(held[static_cast<size_t>(i)]->await_complete(latency(10000)));
     held.push_back(hold(p, "hold c" + num(i + 40)));  // keep the park topped
+    wait_held(ctrl, 3);
     // The counters DID move — the data was there; only the tier reads it.
     wait_until([&] { return metrics_out(p, "alpha") >= 0; }, latency(9000));
     if (saw_metrics < 0) saw_metrics = metrics_out(p, "alpha");

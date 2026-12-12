@@ -1021,8 +1021,13 @@ bool stream_completion(Sink& sink, std::string_view model, bool chat, int64_t un
   return !sink.client_gone();
 }
 
-void full_completion(Sink& sink, std::string_view model, bool chat, int64_t uncached,
-                     int64_t prompt_chars, const std::string& session) {
+// Assemble the non-stream completion object. Must be assembled while the
+// request is still IN-FLIGHT: the reported timings read the box's own
+// concurrency with self included (the reciprocal/pow collapse, decision
+// #31 — "the slot gate has not released yet at timing time"), so reading
+// them after the release would price a crowded request as solo.
+json::Value completion_body(std::string_view model, bool chat, int64_t uncached,
+                            int64_t prompt_chars) {
   std::string content;
   for (int64_t i = 0; i < g_cfg.tokens; ++i) content += token_text(i);
   json::Value choice = json::Value::object();
@@ -1046,6 +1051,16 @@ void full_completion(Sink& sink, std::string_view model, bool chat, int64_t unca
   root["usage"] = usage_object(prompt_chars, g_cfg.tokens);
   root["timing_ms"] = timing_object(uncached, prompt_chars, g_cfg.tokens);
   root["timings"] = root["timing_ms"];  // real llama.cpp key name (perf.md §5)
+  return root;
+}
+
+// Write an assembled completion. The box's own slot+gate effects have
+// already landed by then (handle_generate's note): a client that reads
+// /slots the instant the completion arrives (real llama.cpp clients do —
+// test_llamacpp_slots proves it) must find the finished prompt there, not
+// a window where the answer is on the wire and the slot still says "never
+// used" — a race a loaded runner happily wins (the ubuntu flake).
+void send_completion(Sink& sink, const json::Value& root, const std::string& session) {
   Headers extra;
   if (g_cfg.echo_session && !session.empty()) extra.add("X-LLMP-Session", session);
   send_json(sink, 200, root, &extra);
@@ -1077,19 +1092,33 @@ void handle_generate(Request& req, Sink& sink, bool chat) {
   const size_t slot = g_mock.pick_slot(prompt, uncached);
   const int64_t prompt_chars = static_cast<int64_t>(prompt.size());
 
+  // A completed NON-STREAM request's /slots effect and gate release land
+  // BEFORE the response bytes (see send_completion's note), but the body
+  // is assembled while still IN-FLIGHT so its timings stay honest.
+  const auto land = [&] {
+    g_mock.finish_slot(slot, prompt, g_cfg.tokens);
+    g_mock.gate_release(ticket);
+  };
   if (g_cfg.hold && !stream) {
     // non-stream + --hold: nothing goes on the wire until released (§2)
-    if (g_mock.park_until_release(ticket, sink, false))
-      full_completion(sink, model, chat, static_cast<int64_t>(uncached), prompt_chars, session);
+    if (g_mock.park_until_release(ticket, sink, false)) {
+      auto root = completion_body(model, chat, static_cast<int64_t>(uncached), prompt_chars);
+      land();
+      send_completion(sink, root, session);
+    } else {
+      land();  // abandoned mid-park: the slot still finishes
+    }
   } else if (stream) {
+    // The slot stays BUSY for the whole paced stream; /slots trailing the
+    // last byte is llama.cpp's honest shape for streaming.
     stream_completion(sink, model, chat, static_cast<int64_t>(uncached), prompt_chars, session,
                       ticket);
+    land();
   } else {
-    full_completion(sink, model, chat, static_cast<int64_t>(uncached), prompt_chars, session);
+    auto root = completion_body(model, chat, static_cast<int64_t>(uncached), prompt_chars);
+    land();
+    send_completion(sink, root, session);
   }
-
-  g_mock.finish_slot(slot, prompt, g_cfg.tokens);
-  g_mock.gate_release(ticket);
 }
 
 // POST /completion — llama.cpp's LEGACY completion endpoint, the shape real
