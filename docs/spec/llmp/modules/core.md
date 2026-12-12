@@ -117,6 +117,15 @@ class SelectionPolicy {
   virtual AffinityInfo affinity_info(const RouteRequest&) const;
   virtual double score(const Backend&, const RouteRequest&) const = 0;
       // §7.1 formula; returns -1.0 for "not a candidate"
+  // M7.1 placement audit (llmp-spec §5.4/§7.1, decision #40): WHERE score()
+  // got this candidate's rate at k_after. 0 = "this tier does not explain
+  // itself" (EVERY tier below `measured` — their stamps stay empty and their
+  // records byte-frozen), 1 = hot bin, 2 = trusted posterior, 3 = cold prior.
+  // PURE like score() (core.md §2): it re-derives from the same oracle reads,
+  // mutates nothing, and its answer can never feed back into placement — a
+  // score() that stamped from hidden state would be the purity violation this
+  // separate read exists to avoid.
+  virtual int price_source(const Backend&, int /*k_after*/) const { return 0; }
   // M7 (llmp-spec §7.1 migration note, decision #39): the bound-session veto
   // seam. The Router calls it in the bound direct-admit branch under L3 after
   // stamping queued_hint, and admits to the returned id (re-validating health
@@ -217,6 +226,10 @@ class MeasuredPolicy : public CachePolicy {
   MeasuredPolicy(const AffinityIndex&, const util::Options&,
                  const PlacementOracle*, MigrationConfig);
   double score(const Backend&, const RouteRequest&) const override;
+  // The audit stamp's `via` (decision #40): the same branch walk tps_for takes,
+  // answering where the winner's k-priced rate CAME FROM. Re-reads the oracle
+  // (L9 leaf reads), pure, never feeds placement.
+  int price_source(const Backend&, int k_after) const override;
   BackendId migration_target(const RouteRequest&,
                              std::span<Backend* const>,
                              BackendId bound) override;
@@ -241,10 +254,36 @@ struct AffinityInfo { BackendId backend = 0;  // 0 = no hit
 enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
 
+// M7.1 placement audit (llmp-spec §5.4 `start.tune`, decision #40): what a
+// DECISION knew, filled by `best_locked` as a read-only byproduct while L3 is
+// held and carried out on the Lease so the proxy can put it on the `start`
+// event. Selection never consults it: the candidate filter, the score calls and
+// the tie-break chain run exactly as they did, and `stamp == nullptr` (every
+// tier below `measured`, every path that makes no choice) skips the whole
+// byproduct pass. `via == 0` means "unstamped", and an unstamped record
+// serializes byte-identically to the pre-audit form. `alt_hint`/`alt_rr` price
+// the naive baselines' boxes with the SAME score that priced the winner — the
+// only honest common unit (quote doctrine, llmp-spec §5.3).
+struct TuneStamp {
+  int via = 0;              // 0 unstamped · 1 hot bin · 2 belief · 3 prior
+  BackendId runner = 0;     // second-best candidate (0 = no rival)
+  std::string runner_name;  // resolved while L3 is held
+  double ratio = 0.0;       // winner ÷ second score (0 = no rival)
+  double price = 0.0;       // winner's score (predicted tok/s)
+  double alt_hint = 0.0;    // static-hint argmax's box, same scoring
+  double alt_rr = 0.0;      // round-robin continuation's box, same scoring
+  bool div_hint = false;    // hint argmax ≠ winner
+  bool div_rr = false;      // rr pick ≠ winner
+};
+
 class Lease {                        // move-only RAII; ctor private (Router makes)
  public:
   Lease(Lease&&); Lease& operator=(Lease&&); ~Lease();
   BackendId backend() const; Backend& backend_ref() const;
+  // M7.1 (decision #40): the decision this Lease was admitted by. Public read,
+  // private write: the Lease is the only thing that crosses L3 holding the
+  // fact, and the proxy only copies it — nothing downstream may edit it.
+  const TuneStamp& tune_stamp() const;
 };
 
 using TicketId = uint64_t;           // == the §7.2 ticket number
@@ -403,6 +442,26 @@ class Router {          // ticket-first admission kernel (SHARED with the future
   once on entering all-down; there is **no** recovery alert code — clearing
   is implicit via `EvBackendState` (console shows transitions only);
   `exclude`d backends are skipped as candidates without emitting events.
+- **The audit rides the same seam, never a new one (M7.1, decision #40).**
+  `best_locked(req, forbid, TuneStamp*)` runs its selection loop UNTOUCHED and
+  derives the stamp beside it: the runner-up is tracked by the same comparisons
+  the winner is, the hint argmax and the round-robin pick come from the SAME
+  candidate filter (same `forbid`, same health/slot/exclude gates), and both are
+  then priced by the same `policy_.score()` that priced the winner. Nothing in
+  the loop reads the stamp; `price_source` is the only policy read added, and it
+  is pure. The Router's round-robin cursor for the baseline advances ONLY on a
+  stamped decision, so it is a witness to the rotation and never a participant
+  in placement. A re-decide (a queued ticket resolving) IS a decision and stamps
+  too; a bound-keep admit that never consulted scoring does NOT, and the veto
+  path stamps the box it moved TO with the ratio it compared.
+- **A migration is a fact, so it goes on the bus** (decision #40): when
+  `migration_target` returns a different box and that box re-validates, the
+  Router emits `EvTuneMigrate{session, from, to, ratio}` (under L3, like every
+  other Router event) with the ratio re-derived from the same pure scores at the
+  same instant — not a remembered number that could drift from the one that
+  fired the veto. The app wires the Router's sink as
+  `FanoutSink{StatusModel, PerfTap}` at any tuned tier, which is what makes the
+  stream's record and `/stats.perf.tuning.migrations` one fact counted once.
 - Determinism: with a fake clock and the same call sequence, decisions must be
   bit-identical across runs (no unordered_map iteration influencing choices — use
   map/flat containers where order matters).
@@ -497,13 +556,27 @@ now literally implementable.
   digest) keeps it; chain-hit-on-candidate and bound-overflow escape EXACTLY
   the 0.25 (×4 exactness asserted); per-candidate gating in one pass (a
   measured box escapes while its unmeasured neighbour keeps its penalty).
+- `test_audit_stamp` (M7.1, fake oracle + fake clock, decision #40): a measured
+  admit stamps `via`/`price`/`runner`/`ratio` and prices BOTH naive baselines
+  with the winner's own score, flagging each one whose box differed; the same
+  policy class at `--tune=cache` over the same traffic decides IDENTICALLY and
+  leaves every stamp field zero (the freeze pinned at the kernel, not just in
+  the renderer); all-cold stamps `prior` with both baselines agreeing (no
+  invented divergence); the audit's round-robin cursor moves with the admits
+  while placement never does; a binding affinity KEEPS stamps nothing, the
+  veto's move stamps the target and emits `EvTuneMigrate` whose ratio is the
+  same number the lease carries; a queued ticket's re-decide stamps, and a lone
+  candidate has no runner-up and no ratio (never a fabricated 1.0).
 - `test_measured_policy` (M7, fake oracle): all-cold (rate_estimate false) ⇒
   bit-identical to CachePolicy/static incl. ties (the doctrine, unamended); a
   trusted posterior fills ONLY cold bins (a hot bin at k wins verbatim over it);
   the multiplier is exactly exp(0.5·σ_log) and lands ONLY on posterior-sourced
   candidates (hot-bin candidates carry none); the anti-exile flip (an exiled
   box's regrown σ eventually outscores the incumbent); filters still
-  short-circuit before every oracle read.
+  short-circuit before every oracle read. `price_source` (M7.1, decision #40)
+  answers hot/belief/prior for exactly the branch `tps_for` took at that k, 0
+  for every tier below `measured`, and leaves a score byte-identical when
+  asked (purity: the audit is never a placement input).
 - `test_measured_migration` (M7, real Router, fake clock): bound direct-admit
   keeps its backend when the margin is under threshold, under dwell, or inside
   cooldown; a sustained margin ≥ threshold moves the admit AND re-binds

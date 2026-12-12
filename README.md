@@ -132,6 +132,29 @@ itself, at the granularity where these engines actually report it. The reuse rat
 backend's own since-start KV reuse, printed beside (never merged with) llmp's
 per-request `cache` figure, because they measure different things.
 
+At `--tune=measured` a third line appears under each backend — the tuner talking
+about itself — and one strip under the whole fleet. The backend line is the belief
+in operator words: `believes 46.1–53.8 tok/s (reliable) · curve 1.00/k0.35 · 9
+samples (7 live · 2 probe · 0 scoreboard) · rejected 12 too short, 1 unattributed`,
+then one bar per concurrency bin (solid = hot enough that placement uses it
+verbatim, faded = still priced from the belief; hover says samples and the average
+request length that produced it). The range is what `μ±σ` MEANS and the word is the
+same gate placement consults, so the page and the router can never disagree about
+trust; the `rejected` part in amber is the more useful half of the line, because
+"knows nothing because the traffic is too short to measure" is a different
+situation from "knows nothing". The fleet strip is the tuner's scoreboard on itself:
+where placement's rates came from (`162 · 91 measured · 66 belief · 5 prior`), how
+often it would have chosen a different box than the operator's `speed=` hints or
+than plain round-robin, how many of its beliefs are currently reliable, and how
+honest those beliefs' own error bars turned out to be (`-3% bias · 1.1 σ²` — a
+spread checked against the error it actually made, not a claim of certainty). The
+last figure is `tok/s quoted`: what the same completed requests would have cost a
+hint-driven or round-robin policy, priced by the very scores that decided — so it
+is a **quote, not a bill**, and it inherits the tuner's own beliefs. That is why
+the two numbers that need no belief to mean something (the disagreement count and
+the calibration) sit beside it rather than under it. None of this exists below
+`measured`: the audit rides the tier, not the dashboard.
+
 It reads the same two endpoints you can read by hand — push over SSE, falling
 back to polling `/stats` if the stream is unavailable (`--no-ui`, or a proxy in
 between that buffers):
@@ -336,7 +359,12 @@ Notes on the non-obvious parts:
   window.
 - **`--log-json`** replaces the human console lines on stderr with a JSONL
   event stream (the schema is the stable dashboard contract, spec §5.4);
-  `--log-file` keeps logging in append mode regardless (no rotation).
+  `--log-file` keeps logging in append mode regardless (no rotation). At
+  `--tune=measured` that stream is also the durable tuning audit: every
+  `start` record carries a `tune` object saying why its box won and what the
+  naive policies' boxes would have been worth, and the tuner's own actions
+  arrive as `probe` / `trust` / `migrate` / `fit` records. Both exist at that
+  tier and nowhere else.
 - **Exit codes:** 0 clean shutdown, 2 usage/config error, 3 listen failure.
   `SIGINT`/`SIGTERM` drain gracefully: accept stops, queued waiters get 503,
   in-flight requests finish within a 30 s grace.

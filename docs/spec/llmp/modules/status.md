@@ -28,7 +28,24 @@ inline from core/proxy/llamacpp.
 namespace llmp::status {
 struct EvBackendState  { std::string name; bool healthy; std::string detail; };
 struct EvRequestStart  { std::string session, backend, kind /*chat|completion*/;
-                         bool stream; uint64_t req_bytes; };
+                         bool stream; uint64_t req_bytes;
+                         EvRequestStart() = default;
+                         EvRequestStart(std::string, std::string, std::string,
+                                        bool, uint64_t);  // the PRE-AUDIT form: a
+                                        // record built this way is BORN unstamped
+                         // M7.1 placement audit (decision #40) — filled ONLY at
+                         // --tune=measured, by named assignment from the
+                         // pipeline's copy of the Lease's stamp. tune_via == ""
+                         // ⇒ the record serializes byte-identically to its
+                         // pre-audit form (the tier freeze is the existence rule).
+                         std::string tune_via;     // "hot"|"belief"|"prior"
+                         std::string tune_runner;  // second-best box ("" = none)
+                         double tune_ratio = 0.0;  // winner ÷ second score
+                         double tune_price = 0.0;  // winner's score = predicted t/s
+                         double tune_alt_hint = 0.0;   // static-hint pick's price
+                         double tune_alt_rr = 0.0;     // round-robin pick's price
+                         bool tune_div_hint = false;   // a baseline would have
+                         bool tune_div_rr = false; };  //  chosen another box
 struct EvRequestProgress { std::string session, backend;
                            uint64_t tokens; /* cumulative SSE events */ };
 struct EvRequestDone   { std::string session, backend; int status;
@@ -60,9 +77,22 @@ struct EvAlert         { std::string code /* all_backends_down|erase_failed|
                          // reader that keys on codes ignores what never arrives.
 struct EvSessionBound  { std::string session, backend, reason /*prefix|load|spill*/; };
 struct EvSessionEvicted{ std::string session, backend, reason /*ttl|lru|backend_down*/; };
+// M7.1 the tuning audit (decision #40): the tuner's own actions, emitted ONLY at
+// --tune=measured. Low cadence by construction (probe cadence ≥5 s; trust/fit are
+// ticker edge triggers; migrate only when the §7.1 veto moves a session), so they
+// need no level gate and cannot flood. Field rules: probe carries tps/tokens/ms
+// when ok and err when not (never both); fit carries a1/a2 only when fitted.
+struct EvTuneProbe     { std::string backend; bool ok; double tps = 0.0;
+                         int64_t tokens = 0; int64_t ms = 0; std::string err; };
+struct EvTuneTrust     { std::string backend; bool trusted; double n_eff = 0.0; };
+struct EvTuneMigrate   { std::string session, from, to; double ratio = 0.0; };
+struct EvTuneFit       { std::string backend; bool fitted = false;
+                         double a1 = 0.0, a2 = 0.0; };
 using StatusEvent = std::variant<EvBackendState, EvRequestStart, EvRequestProgress,
                                  EvRequestDone, EvQueue, EvQueueTimeout, EvAlert,
-                                 EvSessionBound, EvSessionEvicted>;
+                                 EvSessionBound, EvSessionEvicted,
+                                 EvTuneProbe, EvTuneTrust, EvTuneMigrate,
+                                 EvTuneFit>;
 
 class StatusSink {                  // implemented by StatusModel
  public:
@@ -340,10 +370,23 @@ dashboard label now say `usd_priced` because that is what it is: the older
 [12:06:03] bind    p77aa01→taddy-2 reason:load
 [12:07:22] timeout p12bc44e queue=taddy-1 waited 120s → 429
 [12:08:01] warn    all_backends_down (3/3)
+[12:09:41] probe   taddy-1 41.7 t/s (32 tok, 767 ms)
+[12:09:41] trust   taddy-1 up (n_eff 5.2)
+[12:10:02] migrate p12bc44e jaguar→taddy-1 x1.6
+[12:10:19] fit     jaguar a1=1.0 a2=0.4
 ```
 - Status line emitted every `--status-interval` only when **dirty** (any live
   request, queue > 0, or state changed since last emission); fully idle → at
   most one trailing line.
+- **The four audit lines (decision #40) exist at `--tune=measured` and nowhere
+  else** — that is the tier freeze talking, not `--log-level`: the bus is not
+  level-filtered, and these are the tuner's own actions (an idle rate probe and
+  the answer it got, a belief crossing the trust gate, the migration veto with
+  the ratio that fired it, a concurrency curve appearing or shifting). Cadence
+  bounds them, not a verbosity dial. A probe that failed prints
+  `probe <name> FAILED (<err>)`, because an audit that reports only its
+  successes is a brochure. `migrate` truncates the session id like `bind` and
+  prints the ratio to one decimal.
 - **No ANSI/escape codes unless `isatty(fileno(stderr))`** — no color, no
   CR-redraw, ever; console goldens are plain byte streams, and non-TTY
   (redirected/CI) output renders the same text as TTY output.
@@ -360,7 +403,15 @@ dashboard label now say `usd_priced` because that is what it is: the older
   out-of-process dashboard contract. Record shape:
   `{"ts":"2026-10-31T12:04:11Z","ev":"done","session":"p3f9a...",
   "backend":"jaguar","status":200,...}` — key set is the contract; additive
-  changes only.
+  changes only. `start` is the one record that carries a NESTED object
+  (`tune:{via,price,runner?,ratio?,alt_hint?,alt_rr?,div_hint?,div_rr?}`,
+  M7.1 decision #40), and only when the measured tier stamped the decision:
+  an unstamped `start` — every lower tier, every path that made no choice —
+  has no `tune` key at all. `test_status::test_jsonl_schema` pins the key
+  SEQUENCE of both `start` shapes (stamped and unstamped) and of every tuner
+  record — including a probe's two shapes (answer vs failure) and the fit's
+  fitted/unfitted pair — so a lower tier's stream is provably the pre-audit
+  byte stream and the audit cannot silently rename a field it publishes.
 
 ## 4. Behavior Notes
 
@@ -439,6 +490,15 @@ dashboard label now say `usd_priced` because that is what it is: the older
   `/stats`, in `--log-json`, and as a pushed SSE frame. A rename or a new event
   type is one edit in one function, and a golden test covers all three
   consumptions at once.
+- **The audit rides this doctrine, it does not extend it (decision #40).** The
+  tuner's four records and `start.tune` are ordinary events on the same bus, so
+  the JSONL stream IS the tuning audit record — no second log, no side channel,
+  no new persistence format. And the status module PRODUCES none of them: core
+  emits `migrate` at the migration-veto seam (L3), the app ticker emits
+  `trust`/`fit` after draining the perf model's edges, the app's probe
+  scheduler emits `probe`, and the proxy copies the Lease's stamp onto `start`.
+  Everything the audit needs from this module is the mapping above, which is
+  why making the measured tier explainable added no status API surface at all.
 - No I/O in model; formatting only in views.
 
 ## 5. Acceptance Tests (BEFORE implementation)
@@ -450,8 +510,12 @@ dashboard label now say `usd_priced` because that is what it is: the older
   ±10% after 3 simulated seconds; burst/pause decay; zero-progress → 0.
 - `test_console_golden`: fixed snapshots → exact expected strings (§3), incl.
   DOWN duration rendering, idle suppression, dirty-only emission across ticks,
-  `--no-request-log`.
-- `test_jsonl_schema`: emitted lines parse with `llmp::json`, key set golden.
+  `--no-request-log`, and the four audit lines (probe's adopted and `FAILED`
+  shapes, `trust … up`, `migrate` with its ratio, a fitted curve) — v0.5.1
+  golden.
+- `test_jsonl_schema`: emitted lines parse with `llmp::json`, key set golden —
+  now pinned for the stamped and unstamped `start` separately, and for the
+  tuner records (decision #40).
 - `test_view_thread`: start/tick/stop join clean; render interval honored ±
   slack; blocking view (test double that sleeps 2 s) does not block `emit()`
   ≤ 50 ms.

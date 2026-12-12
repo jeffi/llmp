@@ -631,7 +631,9 @@ menu-bar app are all just Views over the same Model:
 ```cpp
 using StatusEvent = std::variant<
   EvBackendState,    // {name, healthy, detail}
-  EvRequestStart,    // {session, backend, kind, stream, req_bytes} — per attempt
+  EvRequestStart,    // {session, backend, kind, stream, req_bytes, tune?} — per
+                     //  attempt; the nested `tune` object exists ONLY when the
+                     //  measured tier stamped the decision (decision #40)
   EvRequestProgress, // {session, backend, tokens}      (throttled ≥1 s/request)
   EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags,
                      //  prompt_n, prompt_ms, cache_n, k_admit, k_end} — raw
@@ -649,7 +651,11 @@ using StatusEvent = std::variant<
                      //  total_slots that disagrees with config slots is a card
                      //  fact the dashboard prints, not something to announce
   EvSessionBound,    // {session, backend, reason: prefix|load|spill}
-  EvSessionEvicted>; // {session, backend, reason: ttl|lru|backend_down}
+  EvSessionEvicted,  // {session, backend, reason: ttl|lru|backend_down}
+  EvTuneProbe,       // {backend, ok, tps, tokens, ms | err} — the tuner asked a
+  EvTuneTrust,       //  box for its rate; a belief crossed the trust gate; the
+  EvTuneMigrate,     //  veto moved a bound session (with its ratio); a
+  EvTuneFit>;        //  concurrency curve appeared or shifted (decision #40)
 class StatusSink { virtual void emit(const StatusEvent&) = 0; };  // non-blocking
 class StatusModel : public StatusSink { Snapshot snapshot(TimePoint) const; };
 class FanoutSink final : public StatusSink {  // composition (decision #33):
@@ -658,11 +664,35 @@ class FanoutSink final : public StatusSink {  // composition (decision #33):
 class View { virtual void render(TimePoint, StatusModel&) = 0; };  // own thread
 ```
 
-Emitters: `core` (backend state, queue, bind/evict), `proxy` (request lifecycle),
-`llamacpp`/ticker (`EvAlert` anomalies; health outcomes via core). Console
-rendering format is pinned in `modules/status.md` §3. t/s figures are
+Emitters: `core` (backend state, queue, bind/evict, the migration veto), `proxy`
+(request lifecycle), `llamacpp`/ticker (`EvAlert` anomalies; health outcomes via
+core; the measured tier's probe and trust edges). Console rendering format is
+pinned in `modules/status.md` §3. t/s figures are
 approximations (SSE-event-rate window for live requests; prefers llama.cpp's
 `timings.predicted_per_second` when the response carries it).
+
+**The tuner's own actions are facts (M7.1, decision #40).** The four `EvTune*`
+records and `start.tune` exist at exactly one tier: `--tune=measured` emits them,
+every lower tier emits neither, and an unstamped `start` serializes
+byte-identically to its pre-audit form — the existence rule that keeps the lower
+tiers frozen (§7.1). They are low-cadence by construction (`probe` at
+`--probe-interval`, floor 5 s; `trust` and `fit` are edge triggers the app ticker
+drains; `migrate` only when §7.1's veto actually moves a session), so they ride
+the bus ungated by `--log-level` like every other event here: the JSONL stream IS
+the durable audit record, and a trail that omits the tuner's own decisions, its
+discards and its moves is a brochure. `start.tune` is the decision's own
+explanation, stamped by the selection loop as a read-only byproduct (never an
+input to it): `via` names the knowledge that priced the winner (`hot` bin,
+`belief` posterior, `prior` formula), `price` is the winner's score — predicted
+tok/s — `runner` + `ratio` the box it beat and by how much, and `alt_hint` /
+`alt_rr` what the naive baselines' box would have been worth **under the same
+score**: the static hint argmax `speed/(active+1)` (the operator's words priced at
+the load they cannot see) and the round-robin continuation. `div_hint`/`div_rr`
+appear when a baseline would have chosen a different box. A baseline with no
+priced candidate is simply absent, and the whole `tune` object is absent on a path
+that made no choice (a bound-keep admit). These per-decision numbers are the
+audit's cheap half; the ledger half (`perf.tuning`, §5.6) counts them and quotes
+what the alternatives would have cost the same traffic — quoted, not billed.
 
 The `EvAlert` **code list is a shared enum across llmp variants**. This set
 produces the five codes above; the poll (v2) variant additionally produces
@@ -799,8 +829,32 @@ never baked into the estimate. The concurrency-curve fit is a layer over the bin
 `set_measured_class(name, class, pool_level)` — explicit `class=` also centers the
 level prior, a /props fingerprint match pools shape only. Snapshot serializes an
 additive per-backend `measured` object (`level_tps`, `sigma_log`, `n_eff`,
-`trusted`, `curve{alpha1,alpha2,fitted}`) — `ver` stays 1 and both directions
+`trusted`, `band_lo_tps`, `band_hi_tps`, `confidence`,
+`curve{alpha1,alpha2,fitted}`) — `ver` stays 1 and both directions
 ignore the key when absent.
+
+**The tuning audit (M7.1, decision #40).** The measured tier keeps a ledger of
+its own performance, in the same snapshot under the same leaf lock, and it exists
+only at `--tune=measured` (`cfg_.measured` gates every key below, exactly like
+`measured` itself). The keys it adds:
+
+| key | meaning |
+|---|---|
+| `perf.backends[].tps_by_k[].avg_out` | mean completion length (tokens) of the samples in that bin — the evidence's SHAPE, so "this box's k=1 number came from 3-token answers" is readable rather than assumed. Emitted only where that bin has samples. |
+| `perf.backends[].measured.{band_lo_tps,band_hi_tps,confidence}` | the posterior in operator words instead of filter words: `exp(μ±σ)` projected to `now`, and `reliable`/`learning` for the SAME gate placement consults (§7.1 trust), so the panel and the router can never disagree about trust. |
+| `perf.backends[].audit` | the EVIDENCE ledger, present whenever there is any — including for a backend with no belief, whose whole story is "traffic too short to measure". `samples{client,probe,scoreboard}` counts the three witness channels that moved the belief; `rejected{noise_gate,unattributed,counter_resets}` counts the evidence that was thrown away and why (a refusal is a different fact from silence); `lengths_used` / `lengths_rejected` are six output-length buckets — `<20, <64, <256, <1024, <4096, ≥4096` tokens, powers-with-halves around the noise gate (`--tune-min-samples`, default 20) — because request length is not a pricing input (the curve prices CONCURRENCY; decode tok/s barely moves with length) but it IS evidence quality: how much noise a sample carried and whether the gate admitted it. So the operator sees WHAT the traffic is before reading what it proved. |
+| `perf.tuning` | the fleet ledger: `placements{total,hot,belief,prior}` (how the tuner priced its winners), `migrations`, `disagreement{hint,roundrobin}` (how often a naive baseline would have chosen another box — model-free, and the honest half of the comparison), `trust{trusted,believed}` (standing over the backends that have beliefs at all; a box with no belief is UNSEEN, not "learning"), `calibration{n,bias_pct,consistency}` and `quote`. |
+| `perf.tuning.calibration` | measurement of the measurer, free: each fusion records its INNOVATION (ν = observation − prediction) and the variance the belief predicted for that error BEFORE the update consumes it. `bias_pct` = `(e^mean ν − 1)·100`, the systematic direction the beliefs miss; `consistency` = mean ν² ÷ mean predicted variance, ≈1.0 when the σ a box reports is the σ reality delivers, >1 when it is too sure of itself. Pooled over backends, from fusions that already happened — no extra probes. |
+| `perf.tuning.quote` | "what the same traffic would have cost the naive policies": each stamped placement parks its winner's price and both baselines' prices; each `done` turns its real token count into predicted milliseconds for each world (`tokens ÷ price`), and the ledger publishes `tokens` plus `tok_s.tuned` / `.hint{tok_s,tokens}` / `.roundrobin{tok_s,tokens}`. Each alternative quotes over the requests it could price, so its own token count is printed beside its rate. **Quoted, not billed** — the `usd_priced` doctrine (§5.3): the alternative worlds are priced by the same scores that decided, so the quote inherits the tuner's own beliefs and says so. What costs nothing and carries no circularity is `disagreement` and `calibration` above; the quote is the indicative figure, not the invoice. |
+
+The quote's price stash is a bounded FIFO (512 sessions, oldest dropped): a
+placement whose request never completes, or completes after the stash moved on,
+is simply unmatched and contributes no arithmetic — a quote that skipped a
+request it could not price is honest, one that guessed would not be. Like the
+per-bin evidence counts, the audit and tuning ledgers are process-lifetime:
+snapshot_json writes them into `--state-file` documents (additive, `ver:1`,
+ignored on load in both directions), but the durable record is the JSONL stream
+(§5.4), which is exactly why the events carry the same facts.
 
 ## 6. Prefix Affinity — matching llama.cpp semantics
 
@@ -1118,6 +1172,31 @@ follows service, never the other way round. Speculative prefill — replaying a 
 session's context on the prospective target BEFORE the move — is REFUSED: it would
 require llmp to retain or resend client prompt content, and the privacy invariant
 (§2, §6.4) is not for sale for one turn of TTFT.
+
+**Audit — the tier has to explain itself.** A tier that routes on beliefs the
+operator cannot see needs a written record of what it believed and what it did,
+so `measured` is also the one tier that narrates itself: the per-decision stamps
+and the four `EvTune*` records of §5.4, plus the evidence and fleet ledgers of
+§5.6. Three rules hold it together:
+
+- **Selection stays pure.** The baselines are computed in `best_locked` as
+  read-only byproducts AFTER the same candidate filter and BEFORE the same
+  tie-break chain, never as inputs to it: `price_source` re-walks `tps_for`'s
+  branch chain to name `hot|belief|prior` instead of letting `score()` write
+  state (core.md §2 purity), and the audit's round-robin cursor advances only on
+  a stamped decision, so it is a witness to the rotation and never a participant.
+  A tier that could change a decision to explain it would explain nothing.
+- **The freeze is the existence rule.** Only a decision made among candidates
+  stamps: a bound-keep admit (affinity held, no veto) leaves the record unstamped,
+  and `via == ""` serializes to no `tune` object at all. Below `measured`,
+  `stamp == nullptr`, nothing emits, nothing counts, and every new key is absent —
+  so the pinned goldens of the lower tiers are unaffected by the audit's existence.
+- **Compare against the naive, not against a rival of your own making.** The
+  baselines are the static hint argmax and a round-robin continuation — policies
+  an operator could have written in a line. The quote they make is labeled as a
+  quote (§5.6), and the two figures that need no belief to be true are published
+  beside it: how often the tuner disagreed with the naive policies, and how well
+  its own σ matched the error reality delivered.
 
 ### 7.2 Queuing (ticket kernel — shared by both llmp variants)
 
