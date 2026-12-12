@@ -12,21 +12,26 @@
 //      the scoreboard path (--ui-backend-metrics against a mock counting
 //      its own loads, held requests keeping k̄ ≥ 1) still reopens trust
 //      and flips placement. Cache tier: the same holds teach nothing.
-//   C  idle probes re-open trust: a box no traffic ever picks (hint far
-//      under its truth) becomes trusted through synthetic solo decodes
-//      ALONE, and the /stats `probing` ledger counts them. Cache tier: the
-//      probe flags are inert — no ledger, no flip.
+//   C  idle probes re-open trust: a box traffic never keeps becomes
+//      trusted through synthetic solo decodes alone, and the /stats
+//      `probing` ledger records them. Cache tier: the probe flags are
+//      inert — no ledger, no flip.
 //   D  the migration seam honors --migrate-margin: a session bound to the
-//      box that LOOKED fast (hint 100, truth 40) relocates to the box that
-//      MEASURED fast once the margin sustains past --migrate-dwell; with
-//      --migrate-margin 1.0 (feature disabled) the binding never moves.
+//      box that LOOKED fast relocates to the box that MEASURED fast once
+//      the margin sustains past --migrate-dwell; with --migrate-margin 1
+//      (feature disabled) the binding never moves.
 //
-// Choreography invariants (test_tune_load doctrine): unique prompts defeat
-// affinity except where a session is deliberately pinned; non-stream mock
-// completions are instant, so every sample lands in the k-bin the gauge
-// honestly shows; streams are the only long occupants. chat() waits for the
-// Router gauge to return to its pre-chat value before answering (lease
-// release trails the last response byte). Mock/llmp ports kernel-assigned.
+// Choreography doctrine (test_tune_load): unique prompts defeat affinity
+// except where a session is deliberately pinned. Occupancy of the other
+// box is NEVER a paced stream — a loaded runner ends the stream mid-phase
+// and the spill/park placement silently flips (both CI shapes we shipped
+// through). The occupant is a request PARKED at a --hold mock: admission
+// stays capped for as long as the phase needs, and the test releases it
+// only when it is done being a wall. Non-stream mock completions are
+// instant, so every sample lands in the k-bin the gauge honestly shows,
+// and chat() waits for the Router gauge to settle (lease release trails
+// the last byte) before answering. Ports kernel-assigned; nothing here
+// goes near the live proxy.
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -93,7 +98,9 @@ int total_active(uint16_t port) {
 }
 
 // One non-stream request to completion; returns the X-LLMP-Backend decision.
-// Waits for the gauge to return to its pre-chat value (test_tune_load).
+// "<= base", not "==": a parked window on another box can finish during the
+// chat, and the honest gauge then sits BELOW the captured base — waiting for
+// the exact number would chase a moment that is gone.
 std::string chat(uint16_t port, const std::string& prompt) {
   RawConn c;
   REQUIRE_MSG(c.connect(port), "client connect failed");
@@ -102,30 +109,31 @@ std::string chat(uint16_t port, const std::string& prompt) {
   REQUIRE_MSG(c.await_complete(latency(30000)), "chat did not complete");
   REQUIRE_MSG(c.status() == 200, "chat not 200");
   const std::string backend = c.header("X-LLMP-Backend");
-  // "<= base", not "==": a stream parked on another box can finish during
-  // the chat, and the honest gauge then sits BELOW the captured base —
-  // waiting for the exact number would chase a moment that is gone.
   REQUIRE_MSG(wait_until([&] { return total_active(port) <= base; },
                           latency(10000)),
               "gauge never returned to pre-chat value");
   return backend;
 }
 
-// TEST B fleet holds EVERY alpha request parked at the mock (--hold), so a
-// plain chat there would never complete: this variant releases the park
-// every slice until the response lands. (The parked scoreboard cycles and
-// the probe both need it.)
-std::string chat_releasing(uint16_t port, uint16_t ctrl, const std::string& prompt) {
+// A fleet with --hold mocks parks EVERY request that reaches EITHER box,
+// so a plain chat would never complete: this variant releases both control
+// ports every slice until the response lands. (Warm chats through a held
+// box, scoreboard cycles and the post-flip probes all ride it; releasing a
+// mock that holds nothing is a no-op.)
+std::string chat_releasing(uint16_t port, uint16_t ctrl_a, uint16_t ctrl_b,
+                           const std::string& prompt) {
   RawConn c;
   REQUIRE_MSG(c.connect(port), "client connect failed");
   const int base = total_active(port);
   REQUIRE(c.post("/v1/chat/completions", mtest::chat_body(prompt, false)));
   const auto deadline = std::chrono::steady_clock::now() + latency(30000);
   while (!c.await_complete(std::chrono::milliseconds(200))) {
-    RawConn r;
-    if (r.connect(ctrl)) {
-      REQUIRE(r.get("/control/release?n=all"));
-      r.await_complete(latency(2000));
+    for (const uint16_t ctrl : {ctrl_a, ctrl_b}) {
+      RawConn r;
+      if (r.connect(ctrl)) {
+        REQUIRE(r.get("/control/release?n=all"));
+        r.await_complete(latency(2000));
+      }
     }
     if (std::chrono::steady_clock::now() > deadline)
       REQUIRE_MSG(false, "releasing chat never completed: " + prompt);
@@ -144,13 +152,23 @@ std::string chat_releasing(uint16_t port, uint16_t ctrl, const std::string& prom
   return backend;
 }
 
-// Park a non-stream request at the held mock; the caller keeps the open
-// conn (its lease is what keeps llmp's active gauge — the k̄ witness — up).
+// Park a non-stream request (send only — the open conn is what keeps
+// llmp's active gauge, and thus the k̄ witness, up).
 std::unique_ptr<RawConn> hold(uint16_t port, const std::string& prompt) {
   auto c = std::make_unique<RawConn>();
   REQUIRE_MSG(c->connect(port), "hold connect failed");
   REQUIRE(c->post("/v1/chat/completions", mtest::chat_body(prompt, false)));
   return c;
+}
+
+// Park a request on a --hold box and prove the Router admitted it — this
+// is the WALL of the phase: the slot stays capped until release_all, no
+// wall-clock deadline anywhere.
+void park_window(uint16_t p, uint16_t /*ctrl*/, std::unique_ptr<RawConn>& w,
+                 const std::string& prompt) {
+  w = hold(p, prompt);
+  REQUIRE_MSG(wait_until([&] { return active_of(p, "beta") == 1; }, latency(5000)),
+              "the window park never went active on beta");
 }
 
 void release_one(uint16_t ctrl) {
@@ -214,7 +232,9 @@ struct Fleet {
         long ahint, long bhint, int aslots = 2, int bslots = 2)
       : alpha(make_mock(aextra)), beta(make_mock(bextra)) {
     REQUIRE_MSG(alpha.started() && beta.started(), "mockllama spawn failed");
-    args = {"--port", "0", "--cache-reserve", "0", "--backend",
+    args = {"--port", "0", "--cache-reserve", "0",
+            "--migrate-margin", "1",  // the seam is D's subject, not a here
+            "--backend",
             "alpha=http://127.0.0.1:" + num(alpha.port()) +
                 ",slots=" + num(aslots) + ",speed=" + num(ahint),
             "--backend",
@@ -235,59 +255,31 @@ struct Fleet {
   std::vector<std::string> args;
 };
 
-// TEST A: occupy beta's SINGLE admitted slot with a long stream so every
-// instant request MUST go alpha (admission skip — deterministic, no score
-// nudges). max_tokens rides the body (the mock honours it), so the warm
-// phase keeps its 24-token instant completions.
-std::string long_stream_body(const std::string& prompt, int max_tokens) {
-  return std::string("{\"model\":\"mock-model\",\"messages\":[{\"role\":"
-                     "\"user\",\"content\":\"") +
-         prompt + "\"}],\"stream\":true,\"max_tokens\":" + num(max_tokens) + "}";
-}
-
-// Keep beta's SINGLE admitted slot occupied: a paced stream is only seconds
-// of wall time, and a loaded runner stretches the CHATS around it enough to
-// expire the window mid-loop (the exact CI failure: the "spill" chat found
-// beta idle and honestly went there). Re-arming the window on every
-// iteration makes the admission skip an invariant, not a deadline.
-using Windows = std::vector<std::unique_ptr<RawConn>>;
-void keep_window(uint16_t p, Windows& windows, const std::string& tag,
-                 int tokens) {
-  if (active_of(p, "beta") != 0) return;
-  auto w = std::make_unique<RawConn>();
-  REQUIRE(w->connect(p));
-  REQUIRE(w->post("/v1/chat/completions",
-                  long_stream_body("window " + tag + num((long long)windows.size()),
-                                   tokens)));
-  REQUIRE_MSG(wait_until([&] { return active_of(p, "beta") >= 1; },
-                          latency(5000)),
-              "the window stream never went active on beta");
-  windows.push_back(std::move(w));
-}
-
 }  // namespace
 
 // ---- A ----------------------------------------------------------------------
 
 TEST(trust_gate_flips_before_hot_gate) {
   // alpha TRUTH 100 (flat), hint 30. beta TRUTH 50, hint 31, and HOT:
-  // 22 instant 24-token completions cross the v0.4 hot gate (20). Then
-  // beta's SINGLE admitted slot is kept occupied and eight instant requests
-  // spill to alpha — admission-forced while the slot is held, and the slot
-  // IS held: windows re-arm. Eight k=1 samples sit BELOW the hot gate (20)
-  // but ABOVE trust (n_eff >= 5).
+  // 22 instant 24-token completions (released through beta's hold one by
+  // one) cross the v0.4 hot gate (20). Then one request PARKS at beta's
+  // SINGLE admitted slot — no deadline, no re-arm — and eight instant
+  // requests must spill to alpha. Eight k=1 samples sit BELOW the hot
+  // gate (20) but ABOVE trust (n_eff >= 5).
   // Probes OFF: without them alpha's only witness is the spill traffic,
   // and the warm phase stays honest to the higher hint (a t=0 probe would
   // trust alpha before beta is even hot).
   Fleet f{{"--speed", "100", "--tokens", "24"},
-          {"--speed", "50", "--tokens", "24"},
+          {"--speed", "50", "--tokens", "24", "--hold", "--control-port", "0"},
           30, 31, 2, 1};
   const std::unique_ptr<LmpProc> l =
       f.boot({"--tune", "measured", "--probe-interval", "inf"});
   const uint16_t p = l->port();
+  const uint16_t ctrlb = f.beta.control_port();
+  REQUIRE_MSG(ctrlb != 0, "beta control port never came up");
 
   for (int i = 1; i <= 22; ++i)
-    CHECK_EQ_MSG(chat(p, "warm beta" + num(i)), std::string("beta"),
+    CHECK_EQ_MSG(chat_releasing(p, 0, ctrlb, "warm beta" + num(i)), std::string("beta"),
                  "warm traffic fled the higher-hint box (turn " + num(i) + ")");
   REQUIRE_MSG(wait_until([&] { return bin_samples_max(p, "beta") >= 20; },
                           latency(10000)),
@@ -295,14 +287,11 @@ TEST(trust_gate_flips_before_hot_gate) {
   CHECK(measured_of(p, "alpha").is_null() ||
         !measured_of(p, "alpha").at("trusted").as_bool(false));
 
-  // Keep beta's only admitted slot occupied (300 tok @ 50/s ≈ 6 s per
-  // window, re-armed whenever the gauge says the slot fell empty).
-  Windows windows;
+  std::unique_ptr<RawConn> window;
+  park_window(p, ctrlb, window, "measured window");
   int spilled = 0;
-  for (int i = 1; i <= 8; ++i) {
-    keep_window(p, windows, "a", 300);
+  for (int i = 1; i <= 8; ++i)
     if (chat(p, "spill s" + num(i)) == "alpha") ++spilled;
-  }
   REQUIRE_MSG(spilled == 8, "beta was not admission-skipped (spills: " + num(spilled) + ")");
 
   REQUIRE_MSG(wait_until([&] { return is_trusted(p, "alpha"); }, latency(10000)),
@@ -311,18 +300,19 @@ TEST(trust_gate_flips_before_hot_gate) {
   const Value m = measured_of(p, "alpha");
   CHECK(m.at("n_eff").as_double(0) >= 5.0);
   // The posterior tracks the TRUTH (~100), not the hint (30). Not ±2: the
-  // N(ln30) prior still drags ~3.5% after 8 samples (Kalman math, §5.6) —
-  // the band that separates 100 from 30 is the claim.
+  // N(ln30) prior still drags a few percent after 8 samples (Kalman math,
+  // §5.6) — the band that separates 100 from 30 is the claim.
   CHECK(m.at("level_tps").as_double(0) > 70.0);
   CHECK(m.at("level_tps").as_double(0) < 130.0);
   CHECK(bin_samples_max(p, "alpha") < 20);  // bins still COLD by the v0.4 gate
 
-  for (auto& w : windows)
-    REQUIRE_MSG(w->await_complete(latency(60000)), "a window stream wedged");
+  release_all(ctrlb);
+  REQUIRE_MSG(window->await_complete(latency(30000)), "the window park never completed");
+  window.reset();
   REQUIRE_MSG(wait_until([&] { return total_active(p) == 0; }, latency(10000)),
-              "gauge never cleared after the window streams");
+              "gauge never cleared after the window release");
 
-  // THE CLAIM: beta HOT at 50, alpha trusted-but-cold at 100 -> measured
+  // THE CLAIM: beta HOT at 50, alpha trusted-but-cold at ~100 -> measured
   // belief outranks the hot bin.
   CHECK_EQ_MSG(chat(p, "measured probe"), std::string("alpha"),
                "the trusted-but-cold box never won placement — THE FEATURE");
@@ -333,34 +323,37 @@ TEST(trust_gate_flips_before_hot_gate) {
 
 TEST(cache_tier_same_scenario_stays_hot) {
   // IDENTICAL choreography at tune=cache: alpha accumulates the same spill
-  // samples but no belief exists — after the window clears, placement obeys
-  // hot-vs-hint (beta 50 beats alpha 30), and no `measured` key ever
+  // samples but no belief exists — after the window releases, placement
+  // obeys hot-vs-hint (beta 50 beats alpha 30), and no `measured` key ever
   // appears (the tier freeze).
   Fleet f{{"--speed", "100", "--tokens", "24"},
-          {"--speed", "50", "--tokens", "24"},
+          {"--speed", "50", "--tokens", "24", "--hold", "--control-port", "0"},
           30, 31, 2, 1};
   const std::unique_ptr<LmpProc> l =
       f.boot({"--tune", "cache", "--probe-interval", "inf"});
   const uint16_t p = l->port();
+  const uint16_t ctrlb = f.beta.control_port();
+  REQUIRE_MSG(ctrlb != 0, "beta control port never came up (cache)");
 
-  for (int i = 1; i <= 22; ++i) chat(p, "warm beta c" + num(i));
+  for (int i = 1; i <= 22; ++i) chat_releasing(p, 0, ctrlb, "warm beta c" + num(i));
   REQUIRE_MSG(wait_until([&] { return bin_samples_max(p, "beta") >= 20; },
                           latency(10000)),
               "beta bin never crossed the hot gate (cache tier)");
 
-  Windows windows;
-  for (int i = 1; i <= 8; ++i) {
-    keep_window(p, windows, "c", 300);
-    CHECK_EQ(chat(p, "spill c" + num(i)), std::string("alpha"));
-  }
-  for (auto& w : windows)
-    REQUIRE_MSG(w->await_complete(latency(60000)), "window stream wedged (cache tier)");
+  std::unique_ptr<RawConn> window;
+  park_window(p, ctrlb, window, "cache window");
+  for (int i = 1; i <= 8; ++i) CHECK_EQ(chat(p, "spill c" + num(i)), std::string("alpha"));
+  release_all(ctrlb);
+  REQUIRE_MSG(window->await_complete(latency(30000)), "window park wedged (cache tier)");
+  window.reset();
   REQUIRE_MSG(wait_until([&] { return total_active(p) == 0; }, latency(10000)),
               "gauge never cleared (cache tier)");
 
   CHECK(bin_samples_max(p, "alpha") < 20);  // no flip happened without hot bins
   CHECK(perf_of(p, "alpha").is_null() || !perf_of(p, "alpha").has("measured"));
-  CHECK_EQ_MSG(chat(p, "cache probe"), std::string("beta"),
+  // beta mock holds EVERYTHING it is given, and the cache tier's honest
+  // choice IS beta — so the probe through the held box releases as it goes.
+  CHECK_EQ_MSG(chat_releasing(p, 0, ctrlb, "cache probe"), std::string("beta"),
                "cache tier grew the measured opinion it must not have");
   CHECK_EQ(l->terminate(), 0);
   CHECK_EQ(f.alpha.terminate(), 0);
@@ -376,13 +369,11 @@ namespace {
 // Returns true once alpha's posterior reads trusted.
 bool o2_cycle(uint16_t p, uint16_t ctrl,
               std::vector<std::unique_ptr<RawConn>>& held, int& released,
-              int64_t& prev_out, int& cycle, Windows& windows) {
+              int64_t& prev_out, int& cycle) {
   ++cycle;
   release_one(ctrl);
   REQUIRE(held[static_cast<size_t>(released)]->await_complete(latency(10000)));
   ++released;
-  keep_window(p, windows, "o2", 240);  // beta stays capped: the next park
-                                       // must land on alpha, not on a gap
   held.push_back(hold(p, "o2 hold" + num(released + 100)));
   // A poll can legitimately MISS the increment (release just after a read) —
   // that no-ops the cycle; the counters keep accruing for the next one.
@@ -405,18 +396,17 @@ TEST(o2_reaches_below_the_noise_gate) {
   // O1 sample exists, tps_by_k stays empty forever. The scoreboard
   // (--metrics-count-load: the mock counts what it reports) is the ONLY
   // path to its rate. --load-curve reciprocal so llmp's unfitted 1/k
-  // inversion is honest at any k̄ (perf.md §3). PARKING is admission-forced:
-  // beta's single admitted slot is kept occupied by re-armed 240-token
-  // windows (~6 s at beta's 40 tps), so every park lands on alpha despite
-  // beta's higher hint — and the SAME hint gap is what makes the cache
-  // contrast pick beta at the end. Beta stays SLOW on purpose: its own
-  // window completions teach it ~40, and the flip must be 100-vs-40, not
-  // two boxes that both learned 100.
+  // inversion is honest at any k̄ (perf.md §3). PARKING is admission-forced
+  // and deadline-free: a request PARKED at the held beta mock caps its one
+  // admitted slot until the test lets it go, so every hold lands on alpha
+  // despite beta's higher hint — and the SAME hint gap (35 > 30) is what
+  // makes the cache contrast pick beta at the end. Beta stays SLOW (40):
+  // the flip must be 100-vs-slow, never two boxes that learned 100.
   // Probes off: alpha's only witness must be the scoreboard.
   Fleet f{{"--speed", "100", "--tokens", "8", "--slots", "4", "--hold",
            "--control-port", "0", "--metrics-shape", "strata",
            "--metrics-count-load", "--load-curve", "reciprocal"},
-          {"--speed", "40", "--tokens", "24"},
+          {"--speed", "40", "--tokens", "24", "--hold", "--control-port", "0"},
           30, 35, 4, 1};
   const std::unique_ptr<LmpProc> l = f.boot(
       {"--tune", "measured", "--ui-backend-metrics",
@@ -424,10 +414,11 @@ TEST(o2_reaches_below_the_noise_gate) {
        "--tick-interval", "0.2"});
   const uint16_t p = l->port();
   const uint16_t ctrl = f.alpha.control_port();
-  REQUIRE_MSG(ctrl != 0, "alpha control port never came up");
+  const uint16_t ctrlb = f.beta.control_port();
+  REQUIRE_MSG(ctrl != 0 && ctrlb != 0, "control ports never came up");
 
-  Windows windows;
-  keep_window(p, windows, "o2", 240);
+  std::unique_ptr<RawConn> window;
+  park_window(p, ctrlb, window, "o2 window");
 
   REQUIRE_MSG(wait_until([&] { return metrics_out(p, "alpha") >= 0; },
                           latency(15000)),
@@ -442,7 +433,7 @@ TEST(o2_reaches_below_the_noise_gate) {
   int released = 0, cycle = 0;
   bool trusted = false;
   while (!trusted && cycle < 12)
-    trusted = o2_cycle(p, ctrl, held, released, prev_out, cycle, windows);
+    trusted = o2_cycle(p, ctrl, held, released, prev_out, cycle);
 
   REQUIRE_MSG(trusted, "O2 never reopened trust after " + num(cycle) +
                            " cycles: " + llmp::json::dump(measured_of(p, "alpha")));
@@ -454,12 +445,13 @@ TEST(o2_reaches_below_the_noise_gate) {
 
   release_all(ctrl);
   for (auto& h : held) h->await_complete(latency(10000));
-  for (auto& w : windows)
-    REQUIRE_MSG(w->await_complete(latency(120000)), "a window stream wedged");
+  release_all(ctrlb);
+  REQUIRE_MSG(window->await_complete(latency(30000)), "the window park never completed");
+  window.reset();
   REQUIRE_MSG(wait_until([&] { return total_active(p) == 0; }, latency(10000)),
-              "gauge never cleared after the window");
+              "gauge never cleared after the releases");
 
-  CHECK_EQ_MSG(chat_releasing(p, ctrl, "o2 probe"), std::string("alpha"),
+  CHECK_EQ_MSG(chat_releasing(p, ctrl, ctrlb, "o2 probe"), std::string("alpha"),
                "the O2-fed box never won placement — THE FEATURE");
   CHECK_EQ(l->terminate(), 0);
   CHECK_EQ(f.alpha.terminate(), 0);
@@ -474,7 +466,7 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
   Fleet f{{"--speed", "100", "--tokens", "8", "--slots", "4", "--hold",
            "--control-port", "0", "--metrics-shape", "strata",
            "--metrics-count-load", "--load-curve", "reciprocal"},
-          {"--speed", "40", "--tokens", "24"},
+          {"--speed", "40", "--tokens", "24", "--hold", "--control-port", "0"},
           30, 35, 4, 1};
   const std::unique_ptr<LmpProc> l = f.boot(
       {"--tune", "cache", "--ui-backend-metrics",
@@ -482,10 +474,11 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
        "--tick-interval", "0.2"});
   const uint16_t p = l->port();
   const uint16_t ctrl = f.alpha.control_port();
-  REQUIRE_MSG(ctrl != 0, "alpha control port never came up");
+  const uint16_t ctrlb = f.beta.control_port();
+  REQUIRE_MSG(ctrl != 0 && ctrlb != 0, "control ports never came up (cache)");
 
-  Windows windows;
-  keep_window(p, windows, "o2c", 240);
+  std::unique_ptr<RawConn> window;
+  park_window(p, ctrlb, window, "o2 window c");
 
   std::vector<std::unique_ptr<RawConn>> held;
   for (int i = 1; i <= 3; ++i) held.push_back(hold(p, "hold c" + num(i)));
@@ -495,8 +488,7 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
   for (int i = 0; i < 4; ++i) {
     release_one(ctrl);
     REQUIRE(held[static_cast<size_t>(i)]->await_complete(latency(10000)));
-    keep_window(p, windows, "o2c", 240);  // beta stays capped...
-    held.push_back(hold(p, "hold c" + num(i + 40)));  // ...so the park tops up on alpha
+    held.push_back(hold(p, "hold c" + num(i + 40)));  // keep the park topped
     // The counters DID move — the data was there; only the tier reads it.
     wait_until([&] { return metrics_out(p, "alpha") >= 0; }, latency(9000));
     if (saw_metrics < 0) saw_metrics = metrics_out(p, "alpha");
@@ -504,14 +496,15 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
   CHECK(saw_metrics >= 0);
   release_all(ctrl);
   for (auto& h : held) h->await_complete(latency(10000));
-  for (auto& w : windows)
-    REQUIRE_MSG(w->await_complete(latency(120000)), "window stream wedged (cache)");
+  release_all(ctrlb);
+  REQUIRE_MSG(window->await_complete(latency(30000)), "window park wedged (cache)");
+  window.reset();
   REQUIRE_MSG(wait_until([&] { return total_active(p) == 0; }, latency(10000)),
               "gauge never cleared (cache contrast)");
 
   CHECK(perf_of(p, "alpha").is_null() || !perf_of(p, "alpha").has("measured"));
   CHECK(!row_of(p, "alpha").has("probing"));
-  CHECK_EQ_MSG(chat_releasing(p, ctrl, "cache o2 probe"), std::string("beta"),
+  CHECK_EQ_MSG(chat_releasing(p, ctrl, ctrlb, "cache o2 probe"), std::string("beta"),
                "cache tier believed the O2 data it must not read");
   CHECK_EQ(l->terminate(), 0);
   CHECK_EQ(f.alpha.terminate(), 0);
@@ -523,15 +516,14 @@ TEST(cache_tier_o2_scenario_teaches_nothing) {
 TEST(idle_probes_reopen_trust_on_a_box_no_one_picks) {
   // alpha's hint (30) sits far under its truth (100) and far under beta's
   // 60, so traffic never chooses it: probes are its only witness. (Hint 30
-  // rather than a insulting 5 because ONE probe sample rides a prior of
+  // rather than an insulting 5 because ONE probe sample rides a prior of
   // weight 2.08 — the level lands ~79, and the flip must clear beta. The
   // N(ln hint) prior is spec, decision #39, not a bug to dodge.)
-  // The FIRST idle tick asks
-  // (epoch = never attempted) and ONE clean k=1 probe sample already
-  // clears n_eff ≥ 5 — so no warm phase is choreographed here: it would
-  // race a belief that exists within the first tick. The claim is the
-  // ledger plus the flip: probes happened, the posterior trusts them,
-  // and the hint-5 box wins placement.
+  // The FIRST idle tick asks (epoch = never attempted) and ONE clean k=1
+  // probe sample already clears n_eff ≥ 5 — so no warm phase is
+  // choreographed here: it would race a belief that exists within the
+  // first tick. The claim is the ledger plus the flip: probes happened,
+  // the posterior trusts them, and the under-hinted box wins placement.
   Fleet f{{"--speed", "100", "--tokens", "24"},
           {"--speed", "60", "--tokens", "24"},
           30, 60};
@@ -558,7 +550,7 @@ TEST(idle_probes_reopen_trust_on_a_box_no_one_picks) {
   // 32-token probes clear the noise gate: they ride O1 into the bins.
   CHECK(bin_samples_max(p, "alpha") >= 1);
   const Value m = measured_of(p, "alpha");
-  CHECK(m.at("level_tps").as_double(0) > 70.0);   // ~100, not the hint 5
+  CHECK(m.at("level_tps").as_double(0) > 70.0);   // ~100, not the hint 30
   CHECK(m.at("level_tps").as_double(0) < 150.0);
 
   CHECK_EQ_MSG(chat(p, "probe flip"), std::string("alpha"),
@@ -600,7 +592,8 @@ namespace {
 // Bind P to beta (hint 100), teach the fleet with unique prompts (beta
 // goes hot at its truth 40; the leftovers land on alpha's hint-70 > beta's
 // hot 40 and make alpha trusted at its truth 100), then hammer P and report
-// whether/where the bound session moved.
+// whether/where the bound session moved. These two tests own the migration
+// seam, so THEY re-arm it (the Fleet default is off).
 bool drive_migration(uint16_t p, std::string& last_backend) {
   last_backend = chat(p, "session P bound");
   CHECK_EQ(last_backend, std::string("beta"));
