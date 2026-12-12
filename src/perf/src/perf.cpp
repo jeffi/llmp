@@ -13,6 +13,20 @@ namespace {
 
 double round2(double v) { return std::round(v * 100.0) / 100.0; }
 
+// M7.1 evidence-length buckets (decision #40): request size is not a pricing
+// input (the curve prices CONCURRENCY; decode tok/s barely moves with
+// length), it is EVIDENCE quality — how much noise a sample carries and
+// whether the noise gate admitted it. Buckets are powers-with-halves around
+// the gate (20): [<20, <64, <256, <1024, <4096, ≥4096].
+int len_bucket(int64_t tokens) {
+  if (tokens < 20) return 0;
+  if (tokens < 64) return 1;
+  if (tokens < 256) return 2;
+  if (tokens < 1024) return 3;
+  if (tokens < 4096) return 4;
+  return 5;
+}
+
 // alpha such that a stale value keeps weight 0.5 after `half_life_s`.
 double alpha_for(util::Duration since_last, double half_life_s) {
   if (half_life_s <= 0.0) return 1.0;
@@ -88,6 +102,10 @@ PerfModel::State& PerfModel::state_locked(const std::string& backend) {
   if (st.bp.tps_by_k.empty()) {  // first sight: size the bin vector
     st.bp.name = backend;
     st.bp.tps_by_k.assign(static_cast<size_t>(cfg_.max_bins) + 1, Ewma{});
+    // M7.1 (decision #40): the bins' evidence ledger rides the same vector
+    // shape; only the measured tier ever writes it (the freeze).
+    st.bp.len_sum.assign(static_cast<size_t>(cfg_.max_bins) + 1, 0.0);
+    st.bp.len_n.assign(static_cast<size_t>(cfg_.max_bins) + 1, 0);
   }
   return st;
 }
@@ -120,10 +138,24 @@ void PerfModel::ingest(const std::string& backend, const Sample& s,
       if (r > 0.0 && std::isfinite(r)) {
         const double z = std::log(s.tps) - std::log(r);
         const double var = kRBase + (k > 1 && !c.fitted ? kPriorVar : 0.0);
-        fuse_locked(st, z, var, now);
+        fuse_locked(st, z, var, now, s.probe ? 2 : 1);  // O1: asked or observed
       }
+      // The bin's evidence ledger (decision #40): this sample's length, in
+      // its bin and its bucket. Fused-or-not (a degenerate curve skips the
+      // fuse), the sample DID bin — the ledger follows the bin.
+      st.bp.len_sum[static_cast<size_t>(k)] += static_cast<double>(s.tokens);
+      st.bp.len_n[static_cast<size_t>(k)] += 1;
+      st.md.audit.len_used[len_bucket(s.tokens)] += 1;
     }
     st.bp.tps_by_k[static_cast<size_t>(k)].update(s.tps, now, cfg_);
+  } else if (cfg_.measured && s.tokens > 0 &&
+             s.tokens < cfg_.min_stream_tokens) {
+    // Below the noise gate: no bin, no fusion — but NOT invisible. A box
+    // whose whole workload is 8-token holds has an evidence problem, and
+    // "knows nothing because the traffic is too short to measure" is a
+    // different statement from "knows nothing" (decision #40).
+    st.md.audit.rej_noise += 1;
+    st.md.audit.len_rej[len_bucket(s.tokens)] += 1;
   }
   if (s.prompt_n > 0 && s.prompt_ms > 0.0) {
     // prompt_ms is parse-guarded finite+>0 — but ms/1000 can still UNDERFLOW
@@ -237,6 +269,9 @@ void PerfModel::observe_scoreboard(const std::string& backend,
     // First sight, or a counter DECREASE = backend restarted: the delta
     // against the old baseline is meaningless — re-baseline and move on,
     // NEVER emit a negative sample.
+    if (md.sb_seen) ++md.audit.rej_reset;  // an actual reset is a fact worth
+                                           // counting (decision #40); first
+                                           // sight is not a reset
     md.sb_seen = true;
     md.sb_out = output_tokens;
     md.sb_dec_ms = decode_ms;
@@ -254,7 +289,11 @@ void PerfModel::observe_scoreboard(const std::string& backend,
                                         : static_cast<double>(md.act_last);
   if (!(kbar >= 1.0)) {  // tokens moved with no attribution: DISCARD (the k
                          // is unobserved — same honesty doctrine as a probe
-                         // racing a request), but advance the baseline.
+                         // racing a request), but advance the baseline. The
+                         // discard is counted: unattributed traffic is the
+                         // O2 path's dominant failure and the operator can
+                         // see it pile up (decision #40).
+    ++md.audit.rej_kbar;
     md.sb_out = output_tokens;
     md.sb_dec_ms = decode_ms;
     md.kbar_num = md.kbar_den = 0.0;
@@ -271,7 +310,7 @@ void PerfModel::observe_scoreboard(const std::string& backend,
     // of aggregate noise (perf.md §3: R = ln(1.4)² / max(1, Δout/64)).
     const double var =
         kRBase / std::max(1.0, static_cast<double>(d_out) / 64.0);
-    fuse_locked(st, std::log(solo), var, now);
+    fuse_locked(st, std::log(solo), var, now, 3);  // O2: the vendor's scoreboard
   }
   md.sb_out = output_tokens;
   md.sb_dec_ms = decode_ms;
@@ -297,6 +336,111 @@ bool PerfModel::measured_rate(const std::string& backend, int k,
   tps = level * r;
   sigma_log = sig;
   return tps > 0.0 && std::isfinite(tps);
+}
+
+// ------------------------------------------------------- tuning audit (M7.1) --
+// (decision #40. Every entry point is tier-gated: below --tune=measured the
+// ledger stays empty and the snapshot's `tuning` key never appears, so the
+// lower tiers' documents are v0.5.0's byte-for-byte.)
+
+void PerfModel::note_tune_placement(const std::string& session,
+                                    const TunePlacement& p,
+                                    util::TimePoint now) {
+  (void)now;  // ledger counts, no time arithmetic (kept for the clock-injection law)
+  if (!cfg_.measured || p.via.empty()) return;
+  std::lock_guard<std::mutex> g(mtx_);
+  ++tuning_.placements;
+  if (p.via == "hot") ++tuning_.via_hot;
+  else if (p.via == "belief") ++tuning_.via_belief;
+  else if (p.via == "prior") ++tuning_.via_prior;
+  if (p.div_hint) ++tuning_.div_hint;
+  if (p.div_rr) ++tuning_.div_rr;
+  if (!(p.price > 0.0)) return;  // nothing to price the alternatives with
+  // The quote stash: this decision's prices, waiting for the tokens Done
+  // will bring. Session-keyed FIFO (the header's note): an unmatched death
+  // costs one request's arithmetic, never a wrong fleet number.
+  if (quotes_.find(session) == quotes_.end()) {
+    if (quotes_.size() >= kQuoteCap) {
+      quotes_.erase(quote_order_.front());
+      quote_order_.pop_front();
+    }
+    quote_order_.push_back(session);
+  }
+  QuoteE& q = quotes_[session];
+  q.backend = p.backend;
+  q.price = p.price;
+  q.alt_hint = p.alt_hint;
+  q.alt_rr = p.alt_rr;
+}
+
+void PerfModel::note_tune_done_quote(const std::string& session,
+                                     const std::string& backend,
+                                     uint64_t tokens) {
+  if (!cfg_.measured || tokens == 0) return;
+  std::lock_guard<std::mutex> g(mtx_);
+  auto it = quotes_.find(session);
+  if (it == quotes_.end()) return;  // unpriced/unmatched placement: no arithmetic
+  const QuoteE q = it->second;
+  quotes_.erase(it);
+  // Backend mismatch = the request died on this placement and a LATER start
+  // re-stashed under the same session after this read removed the entry… or
+  // a retry whose Done names the other box. Either way the tokens did not
+  // decode where the prices were struck: skip, never misattribute.
+  if (!q.backend.empty() && backend != q.backend) return;
+  const double tok = static_cast<double>(tokens);
+  tuning_.tok_all += tokens;
+  tuning_.ms_all += tok / q.price * 1000.0;  // ms the CHOSEN box predicted
+  if (q.alt_hint > 0.0) {
+    tuning_.tok_hint += tokens;
+    tuning_.ms_hint += tok / q.alt_hint * 1000.0;
+  }
+  if (q.alt_rr > 0.0) {
+    tuning_.tok_rr += tokens;
+    tuning_.ms_rr += tok / q.alt_rr * 1000.0;
+  }
+}
+
+void PerfModel::note_tune_migrated() {
+  if (!cfg_.measured) return;
+  std::lock_guard<std::mutex> g(mtx_);
+  ++tuning_.migrations;
+}
+
+std::vector<PerfModel::TuneNote> PerfModel::drain_tune_notes(
+    util::TimePoint now) {
+  std::vector<TuneNote> out;
+  if (!cfg_.measured) return out;
+  std::lock_guard<std::mutex> g(mtx_);
+  for (auto& [name, st] : states_) {
+    (void)name;
+    if (!st.md.has_mu) continue;  // nothing to cross, nothing to fit
+    // TRUST edge: the same projection the reads and the snapshot run, seen
+    // through the stored mirror so a transition fires ONCE (the ticker is
+    // the only drainer; /stats renders without consuming anything).
+    const double age = age_seconds(st.md.last_obs, now);
+    const double s2p = st.md.s2 + kProcessQ * age;
+    const double n_eff = s2p > 0.0 ? kPriorVar / s2p : 0.0;
+    const bool trusted =
+        age <= kTrustAgeS && n_eff >= (st.md.trusted_once ? kTrustLo : kTrustHi);
+    if (trusted != st.md.audit.trust_shown) {
+      st.md.audit.trust_shown = trusted;
+      out.push_back(TuneNote{"trust", st.bp.name, round2(n_eff), 0.0, trusted});
+    }
+    // FIT edge: a fit APPEARING (cold→shaped) or moving materially; a small
+    // slope wobble as the bins' EWMA drifts is not news and stays silent
+    // (otherwise the ticker would report every half-life).
+    const Curve c = curve_locked(st);
+    if (c.fitted != st.md.audit.fit_shown ||
+        (c.fitted && std::fabs(c.a1 - st.md.audit.fit_a1) +
+                         std::fabs(c.a2 - st.md.audit.fit_a2) > 0.25)) {
+      st.md.audit.fit_shown = c.fitted;
+      st.md.audit.fit_a1 = c.a1;
+      st.md.audit.fit_a2 = c.a2;
+      out.push_back(
+          TuneNote{"fit", st.bp.name, round2(c.a1), round2(c.a2), c.fitted});
+    }
+  }
+  return out;
 }
 
 PerfModel::Curve PerfModel::curve_locked(const State& self) const {
@@ -373,7 +517,7 @@ double PerfModel::ratio_at(const Curve& c, double k) {
 }
 
 void PerfModel::fuse_locked(State& st, double z, double r,
-                            util::TimePoint now) {
+                            util::TimePoint now, int src) {
   Measured& md = st.md;
   // Garbage never poisons the belief (the Ewma::update doctrine, one floor
   // down): reject the observation, count nothing.
@@ -407,6 +551,21 @@ void PerfModel::fuse_locked(State& st, double z, double r,
         std::chrono::duration<double>(now - md.last_obs).count();
     if (age > 0.0) md.s2 += kProcessQ * age;  // random walk: silence regrows
   }
+  // The INNOVATION, recorded before the update eats it (decision #40): ν =
+  // observation − prediction, against the variance the belief PREDICTED for
+  // that prediction error. A model that is honest about itself makes ν look
+  // like N(0, pred): the snapshot reports mean-ν (bias) and mean-ν² over
+  // mean-pred (consistency) so the operator reads "the beliefs are honest /
+  // too sure of themselves" without owning a Kalman filter. The first
+  // fusion's prediction IS the prior — counted, because trusting a hint is
+  // exactly the prediction this audit is about.
+  const double nu = z - md.mu;
+  if (std::isfinite(nu)) {
+    md.audit.cal_n += 1;
+    md.audit.cal_nu += nu;
+    md.audit.cal_nu2 += nu * nu;
+    md.audit.cal_pred += md.s2 + r;
+  }
   const double gain = md.s2 / (md.s2 + r);
   md.mu += gain * (z - md.mu);
   md.s2 *= (1.0 - gain);
@@ -414,6 +573,10 @@ void PerfModel::fuse_locked(State& st, double z, double r,
                                       // positive for every future sample
   md.last_obs = now;
   if (kPriorVar / md.s2 >= kTrustHi) md.trusted_once = true;  // latch on writes
+  // Provenance: a fusion that HAPPENED, by the channel that fed it.
+  if (src == 1) md.audit.src_client += 1;
+  else if (src == 2) md.audit.src_probe += 1;
+  else if (src == 3) md.audit.src_scoreboard += 1;
 }
 
 bool PerfModel::trust_locked(const Measured& md, util::TimePoint now,
@@ -495,6 +658,11 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
       b["samples"] = json::Value(static_cast<int64_t>(e.samples));
       b["tps"] = json::Value(round2(e.slow));
       b["hot"] = json::Value(e.samples >= cfg_.min_samples);
+      if (cfg_.measured && !bp.len_n.empty() &&
+          bp.len_n[static_cast<size_t>(k)] > 0)
+        b["avg_out"] = json::Value(  // the evidence's shape (decision #40):
+            round2(bp.len_sum[static_cast<size_t>(k)] /
+                   static_cast<double>(bp.len_n[static_cast<size_t>(k)])));
       bins.push_back(std::move(b));
     }
     o["tps_by_k"] = array_of(bins);
@@ -507,12 +675,22 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
       const double age = age_seconds(md.last_obs, now);
       const double s2p = md.s2 + kProcessQ * age;
       const double n_eff = s2p > 0.0 ? kPriorVar / s2p : 0.0;
+      const bool trusted_now = age <= kTrustAgeS &&
+                               n_eff >= (md.trusted_once ? kTrustLo : kTrustHi);
       json::Value m = json::Value::object();
       m["level_tps"] = json::Value(round2(std::exp(md.mu)));
       m["sigma_log"] = json::Value(round2(std::sqrt(s2p)));
       m["n_eff"] = json::Value(round2(n_eff));
-      m["trusted"] = json::Value(age <= kTrustAgeS &&
-                                 n_eff >= (md.trusted_once ? kTrustLo : kTrustHi));
+      m["trusted"] = json::Value(trusted_now);
+      // M7.1 (decision #40): the belief in operator terms, not filter terms.
+      // The band is what exp(μ±σ) MEANS — "this box most likely decodes
+      // between L and H tok/s" — and the word ranks the belief's standing:
+      // "reliable" = the trust gate placement itself uses is open right now;
+      // "learning" = it exists but placement still leans on the hint.
+      m["band_lo_tps"] = json::Value(round2(std::exp(md.mu - std::sqrt(s2p))));
+      m["band_hi_tps"] = json::Value(round2(std::exp(md.mu + std::sqrt(s2p))));
+      m["confidence"] = json::Value(trusted_now ? std::string("reliable")
+                                                : std::string("learning"));
       const Curve c = curve_locked(*st);
       json::Value cu = json::Value::object();
       cu["alpha1"] = json::Value(round2(c.a1));
@@ -520,6 +698,37 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
       cu["fitted"] = json::Value(c.fitted);
       m["curve"] = std::move(cu);
       o["measured"] = std::move(m);
+    }
+    // M7.1 evidence ledger (decision #40): emitted whenever there is any —
+    // including for a backend with NO belief, whose whole story so far is
+    // "traffic too short to measure" (the rejected counts ARE the data
+    // story). Sources name the three witness channels; rejections name why
+    // evidence was not; the length histograms show what the traffic is.
+    if (cfg_.measured) {
+      const typename Measured::Audit& a = st->md.audit;
+      const uint64_t a_total = a.src_client + a.src_probe + a.src_scoreboard +
+                               a.rej_noise + a.rej_kbar + a.rej_reset;
+      if (a_total > 0) {
+        json::Value au = json::Value::object();
+        json::Value src = json::Value::object();
+        src["client"] = json::Value(static_cast<int64_t>(a.src_client));
+        src["probe"] = json::Value(static_cast<int64_t>(a.src_probe));
+        src["scoreboard"] = json::Value(static_cast<int64_t>(a.src_scoreboard));
+        au["samples"] = std::move(src);
+        json::Value rej = json::Value::object();
+        rej["noise_gate"] = json::Value(static_cast<int64_t>(a.rej_noise));
+        rej["unattributed"] = json::Value(static_cast<int64_t>(a.rej_kbar));
+        rej["counter_resets"] = json::Value(static_cast<int64_t>(a.rej_reset));
+        au["rejected"] = std::move(rej);
+        std::vector<json::Value> lu, lr;
+        for (int i = 0; i < 6; ++i) {
+          lu.push_back(json::Value(static_cast<int64_t>(a.len_used[i])));
+          lr.push_back(json::Value(static_cast<int64_t>(a.len_rej[i])));
+        }
+        au["lengths_used"] = array_of(lu);
+        au["lengths_rejected"] = array_of(lr);
+        o["audit"] = std::move(au);
+      }
     }
     backends[bp.name] = std::move(o);
   }
@@ -532,6 +741,91 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
     json::Value gen = ewma_json(gen_tokens_, "tokens", cfg_.min_samples);
     gen["age_s"] = json::Value(round2(age_seconds(gen_tokens_.last, now)));
     root["gen_tokens"] = std::move(gen);
+  }
+  // M7.1 fleet tuning ledger (decision #40): present ONLY at
+  // --tune=measured — the same existence rule as every other audit fact.
+  if (cfg_.measured) {
+    json::Value t = json::Value::object();
+    json::Value pl = json::Value::object();
+    pl["total"] = json::Value(static_cast<int64_t>(tuning_.placements));
+    pl["hot"] = json::Value(static_cast<int64_t>(tuning_.via_hot));
+    pl["belief"] = json::Value(static_cast<int64_t>(tuning_.via_belief));
+    pl["prior"] = json::Value(static_cast<int64_t>(tuning_.via_prior));
+    t["placements"] = std::move(pl);
+    t["migrations"] = json::Value(static_cast<int64_t>(tuning_.migrations));
+    json::Value dg = json::Value::object();
+    dg["hint"] = json::Value(static_cast<int64_t>(tuning_.div_hint));
+    dg["roundrobin"] = json::Value(static_cast<int64_t>(tuning_.div_rr));
+    t["disagreement"] = std::move(dg);
+    // TRUST standing over the backends that have beliefs at all — a box with
+    // no belief is not "learning", it is unseen (probes and traffic are what
+    // move it into this denominator).
+    int64_t has_mu = 0, trusted = 0;
+    uint64_t cal_n = 0;
+    double cal_nu = 0.0, cal_nu2 = 0.0, cal_pred = 0.0;
+    for (const State* st : all) {
+      if (!st->md.has_mu) continue;
+      ++has_mu;
+      const double age = age_seconds(st->md.last_obs, now);
+      const double s2p = st->md.s2 + kProcessQ * age;
+      const double n_eff = s2p > 0.0 ? kPriorVar / s2p : 0.0;
+      if (age <= kTrustAgeS && n_eff >= (st->md.trusted_once ? kTrustLo : kTrustHi))
+        ++trusted;
+      cal_n += st->md.audit.cal_n;
+      cal_nu += st->md.audit.cal_nu;
+      cal_nu2 += st->md.audit.cal_nu2;
+      cal_pred += st->md.audit.cal_pred;
+    }
+    json::Value tr = json::Value::object();
+    tr["trusted"] = json::Value(trusted);
+    tr["believed"] = json::Value(has_mu);
+    t["trust"] = std::move(tr);
+    // CALIBRATION, pooled over backends: bias_pct is how much the beliefs
+    // systematically UNDER-predict the next observation ((e^meanν − 1), %);
+    // consistency ≈ 1.0 means the σ the beliefs report is the σ reality
+    // delivers (mean ν² over mean predicted variance). Both are computed
+    // from fusions that already happened — measurement of the measurer,
+    // free (decision #40).
+    if (cal_n > 0) {
+      const double n = static_cast<double>(cal_n);
+      json::Value cal = json::Value::object();
+      cal["n"] = json::Value(static_cast<int64_t>(cal_n));
+      cal["bias_pct"] = json::Value(round2((std::exp(cal_nu / n) - 1.0) * 100.0));
+      cal["consistency"] = cal_pred > 0.0
+                               ? json::Value(round2(cal_nu2 / cal_pred))
+                               : json::Value(0.0);
+      t["calibration"] = std::move(cal);
+    }
+    // The QUOTE — "what the same traffic would have cost the naive
+    // policies", priced by the very scores that decided, so it inherits
+    // their beliefs and says so (usd_priced doctrine, §5.3: quoted, not
+    // billed; the honest, model-free signals are disagreement +
+    // calibration above). Each alternative quotes over the requests it
+    // could price (its token count is published beside its rate).
+    if (tuning_.tok_all > 0 && tuning_.ms_all > 0.0) {
+      json::Value q = json::Value::object();
+      q["tokens"] = json::Value(static_cast<int64_t>(tuning_.tok_all));
+      json::Value rate = json::Value::object();
+      rate["tuned"] = json::Value(round2(static_cast<double>(tuning_.tok_all) /
+                                         (tuning_.ms_all / 1000.0)));
+      if (tuning_.tok_hint > 0 && tuning_.ms_hint > 0.0) {
+        json::Value h = json::Value::object();
+        h["tok_s"] = json::Value(round2(static_cast<double>(tuning_.tok_hint) /
+                                        (tuning_.ms_hint / 1000.0)));
+        h["tokens"] = json::Value(static_cast<int64_t>(tuning_.tok_hint));
+        rate["hint"] = std::move(h);
+      }
+      if (tuning_.tok_rr > 0 && tuning_.ms_rr > 0.0) {
+        json::Value r = json::Value::object();
+        r["tok_s"] = json::Value(round2(static_cast<double>(tuning_.tok_rr) /
+                                        (tuning_.ms_rr / 1000.0)));
+        r["tokens"] = json::Value(static_cast<int64_t>(tuning_.tok_rr));
+        rate["roundrobin"] = std::move(r);
+      }
+      q["tok_s"] = std::move(rate);
+      t["quote"] = std::move(q);
+    }
+    root["tuning"] = std::move(t);
   }
   json::Value cfg = json::Value::object();
   cfg["half_life_s"] = json::Value(cfg_.half_life_s);

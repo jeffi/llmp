@@ -37,6 +37,13 @@ class SelectionPolicy {
   }
   virtual double score(const Backend&, const RouteRequest&) const = 0;
       // §7.1 formula; returns -1.0 for "not a candidate"
+  // M7.1 placement audit (decision #40): WHERE score() took the candidate's
+  // rate at k_after — 0 = "this tier does not explain" (EVERY tier below
+  // measured, so their stamps stay empty and their records byte-frozen),
+  // 1 = hot bin, 2 = trusted posterior, 3 = cold prior. A pure read like
+  // score() (core.md §2): it re-derives from the same oracle reads, mutates
+  // nothing, and its answer can never feed back into placement.
+  virtual int price_source(const Backend&, int /*k_after*/) const { return 0; }
   // M7 (llmp-spec §7.1 migration note, decision #39): the bound-session veto
   // seam. The Router calls it in the bound direct-admit branch under L3 after
   // stamping queued_hint, and admits to the returned id (re-validating health
@@ -205,6 +212,11 @@ class MeasuredPolicy : public CachePolicy {
   MeasuredPolicy(const AffinityIndex&, const util::Options&,
                  const PlacementOracle*, MigrationConfig);
   double score(const Backend&, const RouteRequest&) const override;
+  // The audit stamp's `via` (decision #40): the same branch walk tps_for
+  // takes, answering where the winner's k-priced rate CAME FROM. It re-reads
+  // the oracle — L9 leaf reads, pure, never feeds placement; a score() that
+  // stamped from hidden state would be the purity violation this avoids.
+  int price_source(const Backend&, int k_after) const override;
   BackendId migration_target(const RouteRequest&, std::span<Backend* const>,
                              BackendId bound) override;
 

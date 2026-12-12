@@ -19,13 +19,18 @@
 namespace llmp::core {
 
 // ---- Lease (move-only RAII; Router is the only maker — private ctor) --------
-Lease::Lease(Router* router, BackendId id, std::string session)
-    : router_(router), id_(id), session_(std::move(session)), holds_(true) {}
+Lease::Lease(Router* router, BackendId id, std::string session, TuneStamp tune)
+    : router_(router),
+      id_(id),
+      session_(std::move(session)),
+      holds_(true),
+      tune_(std::move(tune)) {}
 Lease::Lease(Lease&& o)
     : router_(o.router_),
       id_(o.id_),
       session_(std::move(o.session_)),
-      holds_(o.holds_) {
+      holds_(o.holds_),
+      tune_(std::move(o.tune_)) {  // the audit stamp travels with the admit
   // NOTE(M3): the frozen header declares the moves without noexcept; kept
   // verbatim (a spec amendment would be needed to add it — variant<Lease,...>
   // stays valid, just with a throwing move path).
@@ -39,6 +44,7 @@ Lease& Lease::operator=(Lease&& o) {
     id_ = o.id_;
     session_ = std::move(o.session_);
     holds_ = o.holds_;
+    tune_ = std::move(o.tune_);
     o.router_ = nullptr;
     o.holds_ = false;
   }
@@ -83,6 +89,14 @@ Router::Router(BackendRegistry& reg, AffinityIndex& affinity, SelectionPolicy& p
   });
 }
 
+namespace {
+// A candidate blacklist check (§7.3): shared by best_locked's audit baselines
+// and every admission path in this TU.
+bool excludes(const std::vector<BackendId>& ex, BackendId id) {
+  return std::find(ex.begin(), ex.end(), id) != ex.end();
+}
+}  // namespace
+
 bool Router::any_healthy_locked() const {
   for (Backend* b : reg_.all())
     if (b->healthy()) return true;
@@ -98,9 +112,41 @@ bool Router::all_down_locked() const {
   return any;  // Unknown does not count as down (§7.4: down means Unhealthy)
 }
 
-BackendId Router::best_locked(const RouteRequest& req, BackendId forbid) {
+BackendId Router::best_locked(const RouteRequest& req, BackendId forbid,
+                              TuneStamp* stamp) {
   Backend* sel = nullptr;
   double best = -1.0;
+  // M7.1 audit byproducts (decision #40). Selection never consults them:
+  // the tie-break chain below runs untouched, and `stamp == nullptr` (every
+  // tier below measured, and every non-decision path) skips all of it, so
+  // lower tiers execute exactly v0.5.0's loop.
+  Backend* second = nullptr;
+  double second_s = -1.0;
+  Backend* hint_pick = nullptr;  // the static-HINT argmax's box
+  Backend* rr_pick = nullptr;    // the round-robin continuation's box
+  if (stamp) {
+    *stamp = TuneStamp{};
+    // The static-HINT baseline: the all-cold §7.1 formula speed/(active+1)
+    // — the operator's WORDS priced at the load they cannot see. A naive
+    // baseline on purpose: the audit asks "did the measurements change
+    // anything the hints already knew", not "did we beat the cache tier".
+    double hint_best = -1.0;
+    // The round-robin baseline: the rotation continued from the last stamped
+    // decision — the policy that knows nothing except order.
+    auto all = reg_.all();
+    size_t start = 0;
+    for (size_t i = 0; i < all.size(); ++i)
+      if (all[i]->id == audit_rr_cursor_) { start = i + 1; break; }
+    for (size_t i = 0; i < all.size(); ++i) {
+      Backend* b = all[(start + i) % all.size()];
+      if (b->id == forbid || !b->healthy() || b->active >= b->cfg.slots ||
+          excludes(req.exclude, b->id))
+        continue;
+      const double h = b->cfg.speed / static_cast<double>(b->active + 1);
+      if (!hint_pick || h > hint_best) { hint_pick = b; hint_best = h; }
+      if (!rr_pick) rr_pick = b;  // first from the cursor IS the rr pick
+    }
+  }
   for (Backend* b : reg_.all()) {
     if (b->id == forbid) continue;
     // M6d load tier: per-backend queue depth projection (bound FIFO only —
@@ -116,8 +162,43 @@ BackendId Router::best_locked(const RouteRequest& req, BackendId forbid) {
     else if (b->last_used != sel->last_used) take = b->last_used < sel->last_used;
     else take = b->cfg.name < sel->cfg.name;                                // §7.1
     if (take) {
+      if (stamp && sel && (!second || best > second_s)) { second = sel; second_s = best; }
       sel = b;
       best = s;
+    } else if (stamp && (!second || s > second_s)) {
+      second = b;
+      second_s = s;
+    }
+  }
+  if (stamp && sel) {
+    stamp->via = policy_.price_source(*sel, sel->active + 1);
+    if (stamp->via > 0) {  // a tier that explains itself stamps; one that
+                           // does not leaves the zero stamp ⇒ no event fields
+      stamp->price = best;
+      if (second && second != sel) {
+        stamp->runner = second->id;
+        stamp->runner_name = second->cfg.name;
+        if (second_s > 0.0) stamp->ratio = best / second_s;
+      }
+      // The alternative worlds: what the naive policy's box would have been
+      // WORTH, priced by the SAME scoring that priced the winner — the only
+      // honest common unit (quote doctrine, llmp-spec §5.3). A baseline with
+      // no candidate (all filtered) stays 0/div=false: nothing to compare.
+      if (hint_pick) {
+        const double hs = policy_.score(*hint_pick, req);
+        if (hs > 0.0) {
+          stamp->alt_hint = hs;
+          stamp->div_hint = hint_pick->id != sel->id;
+        }
+      }
+      if (rr_pick) {
+        const double rs = policy_.score(*rr_pick, req);
+        if (rs > 0.0) {
+          stamp->alt_rr = rs;
+          stamp->div_rr = rr_pick->id != sel->id;
+        }
+      }
+      audit_rr_cursor_ = sel->id;  // the rotation continues from reality
     }
   }
   return sel ? sel->id : 0;
@@ -162,12 +243,6 @@ int Router::queued_for_locked(BackendId backend) const {
   }
   return n;
 }
-
-namespace {
-bool excludes(const std::vector<BackendId>& ex, BackendId id) {
-  return std::find(ex.begin(), ex.end(), id) != ex.end();
-}
-}  // namespace
 
 // One admission pass (§7.2 "Admission pass"): runs under L3, collects into
 // `out`, never fires callbacks. Called by every wake source.
@@ -252,7 +327,9 @@ void Router::run_pass(util::TimePoint now, std::vector<Resolution>& out) {
     if (!h) break;
     RouteRequest synth{SessionKey{h->session}, nullptr, {}, now, h->exclude,
                        {}};  // affinity {} : queued tickets re-decide cold
-    const BackendId best = best_locked(synth, 0);
+    TuneStamp gst;  // a re-decide IS a decision (M7.1 audit): it stamps too
+    const bool audit = opts_.tune == util::TuneLevel::Measured;
+    const BackendId best = best_locked(synth, 0, audit ? &gst : nullptr);
     if (!best) break;
     h->resolved = true;
     const std::string session = h->session;
@@ -262,7 +339,8 @@ void Router::run_pass(util::TimePoint now, std::vector<Resolution>& out) {
     if (sink_) sink_->emit(status::EvQueue{std::string{}, queued_total_locked()});
     out.push_back({std::move(done),
                    std::variant<Lease, Reject>{std::in_place_type<Lease>,
-                                               Lease{this, slot, session}}});
+                                               Lease{this, slot, session,
+                                                     std::move(gst)}}});
   }
 }
 
@@ -370,6 +448,7 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
         // exactly as best_locked does (same L3, same safety argument —
         // the projection has no other reader).
         BackendId target = tb->id;
+        TuneStamp mst;  // set only when the VETO moves the session
         if (opts_.migrate_margin > 1.0) {
           for (Backend* b : reg_.all()) b->queued_hint = queued_for_locked(b->id);
           const BackendId mig =
@@ -377,14 +456,33 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
           if (mig != tb->id) {
             const Backend* m = reg_.by_id(mig);
             if (m != nullptr && m->healthy() && m->active < m->cfg.slots &&
-                !excludes(req.exclude, mig))
+                !excludes(req.exclude, mig)) {
               target = mig;  // re-validated: a veto never bypasses §7.1's
-          }                  // filters, it re-runs them on the pick
+              // A MIGRATION IS A DECISION (M7.1 audit, decision #40): the
+              // fact goes on the bus, the stamp goes on the Lease. The
+              // ratio is the same arithmetic the veto compared — score is
+              // pure (core.md §2), so re-scoring here, at the same L3 with
+              // the same request, re-derives the numbers that fired it.
+              const double s_mig = policy_.score(*m, scored);
+              const double s_bound = policy_.score(*tb, scored);
+              mst.via = policy_.price_source(*m, m->active + 1);
+              if (mst.via > 0 && s_mig > 0.0 && s_bound > 0.0) {
+                mst.price = s_mig;
+                mst.ratio = s_mig / s_bound;
+                mst.runner = tb->id;
+                mst.runner_name = tb->cfg.name;
+              }
+              if (sink_)
+                sink_->emit(status::EvTuneMigrate{
+                    std::string(req.session.id), tb->cfg.name, m->cfg.name,
+                    mst.ratio});
+            }
+          }
         }
         result = std::variant<Lease, TicketId, Reject>{
             std::in_place_type<Lease>,
             Lease{this, admit_locked(reg_.by_id(target), req.session.id, req.now),
-                  std::string(req.session.id)}};
+                  std::string(req.session.id), std::move(mst)}};
       } else switch (opts_.bound_full_policy) {
         case util::BoundFullPolicy::Reject:
           result = Reject::BoundFull;  // 3rd + final legal at-enqueue Reject
@@ -394,12 +492,15 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
           // the binary penalty (arithmetic_covers) — this request was
           // evicted by capacity, it is not contesting anyone's reservation.
           scored.bound_overflow = true;
-          const BackendId best = best_locked(scored, tb->id);  // §7.1 minus
+          TuneStamp sst;
+          const bool audit = opts_.tune == util::TuneLevel::Measured;
+          const BackendId best = best_locked(scored, tb->id, audit ? &sst : nullptr);  // §7.1 minus
           if (best)  // the bound backend…
             result = std::variant<Lease, TicketId, Reject>{
                 std::in_place_type<Lease>,
                 Lease{this, admit_locked(reg_.by_id(best), req.session.id,
-                                         req.now), std::string(req.session.id)}};
+                                         req.now), std::string(req.session.id),
+                      std::move(sst)}};
           else  // …no candidate → GLOBAL FIFO, never Reject (§7.2/core.md §2).
             result = enqueue_locked(false, 0, req, timeout, std::move(done));
           break;
@@ -411,11 +512,14 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
           break;
       }
     } else {
-      const BackendId best = best_locked(scored, 0);
+      TuneStamp fst;
+      const bool audit = opts_.tune == util::TuneLevel::Measured;
+      const BackendId best = best_locked(scored, 0, audit ? &fst : nullptr);
       if (best)
         result = std::variant<Lease, TicketId, Reject>{
             std::in_place_type<Lease>,
-            Lease{this, admit_locked(reg_.by_id(best), req.session.id, req.now), std::string(req.session.id)}};
+            Lease{this, admit_locked(reg_.by_id(best), req.session.id, req.now),
+                  std::string(req.session.id), std::move(fst)}};
       else
         // NOTE(M3): at-enqueue NoHealthyBackend is reserved for literally-no-
         // healthy-backend (§7.4 503 law); healthy-but-all-full OR all-excluded

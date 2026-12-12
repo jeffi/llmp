@@ -295,6 +295,12 @@
       // (kv_line's comment carries the story).
       const kvl = kv_line(b, doc);
       if (kvl) box.append(kvl);
+      // What the TUNER believes about this box (--tune=measured): the fourth
+      // quiet line, in llmp's own voice about its own beliefs. Absent below
+      // the measured tier — the audit exists only where the tuner does
+      // (decision #40's freeze), so a lower tier's card is v0.5.0's exactly.
+      const tl = tuner_line(b, doc);
+      if (tl) box.append(tl);
       // The slot bar on its own: it counts llmp's leases, one cell per slot,
       // which is the card's whole claim about NOW. A curve under it would plot
       // the same sample against time — and a curve that is flat because
@@ -717,6 +723,141 @@
     return host;
   }
 
+  // ---- the tuner's line (--tune=measured) ------------------------------------
+  // What llmp's own measurements say about this box, in the operator's words:
+  // a RANGE with a standing, the concurrency curve it fitted, and the evidence
+  // ledger behind both. Every figure here is the SAME arithmetic placement
+  // used (perf.md §3) — the line never re-derives a belief from a different
+  // formula, so the dashboard and the router cannot disagree about trust.
+  // The whole line is absent below --tune=measured: the audit exists only
+  // where the tuner does (decision #40).
+  function tuner_line(b, doc) {
+    const p = ((doc || {}).perf || {}).backends || {};
+    const row = p[b.name];
+    if (!row) return null;
+    const m = row.measured, a = row.audit;
+    if (!m && !a) return null;  // no belief, no evidence: nothing to confess
+    const host = el('div', 'props tuner');
+    const parts = [];
+    if (m) {
+      // "believes 46–54 tok/s (reliable)": exp(μ±σ) is a statement about the
+      // box, not about ln-units; the word carries the trust gate placement
+      // itself uses — "reliable" now means a cold k would price from it.
+      parts.push('believes ' + NUM(m.band_lo_tps, 1) + '–' + NUM(m.band_hi_tps, 1) +
+        ' tok/s (' + (m.confidence || 'learning') + ')');
+      if (m.curve && m.curve.fitted)
+        parts.push('curve ' + NUM(m.curve.alpha1, 2) + '/k' + NUM(m.curve.alpha2, 2));
+      else
+        parts.push('curve 1/k (unfitted)');
+    }
+    if (a) {
+      // WHO told the tuner: live requests, idle probes, the vendor's own
+      // scoreboard. A belief a box TOLD llmp on a real request and one llmp
+      // MEASURED by asking are different witnesses; the split says which mix
+      // this box's line rests on.
+      const s = a.samples || {};
+      const tot = (s.client || 0) + (s.probe || 0) + (s.scoreboard || 0);
+      if (tot > 0)
+        parts.push(tot + ' samples (' + (s.client || 0) + ' live · ' +
+          (s.probe || 0) + ' probe · ' + (s.scoreboard || 0) + ' scoreboard)');
+      const r = a.rejected || {};
+      const rej = (r.noise_gate || 0) + (r.unattributed || 0) + (r.counter_resets || 0);
+      // Rejections in warn colour: they are the reason a box is NOT believed.
+      // "knows nothing because the traffic is too short to measure" is a
+      // different statement from "knows nothing".
+      if (rej > 0) {
+        const bits = [];
+        if (r.noise_gate) bits.push(r.noise_gate + ' too short');
+        if (r.unattributed) bits.push(r.unattributed + ' unattributed');
+        if (r.counter_resets) bits.push(r.counter_resets + ' reset');
+        parts.push('rejected ' + bits.join(', '));
+      }
+    }
+    // The bins' shape, bars and all: solid = a hot bin (measured enough that
+    // placement uses it verbatim), faded = still priced from the belief.
+    // Height is tok/s against this box's own max — the line is about the
+    // SHAPE across k, and every box gets to fill its own row.
+    const bars = bin_bars(row);
+    if (parts.length === 0 && bars.length === 0) return null;
+    host.append(parts.join(' · '));
+    if (bars.length) {
+      if (parts.length) host.append(' ');
+      host.append(...bars);
+    }
+    return host;
+  }
+  function bin_bars(row) {
+    const bins = (row || {}).tps_by_k || [];
+    if (!bins.length) return [];
+    const max = Math.max(...bins.map((x) => x.tps || 0));
+    if (!(max > 0)) return [];
+    const out = [];
+    for (const x of bins) {
+      const bar = el('span', 'tbin' + (x.hot ? ' hot' : ''), '');
+      bar.style.height = Math.max(2, Math.round(11 * (x.tps || 0) / max)) + 'px';
+      // The bar's full sentence lives in its title (hover): the row stays a
+      // SHAPE, the numbers stay one hover away — the doctrine the hover
+      // layer was cut back to.
+      bar.title = 'k=' + x.k + ': ' + NUM(x.tps, 1) + ' tok/s · ' + x.samples +
+        ' samples' + (x.hot ? '' : ' (not hot yet)') +
+        (typeof x.avg_out === 'number' ? ' · avg ' + NUM(x.avg_out, 0) + ' tok/request' : '');
+      out.push(bar);
+    }
+    return out;
+  }
+
+  // ---- the fleet tuning strip (--tune=measured) ------------------------------
+  // The tuner's scoreboard over ITSSELF, one line under the backend cards:
+  // where placement's rates came from, how often the measurements overrule
+  // the naive policies, how honest the beliefs' error bars look, and what the
+  // same traffic WOULD have cost a hint-driven or round-robin policy — the
+  // last a QUOTE (priced by the same scores that decided, so it inherits
+  // their beliefs: the honest, model-free signals are the disagreement and
+  // calibration numbers beside it). Absent below the measured tier.
+  function render_tuner(doc) {
+    const host = $('tuner-strip');
+    const t = ((doc || {}).perf || {}).tuning;
+    if (!t) { host.hidden = true; host.replaceChildren(); return; }
+    host.hidden = false;
+    const f = (n) => (typeof n === 'number' ? n : 0);
+    const kv = el('span', 'backend-metrics');
+    const pl = t.placements || {};
+    metric(kv, 'placements', f(pl.total) +
+      (f(pl.total) ? ' · ' + f(pl.hot) + ' measured · ' + f(pl.belief) +
+        ' belief · ' + f(pl.prior) + ' prior' : ''));
+    metric(kv, 'migrations', String(f(t.migrations)));
+    const dg = t.disagreement || {};
+    // "disagrees" counts stamped placements whose WORTH differed from the
+    // baseline's pick — a tuner that quietly agrees with round-robin is
+    // worth knowing about, and one that never agrees is worth watching.
+    metric(kv, 'disagrees', f(dg.hint) + ' vs hint · ' + f(dg.roundrobin) + ' vs round-robin');
+    const tr = t.trust || {};
+    if (f(tr.believed)) metric(kv, 'beliefs', f(tr.trusted) + ' reliable of ' + f(tr.believed));
+    const cal = t.calibration;
+    if (cal && f(cal.n)) {
+      // The beliefs' own error bars, checked against what arrived: bias is
+      // how much they systematically under-predict the next observation;
+      // consistency ≈ 1 says the spread they report is the spread reality
+      // delivers. >1.5 or a >±20% bias means the σ on every band above
+      // should be read wider than it looks.
+      const w = Math.abs(f(cal.bias_pct)) > 20 || f(cal.consistency) > 1.5;
+      metric(kv, 'calibration', NUM(cal.bias_pct, 0) + '% bias · ' +
+        NUM(cal.consistency, 2) + ' σ²', w);
+    }
+    const q = t.quote;
+    if (q && q.tok_s) {
+      // Quoted, not billed: what the SAME completed requests would have
+      // paid the naive policies, at the prices the decision itself used.
+      // Each alternative covers only the requests it could price (its own
+      // token count rides beside its rate).
+      const bits = ['tuned ' + NUM(q.tok_s.tuned, 1)];
+      if (q.tok_s.hint) bits.push('hint ' + NUM(q.tok_s.hint.tok_s, 1));
+      if (q.tok_s.roundrobin) bits.push('round-robin ' + NUM(q.tok_s.roundrobin.tok_s, 1));
+      metric(kv, 'tok/s quoted', bits.join(' · '));
+    }
+    host.replaceChildren(kv);
+  }
+
   function render_live(doc) {
     const body = $('live-table').tBodies[0];
     const list = doc.live || [];
@@ -1048,6 +1189,7 @@
   function render_all(doc) {
     render_header(doc);
     render_backends(doc);
+    render_tuner(doc);
     render_live(doc);
     if (doc.recent) render_recent(doc);
     if (doc.bindings_view) render_bindings(doc);

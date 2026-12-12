@@ -11,6 +11,7 @@
 #include <llmp/util/time.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,11 @@ struct Sample {
   int64_t cache_n = -1;          // tokens served from the upstream KV cache
   int k_admit = 0;               // backend active count right after admit (incl. self)
   int k_end = 0;                 // active count at completion
+  // M7.1 audit (decision #40): the provenance marker — an idle rate probe
+  // ingests a synthesized Sample (it never enters the Pipeline), and the
+  // evidence ledger credits probes separately: a belief a box TOLD llmp on
+  // request and a belief llmp MEASURED by asking are different witnesses.
+  bool probe = false;
 };
 
 class PerfModel {
@@ -64,6 +70,15 @@ class PerfModel {
     Ewma ttft;                   // value: TTFT ms (unbinned, informational)
     uint64_t requests = 0;
     util::TimePoint last_update{};  // drives snapshot age_s (M6b persistence)
+    // M7.1 audit (decision #40, measured tier only): the evidence BEHIND each
+    // bin — mean completion length the bin's samples ran. Request size is not
+    // a pricing input (decode tok/s is a concurrency question, not a length
+    // one); it is an EVIDENCE-quality question, and this is where showing it
+    // belongs: "the k=2 estimate rests on 3 samples averaging 40 tokens" is a
+    // statement about how much to trust the bar. Sized with tps_by_k; written
+    // only when Config::measured (the freeze).
+    std::vector<double> len_sum;
+    std::vector<uint64_t> len_n;
   };
 
   PerfModel() : PerfModel(Config{}) {}  // clang #21401 workaround: a `= {}`
@@ -126,6 +141,47 @@ class PerfModel {
   bool measured_rate(const std::string& backend, int k, util::TimePoint now,
                      double& tps, double& sigma_log) const;
 
+  // ---- M7.1 tuning audit (llmp-spec §5.3 `perf.tuning`, decision #40) --------
+  // The tuning's OWN ledger: where placement rates came from, how often the
+  // measurements overrule the naive policies, what the beliefs predicted vs
+  // what arrived (Kalman INNOVATIONS — the prediction error at every fusion,
+  // free at the fuse points), and what an alternative policy WOULD have
+  // earned (a QUOTE in the same scores that decided — the usd_priced
+  // doctrine, llmp-spec §5.3 — never an invoice for a road not taken).
+  // All entry points no-op below Config::measured (the tier freeze); all
+  // arrive from the app's status tap on worker threads (short lock, L9).
+
+  // One stamped placement (EvRequestStart's tune facts, PerfTap-forwarded).
+  struct TunePlacement {
+    std::string backend;          // the box chosen
+    std::string via;              // "hot" | "belief" | "prior"
+    bool div_hint = false;        // static-hint argmax differed
+    bool div_rr = false;          // round-robin pick differed
+    double price = 0.0;           // winner's score (predicted tok/s)
+    double alt_hint = 0.0;        // hint policy's box, same scoring (0 = none)
+    double alt_rr = 0.0;          // rr policy's box, same scoring (0 = none)
+  };
+  void note_tune_placement(const std::string& session, const TunePlacement&,
+                           util::TimePoint now);
+  // The request that placement chose actually finished: its tokens price the
+  // alternative worlds (quote accumulation). Non-matching sessions (aborts,
+  // stale stashes, unpriced placements) silently no-op.
+  void note_tune_done_quote(const std::string& session,
+                            const std::string& backend, uint64_t tokens);
+  // One completed migration (PerfTap-forwarded from the migrate event).
+  void note_tune_migrated();
+  // Transitions the ticker drains every tick and turns into `trust`/`fit`
+  // events: a belief crossing the trust gate, a curve fit appearing or
+  // shifting materially (>0.25 total slope). Edge-triggered by stored
+  // mirrors — reading /stats never consumes a transition.
+  struct TuneNote {
+    const char* kind;             // "trust" | "fit"
+    std::string backend;
+    double v1 = 0.0, v2 = 0.0;    // trust: n_eff · fit: a1, a2
+    bool b = false;               // trust: now trusted · fit: now fitted
+  };
+  std::vector<TuneNote> drain_tune_notes(util::TimePoint now);
+
   // /stats "perf" section + M6b persistence source (perf.md §4). Includes
   // per-backend age_s (seconds since last_update) so load_json round-trips.
   json::Value snapshot_json(util::TimePoint now) const;
@@ -159,6 +215,30 @@ class PerfModel {
     int act_last = 0;
     util::TimePoint act_since{};
     double kbar_num = 0.0, kbar_den = 0.0;  // Σ active·dt since last read
+    // M7.1 audit (decision #40): evidence PROVENANCE, REJECTED evidence, and
+    // the innovation record the calibration reads. Every field counts
+    // observations, never placement — placement counters are fleet-level
+    // (Tuning below). Counters saturate nowhere; they are ledger numbers.
+    struct Audit {
+      uint64_t src_client = 0;      // fusions from client completions (O1)
+      uint64_t src_probe = 0;       // fusions from idle probes (O1, asked)
+      uint64_t src_scoreboard = 0;  // fusions from vendor deltas (O2)
+      uint64_t rej_noise = 0;       // below min_stream_tokens: never a bin
+      uint64_t rej_kbar = 0;        // O2 tokens with k̄ < 1: unattributed, discarded
+      uint64_t rej_reset = 0;       // counter DECREASEs (backend restarts)
+      uint64_t len_used[6] = {};    // fused lengths by bucket (<20|<64|<256|<1k|<4k|+;
+                                    // bucket 0 exists because the gate is configurable)
+      uint64_t len_rej[6] = {};     // gate-rejected lengths, same buckets
+      // Innovation record (perf.md §3 fusion): ν = z − predicted mean, in ln
+      // units, against predicted variance s2⁺+r. Well-calibrated beliefs make
+      // mean(ν)≈0 and mean(ν²)≈mean(pred): the pair the snapshot reports.
+      uint64_t cal_n = 0;
+      double cal_nu = 0.0, cal_nu2 = 0.0, cal_pred = 0.0;
+      // Transition mirrors for drain_tune_notes (edge-trigger storage).
+      bool trust_shown = false;
+      bool fit_shown = false;
+      double fit_a1 = 0.0, fit_a2 = 0.0;
+    } audit;
   };
 
   struct State {
@@ -185,8 +265,11 @@ class PerfModel {
   State& state_locked(const std::string& backend);  // mtx_ held
   static double ratio_at(const Curve& c, double k);  // continuous in k ≥ 1
   // One Kalman update (z = ln solo-rate observation, r = its variance):
-  // random-walk prediction to `now`, lazy prior seeding, then fusion.
-  void fuse_locked(State& st, double z, double r, util::TimePoint now);
+  // random-walk prediction to `now`, lazy prior seeding, then fusion. The
+  // innovation (z minus the prediction, against its predicted variance) is
+  // recorded for the calibration ledger; `src` credits provenance
+  // (1=client 2=probe 3=scoreboard, M7.1 decision #40).
+  void fuse_locked(State& st, double z, double r, util::TimePoint now, int src);
   // The trust gate projected to `now` (never mutates): sigma_out receives
   // the projected posterior std of ln-rate.
   bool trust_locked(const Measured& md, util::TimePoint now,
@@ -198,6 +281,37 @@ class PerfModel {
   // Deployment-wide average generated length (M6d tokens_est input). GLOBAL
   // on purpose: a per-backend mean would skew same-request comparisons.
   Ewma gen_tokens_;  // guarded by mtx_
+
+  // ---- M7.1 fleet tuning ledger (decision #40; guarded by mtx_) --------------
+  struct Tuning {
+    uint64_t placements = 0, via_hot = 0, via_belief = 0, via_prior = 0;
+    uint64_t migrations = 0;
+    uint64_t div_hint = 0, div_rr = 0;  // stamped placements with a rival policy's
+                                        // pick DIFFERENT (0-rival placements are
+                                        // counted in neither: agreement by
+                                        // emptiness would flatter the tuner)
+    // Quote accumulators (decode-ms equivalents at the SAME tokens): the
+    // fleet tok/s each policy WOULD have delivered, per request populations
+    // that could price it — the hint quote covers only placements with a
+    // priceable hint alternative, and the snapshot says so (quote_tokens vs
+    // hint_tokens). Quotes, not bills.
+    uint64_t tok_all = 0, tok_hint = 0, tok_rr = 0;
+    double ms_all = 0.0, ms_hint = 0.0, ms_rr = 0.0;
+  };
+  Tuning tuning_;  // guarded by mtx_
+
+  // Placement → completion matching for the quote: the price facts ride the
+  // STASH (session-keyed), the tokens arrive with Done. Cap + FIFO: a quote
+  // ledger losing its oldest unmatched entry costs one request's arithmetic,
+  // never a wrong fleet number (the audit's own bound — decisions die at 512
+  // in this repo; the bindings' cap is the precedent shape).
+  struct QuoteE {
+    std::string backend;
+    double price = 0.0, alt_hint = 0.0, alt_rr = 0.0;
+  };
+  std::unordered_map<std::string, QuoteE> quotes_;
+  std::deque<std::string> quote_order_;  // FIFO eviction order
+  static constexpr size_t kQuoteCap = 512;
 };
 
 }  // namespace llmp::perf

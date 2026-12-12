@@ -452,11 +452,31 @@ TEST(test_console_golden) {
               "[HH:MM:SS] status  jaguar \u25cf0/2 \u00b7 taddy-1 \u25cf0/1"
               " \u00b7 taddy-2 \u25cb0/1 DOWN 2m31s | q:0 bind:1 clients:0\n");
 
-  // 7) fully idle after the trailing line → at most that one trailing line,
-  //    then nothing across later ticks (§3).
+  // 7) the tuner's own actions (M7.1, decision #40): probe/trust/migrate/fit
+  //    print unconditionally — no log-level query exists in the View API and
+  //    the cadences (probe interval, trust latches, dwell-gated moves) cannot
+  //    flood. The interval is due again → the trailing status line rides
+  //    along; taddy-2's DOWN age is now 131+40 = 171 s → "2m51s".
+  m.emit(EvTuneProbe{"jaguar", true, 62.5, 64, 1024, ""});
+  m.emit(EvTuneProbe{"taddy-1", false, 0.0, 0, 7, "connect refused"});
+  m.emit(EvTuneTrust{"jaguar", true, 5.2});
+  m.emit(EvTuneMigrate{"p12bc44effee", "taddy-1", "jaguar", 1.4});
+  m.emit(EvTuneFit{"jaguar", true, 1.0, 0.4});
   step(t4 + Duration{40000}, out);
-  CHECK_EQ(out, std::string());
+  expect_step("s7", out,
+              "[HH:MM:SS] probe   jaguar 62.5 t/s (64 tok, 1024 ms)\n"
+              "[HH:MM:SS] probe   taddy-1 FAILED (connect refused)\n"
+              "[HH:MM:SS] trust   jaguar up (n_eff 5.2)\n"
+              "[HH:MM:SS] migrate p12bc44e taddy-1\u2192jaguar x1.4\n"
+              "[HH:MM:SS] fit     jaguar a1=1.0 a2=0.4\n"
+              "[HH:MM:SS] status  jaguar \u25cf0/2 \u00b7 taddy-1 \u25cf0/1"
+              " \u00b7 taddy-2 \u25cb0/1 DOWN 2m51s | q:0 bind:1 clients:0\n");
+
+  // 8) fully idle after the trailing line → at most that one trailing line,
+  //    then nothing across later ticks (§3).
   step(t4 + Duration{60000}, out);
+  CHECK_EQ(out, std::string());
+  step(t4 + Duration{80000}, out);
   CHECK_EQ(out, std::string());
 }
 
@@ -585,6 +605,113 @@ TEST(test_jsonl_schema) {
   const json::Value v2 = parse_json_str(line2.substr(0, line2.find('\n')));
   CHECK_TRUE(v2.is_object());
   CHECK_EQ(v2.at("code").as_string(), std::string("x"));
+
+  // M7.1 tuning audit (decision #40): the stamped start's nested `tune`
+  // object and the four tuner-action events, key-sequence pinned like every
+  // other record. The FIRST line is the freeze's proof: a start with an
+  // unstamped tune_via emits exactly the pre-audit key list asserted above.
+  StatusModel ta;
+  JsonlEventView tv;
+  StderrCapture cap3;
+  EvRequestStart stamped;  // what the pipeline copies off a measured Lease
+  stamped.session = full_id;
+  stamped.backend = "jaguar";
+  stamped.kind = "chat";
+  stamped.stream = true;
+  stamped.req_bytes = 512;
+  stamped.tune_via = "belief";
+  stamped.tune_runner = "taddy-1";
+  stamped.tune_ratio = 1.42;
+  stamped.tune_price = 61.5;
+  stamped.tune_alt_hint = 40.0;
+  stamped.tune_alt_rr = 55.0;
+  stamped.tune_div_hint = true;
+  stamped.tune_div_rr = true;
+  ta.emit(stamped);
+  EvRequestStart bare = stamped;  // a belief WITHOUT a rival: runner/ratio absent
+  bare.tune_runner.clear();
+  bare.tune_ratio = 0.0;
+  bare.tune_div_rr = false;
+  bare.tune_alt_rr = 0.0;
+  ta.emit(bare);
+  ta.emit(EvTuneProbe{"jaguar", true, 62.5, 64, 1024, ""});
+  ta.emit(EvTuneProbe{"taddy-1", false, 0.0, 0, 7, "connect refused"});
+  ta.emit(EvTuneTrust{"jaguar", true, 5.2});
+  ta.emit(EvTuneMigrate{"p12", "taddy-1", "jaguar", 1.4});
+  ta.emit(EvTuneFit{"jaguar", true, 1.0, 0.35});
+  ta.emit(EvTuneFit{"taddy-1", false, 0.0, 0.0});
+  tv.render(util::now(), ta);
+  const std::string raw3 = cap3.content();
+  std::vector<std::string> tlines;
+  pos = 0;
+  while (pos < raw3.size()) {
+    size_t nl = raw3.find('\n', pos);
+    if (nl == std::string::npos) nl = raw3.size();
+    if (nl > pos) tlines.emplace_back(raw3.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  CHECK_EQ(tlines.size(), 8u);
+  const char* want_tune_keys[8] = {
+      "ts,ev,session,backend,kind,stream,req_bytes,tune",
+      "ts,ev,session,backend,kind,stream,req_bytes,tune",
+      "ts,ev,backend,ok,tps,tokens,ms",
+      "ts,ev,backend,ok,err",
+      "ts,ev,backend,trusted,n_eff",
+      "ts,ev,session,from,to,ratio",
+      "ts,ev,backend,fitted,a1,a2",
+      "ts,ev,backend,fitted",
+  };
+  for (size_t i = 0; i < tlines.size() && i < 8; ++i) {
+    const json::Value v = parse_json_str(tlines[i]);
+    CHECK_EQ(keys_of(v), std::string(want_tune_keys[i]));
+  }
+  {
+    // The full stamp: every field, nested under `tune` (never flat on the
+    // record — the pre-audit keys keep their exact v0.5.0 positions).
+    // NB: parse to a NAMED value first — at() and as_string() borrow, and
+    // chaining off a temporary Value reads freed memory under ASan.
+    const json::Value l0 = parse_json_str(tlines[0]);
+    const json::Value& t = l0.at("tune");
+    CHECK_EQ(t.at("via").as_string(), std::string("belief"));
+    CHECK_EQ(t.at("runner").as_string(), std::string("taddy-1"));
+    CHECK(t.at("ratio").as_double(0.0) == 1.42);
+    CHECK(t.at("price").as_double(0.0) == 61.5);
+    CHECK(t.at("alt_hint").as_double(0.0) == 40.0);
+    CHECK(t.at("alt_rr").as_double(0.0) == 55.0);
+    CHECK_TRUE(t.at("div_hint").as_bool(false));
+    CHECK_TRUE(t.at("div_rr").as_bool(false));
+    // No rival ⇒ no runner/ratio keys; an unpriced alternative ⇒ no alt key;
+    // a false divergence ⇒ the flag is simply absent (a record states facts,
+    // not non-facts — the alt_hint key only ever exists if a hint box was
+    // priceable at all).
+    const json::Value l1 = parse_json_str(tlines[1]);
+    const json::Value& t2 = l1.at("tune");
+    CHECK_TRUE(!t2.has("runner"));
+    CHECK_TRUE(!t2.has("ratio"));
+    CHECK_TRUE(!t2.has("alt_rr"));
+    CHECK_TRUE(!t2.has("div_rr"));
+    CHECK_TRUE(t2.has("price"));  // a stamp always prices its winner
+    CHECK_TRUE(t2.has("alt_hint"));
+    CHECK_TRUE(t2.at("div_hint").as_bool(false));
+    // probe: an adopted answer carries tps/tokens/ms; a failure carries err
+    // and NO rate fields (there is no rate to claim).
+    const json::Value p0 = parse_json_str(tlines[2]);
+    CHECK_TRUE(p0.at("ok").as_bool(false));
+    CHECK(p0.at("tps").as_double(0.0) == 62.5);
+    CHECK_EQ(p0.at("tokens").as_int(-7), int64_t{64});
+    CHECK_TRUE(!p0.has("err"));
+    const json::Value p1 = parse_json_str(tlines[3]);
+    CHECK_TRUE(!p1.at("ok").as_bool(true));
+    CHECK_TRUE(!p1.has("tps"));
+    CHECK_EQ(p1.at("err").as_string(), std::string("connect refused"));
+    // migrate carries the FULL session id (§3 rule: truncation is a console
+    // convenience, never an audit's) and the fit's unfit says only "fitted:false".
+    const json::Value mg = parse_json_str(tlines[5]);
+    CHECK_EQ(mg.at("session").as_string(), std::string("p12"));
+    const json::Value f1 = parse_json_str(tlines[7]);
+    CHECK_TRUE(!f1.at("fitted").as_bool(true));
+    CHECK_TRUE(!f1.has("a1"));
+  }
 }
 
 // The five load windows are the only values in this document whose number

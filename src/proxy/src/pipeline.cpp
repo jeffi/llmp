@@ -629,7 +629,29 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
     deps_.affinity.add_ref(session_id);
     admitted_any = true;
     perf_k_admit = active_on(done_backend);  // C7c: self included, slot held
-    bus.emit(status::EvRequestStart{session_id, done_backend, kind, stream, req_bytes});
+    // M7.1 placement audit (decision #40): the decision that produced this
+    // admit rides the start record. An unstamped Lease (every tier below
+    // measured, and affinity keeps) emits the pre-audit record unchanged.
+    status::EvRequestStart start_ev;
+    start_ev.session = session_id;
+    start_ev.backend = done_backend;
+    start_ev.kind = kind;
+    start_ev.stream = stream;
+    start_ev.req_bytes = req_bytes;
+    const core::TuneStamp& tst = lease->tune_stamp();
+    if (tst.via > 0) {
+      start_ev.tune_via = tst.via == 1 ? "hot" : tst.via == 2 ? "belief" : "prior";
+      start_ev.tune_price = tst.price;
+      start_ev.tune_alt_hint = tst.alt_hint;
+      start_ev.tune_alt_rr = tst.alt_rr;
+      start_ev.tune_div_hint = tst.div_hint;
+      start_ev.tune_div_rr = tst.div_rr;
+      if (!tst.runner_name.empty()) {
+        start_ev.tune_runner = tst.runner_name;
+        start_ev.tune_ratio = tst.ratio;
+      }
+    }
+    bus.emit(std::move(start_ev));
 
     http::Client* client = nullptr;
     if (backend) {

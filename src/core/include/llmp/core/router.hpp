@@ -47,14 +47,40 @@ struct RouteRequest { SessionKey session; const PromptDigest* digest;
 enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // BoundFull: at-enqueue policy rejection (§7.2; llmp-spec §5.2)
 
+// M7.1 placement audit stamp (decision #40): what a §7.1 decision SAID.
+// Produced only when the policy explains itself (price_source > 0 ⇒
+// --tune=measured); everywhere else it stays default-zero, travels in the
+// Lease unread, and emits nothing (the tier freeze). `price` is the winner's
+// score — a predicted tok/s; the ALT scores price the box a naive policy
+// would have chosen with the SAME formula the measured tier used: they are
+// QUOTES of an unchosen world, labeled as such downstream (the usd_priced
+// doctrine, llmp-spec §5.3), never invoices.
+struct TuneStamp {
+  int via = 0;                        // 1 hot bin · 2 trusted belief · 3 cold prior
+  BackendId runner = 0;               // second-best candidate (0 = no rival)
+  std::string runner_name;            // resolved while L3 is held
+  double ratio = 0.0;                 // winner ÷ second score (0 = no rival)
+  double price = 0.0;                 // winner's score (predicted tok/s)
+  double alt_hint = 0.0;              // score of the static-HINT argmax's box
+  double alt_rr = 0.0;                // score of the round-ROBIN pick's box
+  bool div_hint = false;              // hint argmax ≠ winner
+  bool div_rr = false;                // round-robin pick ≠ winner
+};
+
 class Lease {                        // move-only RAII; ctor private (Router makes)
  public:
   Lease(Lease&&); Lease& operator=(Lease&&); ~Lease();
   BackendId backend() const; Backend& backend_ref() const;
+  // M7.1 audit (decision #40): the decision that produced THIS admit. Zero
+  // (via == 0) unless the measured tier stamped it — the pipeline copies the
+  // nonzero stamp onto EvRequestStart, which is how `why` reaches the audit
+  // record. Public only because the pipeline reads it; nothing here is a
+  // placement input (core.md §2: placement consumes scores, not stamps).
+  const TuneStamp& tune_stamp() const { return tune_; }
 
  private:
   friend class Router;
-  Lease(Router* router, BackendId id, std::string session);
+  Lease(Router* router, BackendId id, std::string session, TuneStamp tune = {});
   Router* router_ = nullptr;
   BackendId id_ = 0;
   // NOTE(M3): the session this Lease was admitted for. release() is session-
@@ -63,6 +89,7 @@ class Lease {                        // move-only RAII; ctor private (Router mak
   // carries the id to lease_release(). PRIVATE only (§2 surface unchanged).
   std::string session_;
   bool holds_ = false;               // moved-from Lease is inert (core.md §3)
+  TuneStamp tune_;                   // M7.1 audit copy of the decision
 };
 
 using TicketId = uint64_t;           // == the §7.2 ticket number
@@ -156,7 +183,12 @@ class Router {          // ticket-first admission kernel (SHARED with the future
   void run_pass(util::TimePoint now, std::vector<Resolution>& out);
   // Score all candidates per §7.1; tie-break fewer active → least last_used →
   // lexicographic name. `forbid` adds a spill-excluded backend (0 = none).
-  BackendId best_locked(const RouteRequest& req, BackendId forbid);
+  // `stamp` (M7.1 audit, decision #40) receives the decision's byproducts —
+  // runner-up, ratio, and the naive-policy alternatives — WITHOUT selection
+  // consulting any of them; nullptr below the measured tier keeps this loop
+  // byte-for-byte v0.5.0's for every lower tier.
+  BackendId best_locked(const RouteRequest& req, BackendId forbid,
+                        TuneStamp* stamp = nullptr);
   BackendId admit_locked(Backend* b, const std::string& session,
                          util::TimePoint now);
   TicketId enqueue_locked(bool bound, BackendId backend, const RouteRequest& req,
@@ -210,6 +242,11 @@ class Router {          // ticket-first admission kernel (SHARED with the future
   std::vector<std::pair<util::TimePoint, LeaseRec>> lease_times_;
   bool all_down_ = false;               // all-backends-down latch (§7.4)
   util::TimePoint all_down_since_{};    // moment the LAST healthy backend fell
+  // M7.1 audit (decision #40): the round-robin BASELINE's rotation pointer,
+  // advanced only when a stamped decision is taken (the measured tier). It
+  // is never a placement input — removing it entirely would not move one
+  // request: the divergence counters are read-only about the fleet.
+  BackendId audit_rr_cursor_ = 0;
 };
 
 }  // namespace llmp::core

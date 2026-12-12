@@ -4,7 +4,8 @@ Depends on: util, json. Depended on by: app (wiring), proxy (nullable pointer
 for /stats merge). core stays dependency-free: the speed tier consumes this
 module through `core::MeasuredSpeedSource` (policy.hpp), which the APP
 adapts — no core→perf link (decision #35). Decision #30 (program),
-#31 (curves), #33 (M6a shape), #35 (M6c tiers), #39 (M7 measured tier).
+#31 (curves), #33 (M6a shape), #35 (M6c tiers), #39 (M7 measured tier),
+#40 (M7.1 tuning audit).
 Plan: `self-tuning.md`; M7 program: llmp-spec §7.1 measured tier.
 
 ## 1. Purpose
@@ -17,7 +18,11 @@ gen-tokens (llmp-spec §7.1); the **cache tier** consumes the same oracle and
 replaces the binary warm penalty where those reads price the trade
 (decision #37); from M7 the **measured tier** adds the posterior (§7.1,
 decision #39) — a Kalman belief over each backend's solo rate that fills the
-bins' cold spots and answers `measured_rate` under a trust gate. At the default
+bins' cold spots and answers `measured_rate` under a trust gate; from M7.1 the
+same tier keeps the **audit** (llmp-spec §5.6 "The tuning audit", decision #40)
+— where its rates came from, which evidence it refused, how honest its σ was,
+and a QUOTE of what the naive policies would have charged for the same traffic.
+At the default
 `--tune=off` the module is unwired from the serving path entirely — no tap,
 no /stats section, no placement input; collection and consumption both
 require a tier.
@@ -28,7 +33,10 @@ See `src/perf/include/llmp/perf/perf.hpp` — the header is the normative
 contract: `Sample`, `PerfModel::{Config, ingest, tps_at, prefill_tps,
 gen_tokens, drift_suspect, snapshot_json}`, `Ewma`; M7 adds
 `{set_measured_hint, set_measured_class, observe_activity, observe_scoreboard,
-measured_rate}`. Discipline mirrors
+measured_rate}`; M7.1 adds the audit's four entry points —
+`{TunePlacement, note_tune_placement, note_tune_done_quote, note_tune_migrated,
+TuneNote, drain_tune_notes}` — every one of them a no-op below
+`Config::measured`, which is the tier freeze expressed in this module. Discipline mirrors
 core/affinity: **no I/O, no clock
 reads** (`now` injected), ONE internal mutex, short critical sections, never
 calls out while holding it. `tps_at` is the placement read (M6c+); it runs
@@ -36,7 +44,12 @@ under L3 via the app adapter — its short leaf lock is the sanctioned nesting
 (llmp-spec §4.4 leaf rule). `prefill_tps(name)` and `gen_tokens` (M6d load
 tier) are hot-gated exactly the same way. The M7 reads are the same shape:
 `measured_rate` is a short leaf read under L3; `observe_*` arrive from the
-app ticker (T3), which owns the clock the model never reads.
+app ticker (T3), which owns the clock the model never reads. The audit writes
+arrive from the app's status tap on WORKER threads (a placement stamp is
+forwarded while the request that made it is still being served) and the one
+edge-drain, `drain_tune_notes`, belongs to T3 alone: the transitions are stored
+as mirrors inside the model, so a `/stats` read never consumes an edge that
+someone else was supposed to print.
 
 ## 3. Semantics
 
@@ -93,6 +106,46 @@ app ticker (T3), which owns the clock the model never reads.
   pool the fit; `pool_level=true` (explicit `class=`) additionally centers
   the level prior on the class mean — a /props fingerprint match pools
   shape only.
+- **The audit (M7.1, decision #40)** — three things the model learns about
+  ITSELF, all gated on `Config::measured` and all stored under the same L9:
+  - **Provenance and refusal** (`Measured::Audit`): every fusion counts its
+    witness channel (`client` = a binned O1 sample, `probe` = an O1 sample the
+    ticker synthesized, `scoreboard` = an O2 delta), and every DISCARDED
+    observation counts the reason (`noise_gate` = too short to measure,
+    `unattributed` = k̄ read 0 so the sample's concurrency is unobserved,
+    `counter_resets` = the backend's counters went backwards). The refusals are
+    the point: "knows nothing because the traffic is 3 tokens long" is a
+    different statement from "knows nothing", and the two output-length
+    histograms (`len_used`/`len_rej`, the six buckets llmp-spec §5.6 lists) say
+    which traffic produced which. Per-bin `len_sum/len_n` give
+    `tps_by_k[].avg_out`, so a bin's number
+    carries the length it was measured at. Provenance is a MARKER, not an
+    inference: `Sample::probe` is set by the one producer that synthesizes a
+    sample (the ticker's probe path) and never by the pipeline, which builds
+    samples from `EvRequestDone` — so client traffic cannot be miscounted as a
+    probe, nor a probe claimed as evidence the fleet's own work produced.
+  - **Calibration** (`Audit::cal_*`): each fusion records its innovation
+    `ν = z − μ_pred` and the variance the belief predicted for that error
+    BEFORE the update eats it. Pooled across backends, mean ν gives the
+    systematic bias (`bias_pct = (e^ν̄ − 1)·100`) and mean ν² over mean
+    predicted variance gives consistency (≈1.0 = the σ it reports is the σ it
+    lives). This is free — no probes, no shadow policy, no second filter — and
+    it is the one comparison in the whole audit that needs no belief to be
+    meaningful. The FIRST fusion counts: predicting the prior and then seeing
+    reality is exactly the prediction this tier is built on.
+  - **Placement ledger + quote** (`Tuning`): `note_tune_placement` counts the
+    stamped decision (via, both divergences) and parks its three prices against
+    the session; `note_tune_done_quote` turns a completed request's REAL token
+    count into predicted milliseconds for each world (`tokens ÷ price`) and
+    drops the stash. A session that never completes, or completes after the
+    bounded FIFO (512, oldest evicted) moved on, contributes nothing — the
+    quote prices the requests it can match and says how many tokens that was.
+    `note_tune_migrated` counts the veto's moves; `drain_tune_notes` reports
+    the two transitions the ticker turns into `trust`/`fit` events (trust
+    crossing the gate in either direction; a curve appearing, disappearing, or
+    shifting more than 0.25 total slope), edge-triggered off stored mirrors so
+    an unobserved backend never re-announces the same fact and a `/stats` poll
+    never eats one.
 
 ## 4. Rendering
 
@@ -100,11 +153,42 @@ app ticker (T3), which owns the clock the model never reads.
 serialization (single source). Stable key set; doubles rounded to 2 decimals
 (view doctrine); bins listed only where `samples > 0`; backends sorted.
 
+M7.1 adds four things, every one of them existing only at `--tune=measured`
+(the same existence rule as `measured` itself — a lower tier's document is
+byte-identical to v0.5.0's): `tps_by_k[].avg_out` on a bin that has samples;
+`measured.band_lo_tps` / `band_hi_tps` / `confidence` (`exp(μ±σ)` projected to
+`now`, and `reliable`/`learning` from the SAME trust gate placement consults, so
+the panel and the router cannot disagree); `audit` (`samples{client,probe,
+scoreboard}`, `rejected{noise_gate,unattributed,counter_resets}`,
+`lengths_used`/`lengths_rejected` — emitted whenever ANY evidence or refusal
+exists, which includes a backend with no belief at all, whose whole story is
+what was thrown away); and the root `tuning` object (`placements{total,hot,
+belief,prior}`, `migrations`, `disagreement{hint,roundrobin}`,
+`trust{trusted,believed}`, `calibration{n,bias_pct,consistency}` when any fusion
+has happened, `quote{tokens,tok_s{tuned,hint,roundrobin}}` once anything has
+been priced). Field-by-field meaning: llmp-spec §5.6. `band_*` and `confidence`
+and `n_eff`/`trusted` are all PROJECTED to `now` at read time — age prices
+uncertainty, and a belief that reads staler than placement thinks it is would be
+two audits. Trust standing counts only backends that HAVE a belief: a box with
+no belief is unseen, not "learning", and putting it in the denominator would let
+a tuner look trustworthy by measuring nothing. `avg_out`/`audit`/`tuning` ride
+into the state file because it is this same document, and are ignored on load
+(`ver:1`): the audit's durability is the JSONL stream, not the restart cache.
+
 ## 5. Wiring (app layer, M6a–M6d)
 
 `app::PerfTap : status::StatusSink` — forwards `EvRequestDone` → `ingest()`
 and edge-triggers the drift alert (above); the proxy composes it with the
-StatusModel on a `status::FanoutSink`. **Tier gate (decision #35):** both
+StatusModel on a `status::FanoutSink`. Since M7.1 the tap reads two more of the
+events it already sits on, so the ledger accumulates from exactly the records
+the operator's JSONL carries and never from a second channel that could
+disagree with the log: `EvRequestStart` with a stamp → `note_tune_placement`,
+and the `done` that knows the real token count → `note_tune_done_quote`
+(decision #40). The Router's sink is now the same composition
+(`FanoutSink{StatusModel, PerfTap}` at any tuned tier, the bare StatusModel
+below it) — because the migration veto fires in core, and one emit that reaches
+both targets is what keeps `/stats.perf.tuning.migrations` and the stream's
+`migrate` records the same fact counted once. **Tier gate (decision #35):** both
 tap and `/stats` pointer are wired only at `--tune != off` — at off the
 events flow to the StatusModel alone and `/stats` is byte-identical to
 v0.1.1 (all existing golden tests unaffected). The speed tier additionally
@@ -130,7 +214,13 @@ probe connection (the `--erase-on-evict` POST's transaction shape,
 bounded by `--probe-timeout`, attributed solo `k=1` only when the
 active pair around the transaction both read zero, ingested as an
 ordinary `Sample` — and counted in the `probing` ledger the `/stats`
-pull renders (§5.3: in no other total). mockllama gains the REAL llama.cpp
+pull renders (§5.3: in no other total). Two M7.1 duties are the ticker's as
+well: every probe emits `EvTuneProbe` — INCLUDING a probe whose sample was
+discarded (a raced active pair, a timeout), because a record that lists only
+the measurements it kept is a brochure and not an audit — and every tick drains
+`drain_tune_notes()` and emits the returned `trust`/`fit` events, which is the
+only place those edges leave the model (T3 alone, so a `/stats` poll can never
+consume a transition nobody printed). mockllama gains the REAL llama.cpp
 `timings` keys (additive alongside its `timing_ms`): `prompt_n`, `prompt_ms`,
 `cache_n`, `predicted_n`, `predicted_per_second` (mock models 1 char = 1
 token).
@@ -191,3 +281,33 @@ a rewritten prompt re-binds to the faster box); the between-turns veto
 cooldown holds the next move, `--migrate-margin 0` never moves it);
 `test_probing`: an idle untrusted box gets probed at cadence, the ledger
 appears in `/stats`, its decodes touch NO other total, and trust returns.
+Audit (M7.1, decision #40). Unit (`tests/perf/test_perf_audit.cpp`, fake
+clock): the freeze as a SUBSTRING scan — one off-model and one on-model run the
+identical traffic and decisions, and the off snapshot contains no `tuning`,
+`audit`, `confidence`, `band_lo_tps`, `avg_out`, `lengths_used`, `calibration`
+or `quote` while every audit entry point is a silent no-op (counting is gated
+too, because the ledger is the render source); provenance counts the three
+witness channels apart with `Sample::probe` the only discriminator; refusals
+(the noise gate counts AND lands in the rejected length histogram, k̄ = 0
+discards, a counter decrease resets) leave the bins themselves untouched;
+calibration is mirrored op-for-op against an independent Kalman replica (bias
+positive when the truth outruns the prior, consistency < 1 while the belief is
+too sure of itself, `round2` exact); the quote prices each world from
+tokens ÷ price, skips a `done` with no stash and a stash with no `done`, and
+caps at 512 sessions FIFO; the trust drain fires once per crossing, with the
+Schmitt floor crossing at ≈255 s of SILENCE — before the 300 s age gate, so the
+`trust lost` record names the gate that actually fired; the fit edge fires when
+a curve appears (and an unpopulated knot continues the shape, α₁ = α₂); `audit`
+appears only once there is evidence or a refusal to report. Integration
+(`test_audit_measured`, real binaries, RUN_SERIAL): a 100-vs-10 truth / 10-vs-100
+hint fleet proves the audit tells the truth — every measured `start` carries
+`tune`, the loud hint's box is named as the alternative the measured box beat
+(`div_hint` with `runner` and a cheaper `alt_hint`), the fleet ledger counts the
+placements and the disagreement, and the quote prices the hint's world far below
+the tuned one; the same fleet one flag down (`--tune=cache`) emits no `tune`,
+`probe`, `trust`, `migrate` or `fit` record and grows no `tuning`/`audit`/band
+key in `/stats` while placement stays loyal to the hint; a box NO traffic touches
+gets believed by being ASKED, with `probe` and `trust` on the stream and the
+provenance ledger crediting the probe while `requests` stays 0; and a move the
+veto makes lands as a `migrate` record with the ratio that fired it and a
+matching `tuning.migrations`.
