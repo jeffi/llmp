@@ -130,6 +130,88 @@ std::string status_text(int status, const llmp::http::Bytes& body) {
   return out;
 }
 
+// ---- the idle rate probe's route ladder (v0.5.2, llmp-spec §7.1) ----------
+//
+// The probe is the ONE request llmp writes itself: a proxied request's path is
+// the CLIENT's, relayed verbatim (§8's prefix-join is identity in v1), so
+// nowhere in llmp does "the route this backend generates on" exist as a fact
+// until asked. llama.cpp's route table is not one table either — stock answers
+// the legacy /completion, and a rewritten wrapper in the field answers
+// /v1/chat/completions and NOTHING else (its /completion and /v1/completions
+// are 404, measured on the live fleet, v0.5.1's first day). So the route is
+// discovered, and ordered by what the ASK costs:
+//   /completion            raw prompt, no template, no conversation, no slot
+//   /v1/completions        the same ask on the modern surface
+//   /v1/chat/completions   the route real traffic already proved answers — at
+//                          the price of a templated prefill and one synthetic
+//                          conversation parked in a slot until it is evicted
+struct ProbeRoute {
+  enum Shape { kLegacy, kOpenAiCompletion, kOpenAiChat };
+  const char* path;
+  Shape shape;
+};
+constexpr ProbeRoute kProbeRoutes[] = {
+    {"/completion", ProbeRoute::kLegacy},
+    {"/v1/completions", ProbeRoute::kOpenAiCompletion},
+    {"/v1/chat/completions", ProbeRoute::kOpenAiChat},
+};
+constexpr int kProbeRouteCount =
+    static_cast<int>(sizeof(kProbeRoutes) / sizeof(kProbeRoutes[0]));
+
+// "There is no such ROUTE here" — the ONLY answer that advances the ladder.
+// 404 is stock llama.cpp and every wrapper; 405 says the path is known and the
+// method is not (a GET-only surface: still nothing to ask); 501 is what
+// llama.cpp answers for a surface it was not built with. A 400 or 500 is a
+// route that EXISTS and refused, which is a different fact and stops the walk.
+bool is_missing_route(int status) {
+  return status == 404 || status == 405 || status == 501;
+}
+
+// The frozen json::Value API has no array-append (json.md §1) — established
+// doctrine (status/view.cpp, perf/perf.cpp, mockllama): compose via
+// dump→concat→parse.
+json::Value array_of(const std::vector<json::Value>& elems) {
+  std::string text = "[";
+  for (size_t i = 0; i < elems.size(); ++i) {
+    if (i != 0) text += ',';
+    text += json::dump(elems[i]);
+  }
+  text += ']';
+  auto parsed = json::parse(text);
+  if (auto* v = std::get_if<json::Value>(&parsed)) return std::move(*v);
+  return json::Value::array();  // unreachable: dumps of Values always parse
+}
+
+// The probe's body, in the dialect the route speaks. A fixed two-word prompt:
+// its prefill is noise against the decode window, and the probe never cares
+// about the CONTENT of the answer (a rate is a rate).
+//
+// The token cap's KEY differs per surface — legacy llama.cpp says n_predict,
+// the OpenAI shapes say max_tokens — and it is a CAP, not a demand: a chat
+// decode that meets EOS stops early. That is why the parse takes the token
+// count from the box's own accounting rather than from this number.
+//
+// No `model` field on any dialect: llama.cpp defaults to the loaded model and
+// REJECTS a name it does not recognize, so a guessed alias would fail for a
+// reason that has nothing to do with whether the route exists.
+std::string probe_body(ProbeRoute::Shape shape, int tokens) {
+  json::Value body = json::Value::object();
+  const std::string text("rate probe tokens");
+  const json::Value cap{static_cast<int64_t>(tokens)};
+  if (shape == ProbeRoute::kOpenAiChat) {
+    json::Value msg = json::Value::object();
+    msg["role"] = json::Value(std::string("user"));
+    msg["content"] = json::Value(text);
+    body["messages"] = array_of({msg});
+    body["max_tokens"] = cap;
+  } else {
+    body["prompt"] = json::Value(text);
+    body[shape == ProbeRoute::kLegacy ? "n_predict" : "max_tokens"] = cap;
+  }
+  body["stream"] = json::Value(false);
+  return json::dump(body);
+}
+
 }  // namespace
 
 Adapter::Adapter(BackendId id, http::Client& client, status::StatusSink* sink,
@@ -538,56 +620,110 @@ bool Adapter::probe_decode(int tokens, util::TimePoint started,
   out = ProbeResult{};
   out.wall_s = wall > 0.0 ? wall : 0.0;
   if (tokens < 1) { err = "probe needs at least one token"; return false; }
-  probe_requests_.fetch_add(1, std::memory_order_relaxed);  // ledger: an
-  // attempt, whatever the box then does (ok/tokens are the caller's note).
-  json::Value body = json::Value::object();
-  // A fixed two-word prompt: its prefill is noise against the decode window,
-  // and the probe never cares about the CONTENT of the answer (mock and
-  // llama.cpp alike decode deterministic filler for /completion).
-  body["prompt"] = json::Value(std::string("rate probe tokens"));
-  body["n_predict"] = json::Value(static_cast<int64_t>(tokens));
-  body["stream"] = json::Value(false);
-  const std::string text = json::dump(body);
-  const std::byte* bytes = reinterpret_cast<const std::byte*>(text.data());  // NOLINT
-  http::Headers h;
-  h.add("Content-Type", "application/json");
-  const auto res = client_.probe_post("/completion", h, {bytes, text.size()});
-  const auto* resp = std::get_if<http::Response>(&res);
-  if (resp == nullptr) {
-    err = client_error_name(std::get<http::Client::Error>(res));
+  if (probe_unsupported()) {
+    // Already answered for, once. Not even counted as an ask: nothing reaches
+    // the wire, and `probing.requests` that grows every --probe-interval for a
+    // permanent answer is a ledger lying about work that did not happen. The
+    // CALLER gates on probe_unsupported() too — this is the belt to those
+    // braces, for a caller that forgot.
+    err = "no probeable route on this backend";
     return false;
   }
-  if (resp->status < 200 || resp->status >= 300) {
-    err = "HTTP " + std::to_string(resp->status);
-    return false;
-  }
-  const auto parsed = json::parse(bytes_to_string(resp->body));
-  const auto* v = std::get_if<json::Value>(&parsed);
-  if (v != nullptr && v->is_object()) {
-    // The legacy /completion answers "timing"; a /v1-shaped answer would say
-    // "timings". Either is the box's OWN decode accounting — preferred over
-    // wall, which also prices connect + prompt prefill.
-    const json::Value& t = v->at("timings").is_object() ? v->at("timings")
-                                                        : v->at("timing");
-    if (t.is_object()) {
-      const double pn = t.at("predicted_n").as_double(0.0);
-      const double pm = t.at("predicted_ms").as_double(0.0);
-      if (pn > 0.0 && pm > 0.0 && std::isfinite(pn) && std::isfinite(pm)) {
-        out.tokens = static_cast<int64_t>(pn);
-        out.tps = pn / (pm / 1000.0);
-        return out.tps > 0.0 && std::isfinite(out.tps);
+  probe_requests_.fetch_add(1, std::memory_order_relaxed);  // ledger: ONE ask,
+  // however many routes the ladder walks to answer it (adapter.hpp §5.3).
+  // The latched route first (it ANSWERED once, so it is the cheapest guess),
+  // then the table in cost order. A latch that has gone stale — a backend
+  // restarted under llmp with a different build — is re-found by the same walk
+  // and re-latched, so a wrong latch costs one slow probe, never a wrong belief.
+  int order[kProbeRouteCount];
+  const int latched = probe_route_.load(std::memory_order_relaxed);
+  order[0] = (latched >= 0 && latched < kProbeRouteCount) ? latched : 0;
+  int n = 1;
+  for (int i = 0; i < kProbeRouteCount; ++i)
+    if (i != order[0]) order[n++] = i;
+
+  std::string refused;  // the "no such route" answers, for the latch's err
+  for (int step = 0; step < n; ++step) {
+    const ProbeRoute& r = kProbeRoutes[order[step]];
+    const std::string text = probe_body(r.shape, tokens);
+    const std::byte* bytes = reinterpret_cast<const std::byte*>(text.data());  // NOLINT
+    http::Headers h;
+    h.add("Content-Type", "application/json");
+    const auto res = client_.probe_post(r.path, h, {bytes, text.size()});
+    const auto* resp = std::get_if<http::Response>(&res);
+    if (resp == nullptr) {
+      // No answer at all. The ladder walks ROUTES, not health: a wedged backend
+      // costs ONE --probe-timeout tick here, not one per candidate surface —
+      // §8's probe doctrine is per-probe precisely so a stalled box cannot
+      // multiply its cost.
+      err = client_error_name(std::get<http::Client::Error>(res));
+      return false;
+    }
+    if (is_missing_route(resp->status)) {
+      if (!refused.empty()) refused += ", ";
+      refused += r.path;
+      refused += " " + std::to_string(resp->status);
+      continue;  // this build has no such surface: ask in the next dialect
+    }
+    if (resp->status < 200 || resp->status >= 300) {
+      // The route EXISTS and said no — a 400 about the body, a 500 about its
+      // day. Asking two more dialects would trade a true failure for a
+      // different route's answer, and no latch follows from a temporary no.
+      err = status_text(resp->status, resp->body) + " on " + r.path;
+      return false;
+    }
+    // This route answers. Latch it before reading the numbers: "where to ask"
+    // is true even when this particular reply carries no usable accounting.
+    probe_route_.store(order[step], std::memory_order_relaxed);
+    if (level_ >= util::LogLevel::Debug && order[step] != latched) {
+      util::log(util::LogLevel::Debug, "llamacpp",
+                "backend " + std::to_string(id_) + ": rate probe latched on " +
+                    r.path +
+                    (refused.empty() ? std::string() : " (no " + refused + ")"));
+    }
+    const auto parsed = json::parse(bytes_to_string(resp->body));
+    const auto* v = std::get_if<json::Value>(&parsed);
+    int64_t reported = 0;  // what the box says it DECODED (0 = it did not say)
+    if (v != nullptr && v->is_object()) {
+      const json::Value& u = v->at("usage");
+      if (u.is_object()) reported = u.at("completion_tokens").as_int(0);
+      // The legacy /completion answers "timing"; every modern shape says
+      // "timings". Either is the box's OWN decode accounting — preferred over
+      // wall, which also prices connect + prompt prefill.
+      const json::Value& t = v->at("timings").is_object() ? v->at("timings")
+                                                          : v->at("timing");
+      if (t.is_object()) {
+        const double pn = t.at("predicted_n").as_double(0.0);
+        const double pm = t.at("predicted_ms").as_double(0.0);
+        if (pn > 0.0 && pm > 0.0 && std::isfinite(pn) && std::isfinite(pm)) {
+          out.tokens = static_cast<int64_t>(pn);
+          out.tps = pn / (pm / 1000.0);
+          return out.tps > 0.0 && std::isfinite(out.tps);
+        }
       }
     }
+    // No usable timing: wall fallback over the caller's window. Honest about
+    // what it measures (connect + prefill + decode), and priced by the tokens
+    // the box REPORTS — on the chat route the ask is a CAP, so assuming the
+    // full `tokens` for a decode that met EOS early would overstate the rate by
+    // exactly the tokens that were never generated.
+    const int64_t decoded = reported > 0 ? reported : tokens;
+    if (wall > 0.0 && std::isfinite(wall)) {
+      out.tokens = decoded;
+      out.tps = static_cast<double>(decoded) / wall;
+      return true;
+    }
+    err = "probe answered without timings and the wall window is degenerate";
+    return false;
   }
-  // No usable timing: wall fallback over the caller's window. Honest about
-  // what it measures (connect + prefill + decode), so it must be positive
-  // and finite or the probe simply failed.
-  if (wall > 0.0 && std::isfinite(wall)) {
-    out.tokens = tokens;
-    out.tps = static_cast<double>(tokens) / wall;
-    return true;
-  }
-  err = "probe answered without timings and the wall window is degenerate";
+  // Every candidate answered "there is no such route": this build has no
+  // generation surface llmp can ask, which is a fact about the BACKEND and so
+  // latches — the /props and /metrics discipline. Without the latch the
+  // measured tier re-asks a permanent question every --probe-interval forever;
+  // with it the fleet says why ONCE (the event this return feeds) and the
+  // belief forms from real traffic instead.
+  probe_unsupported_.store(true, std::memory_order_relaxed);
+  err = "no probeable route: " + refused;
   return false;
 }
 

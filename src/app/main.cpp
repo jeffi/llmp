@@ -1182,6 +1182,15 @@ int main(int argc, char** argv) {
           if (!probe_on || !b.healthy || b.active != 0 ||
               perf_model.measured_rate(name, 1, now, ptps, psig))
             continue;
+          auto it = adapters_by_name.find(name);
+          if (it == adapters_by_name.end()) continue;
+          // A box that answered "no such route" to every candidate is NOT asked
+          // again (v0.5.2): the attempt that latched it already said why on the
+          // bus, and re-asking a permanent question every --probe-interval is
+          // noise that buries the traffic. The lookup moved ABOVE the cadence
+          // gate to make that check possible — a map find per idle tick is the
+          // whole cost of the silence.
+          if (it->second->probe_unsupported()) continue;
           util::TimePoint& last = probe_last[name];  // epoch = never
           // attempted (steady_clock's epoch is boot, never a real `now`),
           // so the first idle tick may ask immediately: a warm start is
@@ -1189,8 +1198,6 @@ int main(int argc, char** argv) {
           if (last != util::TimePoint{} && now - last < opts.probe_interval)
             continue;
           last = now;
-          auto it = adapters_by_name.find(name);
-          if (it == adapters_by_name.end()) continue;
           const util::TimePoint t_start = util::now();
           llamacpp::Adapter::ProbeResult pr;
           std::string perr;

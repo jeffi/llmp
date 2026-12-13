@@ -103,15 +103,43 @@ class Adapter {                    // per-backend
   // timeout/500/garbage-JSON is Failed and never latches.
   MetricsRead read_metrics(BeMetrics& out, std::string& err);
 
-  // M7 idle rate probe (llmp-spec §7.1, decision #39): POST /completion with
-  // a synthetic `tokens`-token decode, riding the SAME dedicated-connection
-  // + --probe-timeout doctrine as health/erase/metrics — the measured tier's
-  // way to re-open trust on an idle, untrusted box. llama.cpp's legacy
-  // /completion answers a timing object; a modern "timings" key is accepted
-  // too, and a 200 without either falls back to the caller-supplied wall
-  // window (started/ended injected — this class reads no clock). The probe
-  // NEVER enters the Pipeline: it is control-plane traffic, invisible to the
-  // Router's active gauge (the caller claims k=1 through an active pair).
+  // M7 idle rate probe (llmp-spec §7.1, decision #39; amended v0.5.2 to
+  // discover its route): a synthetic `tokens`-token decode, riding the SAME
+  // dedicated-connection + --probe-timeout doctrine as health/erase/metrics —
+  // the measured tier's way to re-open trust on an idle, untrusted box.
+  //
+  // WHICH route asks is a fact about the BACKEND, so it is DISCOVERED, not
+  // assumed: the probe is the one request llmp writes itself (a proxied
+  // request's path is the client's, relayed verbatim — §8's prefix-join is
+  // identity in v1), and llama.cpp's route table is not one table. The ladder
+  // is /completion → /v1/completions → /v1/chat/completions, ordered by what
+  // the ask COSTS: the legacy control-plane route decodes a raw prompt with no
+  // template and no conversation; the OpenAI completion route is the same ask
+  // on the modern surface; the chat route is the one llmp's real traffic
+  // already proved answers, at the price of a templated prefill and a synthetic
+  // conversation parked in one slot. The first route to ANSWER is latched, so
+  // a fleet pays the ladder once, ever; the body shape follows the route
+  // (`prompt` + `n_predict`, `prompt` + `max_tokens`, `messages` +
+  // `max_tokens` — and no `model` field, because llama.cpp defaults to the
+  // loaded model and REJECTS a name it does not know, so a guessed alias would
+  // fail for a reason that has nothing to do with routes).
+  //
+  // Only a "no such route" answer (404/405/501) advances the ladder: a
+  // transport failure or a 400/500 means the box is there and said no, and
+  // asking twice more on three more dedicated connections would price a wedged
+  // backend at 3 × --probe-timeout for a fact the first answer already gave.
+  // When EVERY route says "no such route" the latch below is set.
+  //
+  // The answer's accounting is preferred over the wall clock: llama.cpp's
+  // legacy route says `timing`, every modern shape says `timings`, and either
+  // is the box's OWN decode window (wall also prices connect + prefill). With
+  // no usable timings the caller-supplied wall window is the fallback (started/
+  // ended injected — this class reads no clock), priced by the tokens the box
+  // REPORTS it decoded (`usage.completion_tokens`) rather than the tokens we
+  // asked for: on the chat route `max_tokens` is a cap, and a model that stops
+  // early decoded 4, not 32. The probe NEVER enters the Pipeline: it is
+  // control-plane traffic, invisible to the Router's active gauge (the caller
+  // claims k=1 through an active pair).
   struct ProbeResult {
     double tps = 0.0;      // reported decode rate (timing preferred, wall fallback)
     int64_t tokens = 0;    // tokens the box says it decoded
@@ -124,7 +152,10 @@ class Adapter {                    // per-backend
   // but ATOMIC: the ticker writes and the status thread reads — the latches
   // above set the pattern, the plain uint64s above are legacy). requests
   // counts every attempt inside probe_decode (a transport failure is still
-  // an attempt the operator should see); ok/tokens are noted by the CALLER
+  // an attempt the operator should see) — and an ATTEMPT is one ASK, not one
+  // POST: the ladder may put up to three routes to a single question, and
+  // "how many times did llmp try to measure this box" is the number the ledger
+  // is for. ok/tokens are noted by the CALLER
   // only when it could claim the k=1 window and fed the sample to perf —
   // ok ≤ requests, and the gap is the raced-or-failed probes.
   uint64_t probe_requests() const {
@@ -138,6 +169,15 @@ class Adapter {                    // per-backend
     probe_ok_.fetch_add(1, std::memory_order_relaxed);
     probe_tokens_.fetch_add(static_cast<uint64_t>(tokens),
                             std::memory_order_relaxed);
+  }
+  // The "no probeable route here" latch (v0.5.2): set when EVERY candidate route
+  // answered 404/405/501 to the probe — a fact about the backend, so one-way and
+  // process-lifetime exactly like the /props and /metrics latches above. The
+  // measured tier's ticker reads it BEFORE the cadence gate and stops asking:
+  // a permanent answer does not deserve a question every --probe-interval, and
+  // an operator reading four 404s a minute cannot see the traffic.
+  bool probe_unsupported() const {
+    return probe_unsupported_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -214,6 +254,14 @@ class Adapter {                    // per-backend
 
   // M7 probe ledger (see the public getters): T3 writes, status thread reads.
   std::atomic<uint64_t> probe_requests_{0}, probe_ok_{0}, probe_tokens_{0};
+  // Which entry of adapter.cpp's kProbeRoutes this backend answers on (v0.5.2).
+  // Written and read by T3 (the maintenance ticker is the probe's only caller),
+  // atomic for the same reason the latches above are: a second owner only has to
+  // appear for the plain int to be a race. It is a WITNESS of where to ask, never
+  // an input to whether to ask — the trust gate that decides that is perf's.
+  std::atomic<int> probe_route_{0};
+  // "This build answers no probeable route" latch — see the public getter.
+  std::atomic<bool> probe_unsupported_{false};
 
   // NOTE(M4): debounce window = 1 s = the util::Options::tick_interval DEFAULT;
   // the frozen ctor injects no Options, and the app's maintenance ticker calls
