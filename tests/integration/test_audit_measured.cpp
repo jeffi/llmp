@@ -1,5 +1,6 @@
 // tests/integration — test_audit_measured (M7.1 tuning audit, llmp-spec §5.3
-// `perf.tuning`, decision #40) on the real binaries. Three claims:
+// `perf.tuning`, decision #40; the probe's route ladder, #39's v0.5.2
+// amendment) on the real binaries. Four claims:
 //
 //   A  THE DECISION EXPLAINS ITSELF: at --tune=measured every placement
 //      stamps WHY its box won onto the `start` record (via/price/runner and
@@ -16,6 +17,12 @@
 //      provenance ledger crediting the PROBE (not traffic) as the witness.
 //   C  A MOVE IS WRITTEN DOWN: the migration seam's veto emits `migrate`
 //      with the ratio that fired it, and the fleet ledger counts it.
+//   D  THE PROBE ASKS WHERE THE BOX ANSWERS (v0.5.2): a backend with no
+//      completion surface is still measured — the route ladder finds the chat
+//      surface and asks in its dialect — and a backend with no generation
+//      surface at all writes ONE verdict on the bus and is never asked again
+//      (both shapes are the live fleet's; v0.5.1 logged `probe FAILED (HTTP
+//      404)` at every interval because it assumed llama.cpp's legacy route).
 //
 // Choreography: unique prompts defeat affinity except where a session is
 // deliberately pinned (test_tune_measured doctrine); probes carry the
@@ -42,6 +49,10 @@ using llmp::test::latency;
 using llmp::test::wait_until;
 
 std::string num(long long v) { return std::to_string(v); }
+
+// testkit has no CHECK_MSG — plain CHECK has no message channel, and a probe
+// count or a latched-backend count is unreadable without the number.
+#define CHECK_MSG(expr, msg) CHECK_EQ_MSG(static_cast<bool>(expr), true, msg)
 
 Value stats(uint16_t port) {
   RawConn c;
@@ -357,6 +368,159 @@ TEST(a_migration_is_written_down_with_its_ratio) {
     CHECK(mig.back().at("ratio").as_double(0) >= 1.25);
     CHECK(tuning_of(p).at("migrations").as_int(0) >= 1);
   }
+  CHECK_EQ(l->terminate(), 0);
+  CHECK_EQ(f.alpha.terminate(), 0);
+  CHECK_EQ(f.beta.terminate(), 0);
+}
+
+// ---- D ---------------------------------------------------------------------
+//
+// The probe asks the box where the box GENERATES (v0.5.2). v0.5.1 hardcoded
+// llama.cpp's legacy /completion, and the fleet that shipped on its first day
+// answers that route with 404 — every idle tick, forever:
+//
+//   [00:54:02] probe   jaguar FAILED (HTTP 404)
+//
+// Two halves, both from the live fleet: a build with only the chat surface is
+// still measured, and a build with no surface at all says so ONCE and is then
+// left alone.
+TEST(the_probe_asks_where_the_backend_answers) {
+  Fleet f{{"--speed", "80", "--tokens", "32", "--no-completion-endpoint",
+           "--no-v1-completions-endpoint"},
+          {"--speed", "80", "--tokens", "32"},
+          20, 20};
+  const std::unique_ptr<LmpProc> l =
+      f.boot({"--tune", "measured", "--log-json", "--probe-interval", "5",
+              "--probe-tokens", "32", "--tick-interval", "0.5"});
+  const uint16_t p = l->port();
+
+  // alpha has NO completion route: the only way its belief forms is a probe
+  // that discovered /v1/chat/completions and asked in that dialect.
+  std::vector<Value> probes;
+  REQUIRE_MSG(wait_until(
+                  [&] {
+                    probes = records_named(l->log_contents(), "probe");
+                    for (const Value& pr : probes)
+                      if (pr.at("backend").as_string() == std::string("alpha") &&
+                          pr.at("ok").as_bool(false))
+                        return true;
+                    return false;
+                  },
+                  latency(20000)),
+              "the chat-only backend was never probed successfully: " +
+                  l->log_contents());
+
+  // Not one 404 on the bus. This is the whole regression in one absence: the
+  // route was missing, not the backend, and an audit that reports the wrong
+  // noun is worse than the silence it replaced.
+  for (const Value& pr : probes)
+    CHECK(pr.at("err").as_string().find("404") == std::string::npos);
+
+  // The belief's witness is the probe, and the box's own ledger counts the ask
+  // — a synthetic decode on the machine is a fact the machine should admit.
+  const Value a = perf_of(p, "alpha");
+  REQUIRE_MSG(a.has("audit"), "alpha grew no audit: " + llmp::json::dump(a));
+  CHECK(a.at("audit").at("samples").at("probe").as_int(0) >= 1);
+  // The document lives in a named local: elems() borrows from it, so iterating
+  // straight off stats(p).at(...) would walk a vector whose owner is gone.
+  const Value st = stats(p);
+  bool probed_in_stats = false;
+  for (const Value& b : st.at("backends").elems()) {
+    if (b.at("name").as_string() != std::string("alpha")) continue;
+    REQUIRE_MSG(b.has("probing"), "alpha's probe ledger absent");
+    probed_in_stats = true;
+    CHECK(b.at("probing").at("requests").as_int(0) >= 1);
+    CHECK(b.at("probing").at("ok").as_int(0) >= 1);
+    CHECK(b.at("probing").at("tokens").as_int(0) >= 1);
+  }
+  CHECK(probed_in_stats);
+  CHECK_EQ(l->terminate(), 0);
+  CHECK_EQ(f.alpha.terminate(), 0);
+  CHECK_EQ(f.beta.terminate(), 0);
+}
+
+TEST(a_box_with_no_probeable_route_says_so_once) {
+  // alpha answers /health, /props, /slots, /metrics and NOTHING that generates.
+  Fleet f{{"--speed", "80", "--tokens", "32", "--no-completion-endpoint",
+           "--no-v1-completions-endpoint", "--no-chat-endpoint"},
+          {"--speed", "80", "--tokens", "32"},
+          20, 20};
+  const std::unique_ptr<LmpProc> l =
+      f.boot({"--tune", "measured", "--log-json", "--probe-interval", "5",
+              "--probe-tokens", "32", "--tick-interval", "0.5"});
+  const uint16_t p = l->port();
+
+  auto alpha_probes = [&] {
+    std::vector<Value> out;
+    for (const Value& pr : records_named(l->log_contents(), "probe"))
+      if (pr.at("backend").as_string() == std::string("alpha")) out.push_back(pr);
+    return out;
+  };
+  std::vector<Value> mine;
+  REQUIRE_MSG(wait_until([&] {
+                mine = alpha_probes();
+                return !mine.empty();
+              },
+              latency(20000)),
+              "the probeable-route verdict never reached the bus: " +
+                  l->log_contents());
+  CHECK_EQ(mine.back().at("ok").as_bool(true), false);
+  const std::string err(mine.back().at("err").as_string());
+  CHECK_CONTAINS(err, "no probeable route");
+  CHECK_CONTAINS(err, "/completion");
+  CHECK_CONTAINS(err, "/v1/completions");
+  CHECK_CONTAINS(err, "/v1/chat/completions");
+
+  // Then SILENCE for that box. Two and a half probe intervals: without the
+  // latch alpha would add two more records here — four backends at 5 s is a
+  // line a second per box, which is not an audit trail, it is noise that buries
+  // the traffic it describes.
+  std::this_thread::sleep_for(latency(13000));
+  mine = alpha_probes();
+  CHECK_EQ_MSG(mine.size(), size_t{1},
+               "a latched backend kept being asked: " + l->log_contents());
+  // And the silence is the LATCH, not a dead ticker. beta is asked on the SAME
+  // scheduler, and its belief then crosses the gate — a record the ticker
+  // produces every tick by draining the model's edges. Note the assertion is
+  // that, not "beta kept probing forever": a neighbour whose belief became
+  // trustworthy SHOULD stop being probed, and pinning ≥2 asks would be pinning
+  // a belief that never opened.
+  size_t beta_probes = 0;
+  for (const Value& pr : records_named(l->log_contents(), "probe"))
+    if (pr.at("backend").as_string() == std::string("beta") &&
+        pr.at("ok").as_bool(false))
+      ++beta_probes;
+  CHECK_MSG(beta_probes >= 1,
+            "the neighbour was never probed either (probes=" +
+                num(static_cast<long long>(beta_probes)) + ")");
+  CHECK_MSG(wait_until(
+                [&] {
+                  for (const Value& tr :
+                       records_named(l->log_contents(), "trust"))
+                    if (tr.at("backend").as_string() == std::string("beta") &&
+                        tr.at("trusted").as_bool(false))
+                      return true;
+                  return false;
+                },
+                latency(15000)),
+            "the ticker died with the latch: beta never reached the trust gate");
+
+  // The ledger tells the truth about the silence: ONE ask ever, none of them
+  // adopted, and no belief formed — so placement prices that box from its prior
+  // alone, which is what "nothing answered" means in its arithmetic. (The
+  // `probing` ledger counts asks, and an ask that never reached the wire is not
+  // one: 2 probes here would mean the latch let a second call out.)
+  bool ledger_seen = false;
+  const Value st = stats(p);
+  for (const Value& b : st.at("backends").elems()) {
+    if (b.at("name").as_string() != std::string("alpha")) continue;
+    REQUIRE_MSG(b.has("probing"), "alpha's probe ledger absent");
+    ledger_seen = true;
+    CHECK_EQ(b.at("probing").at("requests").as_int(0), int64_t{1});
+    CHECK_EQ(b.at("probing").at("ok").as_int(-1), int64_t{0});
+  }
+  CHECK(ledger_seen);
+  CHECK_FALSE(perf_of(p, "alpha").has("measured"));
   CHECK_EQ(l->terminate(), 0);
   CHECK_EQ(f.alpha.terminate(), 0);
   CHECK_EQ(f.beta.terminate(), 0);

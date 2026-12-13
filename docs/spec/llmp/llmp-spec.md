@@ -1150,6 +1150,16 @@ probe connection (the same transaction shape as the `--erase-on-evict` POST —
 non-pooled, bounded end-to-end by `--probe-timeout`), never the pipeline: totals,
 `usd_priced`, records, and dashboard usage never see it, and the additive
 `backends[].probing` ledger (§5.3) is what makes that invisibility itself visible.
+WHICH route carries the ask is a fact about the BUILD, so it is discovered rather
+than assumed (v0.5.2, decision #39's amendment): the probe walks `/completion` →
+`/v1/completions` → `/v1/chat/completions` in the order the ask COSTS (raw prompt,
+modern completion surface, then the chat route real traffic already proved — which
+costs a templated prefill and one synthetic conversation parked in a slot), latches
+the first that answers, and lets only a "no such route" answer (404/405/501) advance
+the walk. A box that answers none of them says so once and is left alone: re-asking a
+permanent question every interval is not an audit trail, it is noise that buries the
+traffic the tier exists to explain. llamacpp §3 holds the rules, including why a
+timeout or a 400 ends the attempt instead of moving to the next dialect.
 Attribution is honest by construction: solo k=1 is claimed only when the active
 pair sampled before and after the transaction both read zero — a request that
 arrived mid-probe makes the sample's k unobserved, and it is DISCARDED rather

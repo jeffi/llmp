@@ -364,7 +364,11 @@ Notes on the non-obvious parts:
   `start` record carries a `tune` object saying why its box won and what the
   naive policies' boxes would have been worth, and the tuner's own actions
   arrive as `probe` / `trust` / `migrate` / `fit` records. Both exist at that
-  tier and nowhere else.
+  tier and nowhere else. A failed `probe` says why in the noun that matters:
+  llmp finds out which generation surface a build answers (`/completion`,
+  `/v1/completions`, or the chat route) and remembers it, and a build with
+  none answers once and is then left alone rather than asked again every
+  `--probe-interval`.
 - **Exit codes:** 0 clean shutdown, 2 usage/config error, 3 listen failure.
   `SIGINT`/`SIGTERM` drain gracefully: accept stops, queued waiters get 503,
   in-flight requests finish within a 30 s grace.
@@ -380,7 +384,7 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.5.1", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.5.2", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,

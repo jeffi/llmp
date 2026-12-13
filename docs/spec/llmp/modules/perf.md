@@ -214,7 +214,13 @@ probe connection (the `--erase-on-evict` POST's transaction shape,
 bounded by `--probe-timeout`, attributed solo `k=1` only when the
 active pair around the transaction both read zero, ingested as an
 ordinary `Sample` — and counted in the `probing` ledger the `/stats`
-pull renders (§5.3: in no other total). Two M7.1 duties are the ticker's as
+pull renders (§5.3: in no other total). Which route that decode rides
+is the adapter's discovery, not the ticker's knowledge (v0.5.2, llamacpp
+§3); the ticker's one added duty is to check `Adapter::probe_unsupported()`
+BEFORE its cadence gate, so a backend with no probeable route is never
+asked again — and because an ask that never reached the wire is not an ask,
+the adapter counts one per question, not one per candidate POST.
+Two M7.1 duties are the ticker's as
 well: every probe emits `EvTuneProbe` — INCLUDING a probe whose sample was
 discarded (a raced active pair, a timeout), because a record that lists only
 the measurements it kept is a brochure and not an audit — and every tick drains
@@ -308,6 +314,15 @@ the tuned one; the same fleet one flag down (`--tune=cache`) emits no `tune`,
 `probe`, `trust`, `migrate` or `fit` record and grows no `tuning`/`audit`/band
 key in `/stats` while placement stays loyal to the hint; a box NO traffic touches
 gets believed by being ASKED, with `probe` and `trust` on the stream and the
-provenance ledger crediting the probe while `requests` stays 0; and a move the
+provenance ledger crediting the probe while `requests` stays 0; a move the
 veto makes lands as a `migrate` record with the ratio that fired it and a
-matching `tuning.migrations`.
+matching `tuning.migrations`; and the probe's ROUTE (v0.5.2) is exercised on
+the two real route tables — a backend with no completion surface is still
+believed (`probe ok` on the stream, `probing.ok` in `/stats`, not one `404`
+anywhere in the log) while a backend that generates NOWHERE writes one
+`no probeable route` record and then nothing at all for the next two and a
+half intervals, its `probing.requests` frozen at 1 and its belief never
+formed — while its neighbour, on the same scheduler, is asked, adopts the
+answer and reaches its trust gate (the silence is the latch, not a dead
+ticker; and a neighbour whose belief became trusted correctly stops being
+asked, which is why the pin is the trust record rather than a probe count).

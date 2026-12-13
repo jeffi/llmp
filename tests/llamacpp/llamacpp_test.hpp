@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -85,6 +86,14 @@ class RecSink : public status::StatusSink {
 };
 
 // ---- scripted loopback server --------------------------------------------------
+// ASCII-lowercase copy with byte offsets PRESERVED (only A–Z map), so an index
+// found in the copy still indexes the original.
+inline std::string to_lower(std::string s) {
+  for (char& c : s)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return s;
+}
+
 class CannedServer {
  public:
   struct Resp {
@@ -144,6 +153,37 @@ class CannedServer {
       if (l.find(needle) != std::string::npos) ++n;
     return n;
   }
+  // Bodies of the POSTs that arrived, in arrival order. The request LINE cannot
+  // carry the fact a route ladder is about: which DIALECT reached which surface
+  // (`prompt`+`n_predict` vs `prompt`+`max_tokens` vs `messages`) is only
+  // readable in the body, and a server that answered without reading it would
+  // also be a server that could not say what it answered.
+  size_t count_body(std::string_view needle) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    size_t n = 0;
+    for (const auto& b : bodies_)
+      if (b.find(needle) != std::string::npos) ++n;
+    return n;
+  }
+  size_t body_count() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return bodies_.size();
+  }
+  std::string body_of(std::string_view path) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::string last;
+    for (size_t i = 0; i < lines_.size() && i < bodies_.size(); ++i) {
+      // "POST /v1/chat/completions HTTP/1.1" — match the path token.
+      const std::string& l = lines_[i];
+      const size_t sp = l.find(' ');
+      const size_t sp2 = sp == std::string::npos ? sp : l.find(' ', sp + 1);
+      if (sp == std::string::npos) continue;
+      if (l.compare(sp + 1, (sp2 == std::string::npos ? l.size() : sp2) - sp - 1,
+                    path.data(), path.size()) == 0)
+        last = bodies_[i];
+    }
+    return last;
+  }
 
  private:
   void loop() {
@@ -176,9 +216,33 @@ class CannedServer {
     std::istringstream is(line);
     std::string method, path;
     is >> method >> path;
+    // Read the body a POST carried (Content-Length), so the recorded request is
+    // the whole request. Only what the headers announced is waited for: a
+    // bodyless GET never blocks here on bytes that will not come.
+    std::string body;
+    const size_t head_end = req.find("\r\n\r\n");
+    if (head_end != std::string::npos) {
+      // Content-Length is the only framing a probe-class POST can carry here
+      // (http::Client always sends it); matched case-insensitively because
+      // header names are, and read from the LOWER-CASED COPY so the offsets
+      // still index `req` itself.
+      const std::string lowered = to_lower(req);
+      size_t want = 0;
+      const size_t cl = lowered.find("content-length:");
+      if (cl != std::string::npos && cl < head_end)
+        want = static_cast<size_t>(std::strtoul(req.c_str() + cl + 15, nullptr, 10));
+      body = req.substr(head_end + 4);
+      while (body.size() < want && body.size() < (1u << 20)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        body.append(buf, static_cast<size_t>(n));
+      }
+      if (body.size() > want) body.resize(want);
+    }
     {
       std::lock_guard<std::mutex> lk(mtx_);
       lines_.push_back(line);
+      bodies_.push_back(std::move(body));
     }
     const Resp r = handler_(method, path);
     const std::string out =
@@ -204,6 +268,7 @@ class CannedServer {
   std::thread th_;
   mutable std::mutex mtx_;
   std::vector<std::string> lines_;
+  std::vector<std::string> bodies_;  // aligned with lines_ (POST bodies)
 };
 
 // Convenience handlers -----------------------------------------------------------
