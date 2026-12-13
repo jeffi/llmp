@@ -119,6 +119,16 @@ struct Cfg {
   bool fail_connect = false;
   bool fail_health = false;
   bool no_slots_endpoint = false;
+  // The completion SURFACES (v0.5.2). The live fleet's wrapper answers
+  // /v1/chat/completions and NOTHING else — /completion and /v1/completions are
+  // both 404 — which is exactly the shape llmp's idle rate probe had never met
+  // (it assumed stock llama.cpp's legacy /completion). Each flag removes one
+  // surface the way the real build does: a 404, not a hang or a 501. All three
+  // together are the other honest case: a box that generates nowhere llmp can
+  // ask, where the probe latches "no probeable route" and stops.
+  bool no_completion_endpoint = false;        // legacy /completion → 404
+  bool no_v1_completions_endpoint = false;    // /v1/completions → 404
+  bool no_chat_endpoint = false;              // /v1/chat/completions → 404
   std::string slots_shape = "modern";  // --slots-shape: "alt" = is_processing +
                                        // n_prompt_tokens, no cache counters;
                                        // "strata" = alt fields whose flag only
@@ -1289,10 +1299,22 @@ void handle_main(Request&& req, Sink& sink) {
     if (req.method != Method::Post) { method_not_allowed(sink, "POST"); return; }
     handle_slots_erase(sink, path.substr(7), req.query);
   } else if (path == "/v1/chat/completions") {
+    if (g_cfg.no_chat_endpoint) {
+      send_json(sink, 404, error_body(404, "not found"));
+      return;
+    }
     handle_generate(req, sink, true);
   } else if (path == "/v1/completions") {
+    if (g_cfg.no_v1_completions_endpoint) {
+      send_json(sink, 404, error_body(404, "not found"));
+      return;
+    }
     handle_generate(req, sink, false);
   } else if (path == "/completion") {
+    if (g_cfg.no_completion_endpoint) {
+      send_json(sink, 404, error_body(404, "not found"));
+      return;
+    }
     handle_completion_legacy(req, sink);
   } else {
     send_json(sink, 404, error_body(404, "unknown path"));
@@ -1313,6 +1335,14 @@ void usage() {
       "                 [--speed TOKS] [--speed-after N=VAL] [--first-token-delay MS] [--tokens N]\n"
       "                 [--hold] [--control-port P]\n"
       "                 [--fail-connect] [--fail-health] [--no-slots-endpoint]\n"
+      "                 [--no-completion-endpoint]  legacy /completion answers 404\n"
+      "                  (a rewritten wrapper's route table — the shape a rate\n"
+      "                  probe has to discover rather than assume)\n"
+      "                 [--no-v1-completions-endpoint]  /v1/completions answers 404\n"
+      "                  (with the flag above: only /v1/chat/completions generates)\n"
+      "                 [--no-chat-endpoint]  /v1/chat/completions answers 404\n"
+      "                  (with the two above: /health & friends answer, the box\n"
+      "                  generates nowhere — a rate probe has nothing to ask)\n"
       "                 [--slots-shape modern|alt|strata]  (alt: is_processing +\n"
       "                  n_prompt_tokens; strata: same fields, is_processing only\n"
       "                  true for --prefill-ms per request = prompt-processing)\n"
@@ -1517,6 +1547,12 @@ bool parse_args(int argc, char** argv) {
       g_cfg.fail_health = true;
     } else if (key == "--no-slots-endpoint") {
       g_cfg.no_slots_endpoint = true;
+    } else if (key == "--no-completion-endpoint") {
+      g_cfg.no_completion_endpoint = true;
+    } else if (key == "--no-v1-completions-endpoint") {
+      g_cfg.no_v1_completions_endpoint = true;
+    } else if (key == "--no-chat-endpoint") {
+      g_cfg.no_chat_endpoint = true;
     } else if (key == "--slots-shape") {
       if (!take_value(argc, argv, i, arg, val)) return false;
       if (val != "modern" && val != "alt" && val != "strata") {
