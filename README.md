@@ -747,7 +747,8 @@ so this behavior is a tested contract, not a promise.
   step, no third-party script
 - `tests/` — unit + `tests/integration/` scenario suite over real subprocesses
 - `scripts/` — `ci.sh` (gating), `topology-llama.sh` + `smoke-opencode.sh`
-  (manual M5), `tune-check.py` (offline reader for the `--tune=measured` audit)
+  (manual M5), `tune-check.py` (offline reader for the `--tune=measured` audit) and
+  `load-gen.py` (simulated traffic that gives that audit something to say)
 
 ## License
 

@@ -12,3 +12,7 @@ logs/
 
 __pycache__/
 *.pyc
+
+# operator-run audit + load-generation records (repo root by convention)
+audit-*.jsonl
+loadgen-*.jsonl
