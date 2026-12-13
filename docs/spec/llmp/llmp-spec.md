@@ -685,7 +685,9 @@ explanation, stamped by the selection loop as a read-only byproduct (never an
 input to it): `via` names the knowledge that priced the winner (`hot` bin,
 `belief` posterior, `prior` formula), `price` is the winner's score — **predicted
 tok/s for the WHOLE TURN**, §7.1's `tokens_est ÷ (tokens_est÷tps + t_pre + t_que)`,
-with `× exp(C·σ)` when belief-priced — `runner` + `ratio` the box it beat and by
+with `× exp(C·σ)` when belief-priced, and `× --warm-penalty` while the winner
+holds ANOTHER session's cache inside `--cache-reserve` (§7.1's reservation, post-multiplied
+on the finished score) — `runner` + `ratio` the box it beat and by
 how much, and `alt_hint` / `alt_rr` what the naive baselines' box would have been
 worth **under the same
 score**: the static hint argmax `speed/(active+1)` (the operator's words priced at
@@ -697,7 +699,15 @@ conclusion: `price` is a TURN rate while `done.tps` is the backend's DECODE rate
 so on any fleet that prefills `tps` beats `price` and calling that a bias would be
 reading one's own confusion — and because `t_pre`/`t_que` are not themselves
 stamped, the decode rate a score implies is only recoverable as a LOWER bound
-(`price` is that bound with no overhead removed at all). `scripts/tune-check.py`
+(`price` is that bound with no overhead removed at all). The reservation factor is
+the term most likely to be mistaken for a belief error, because a box with more
+slots than the fleet has sessions applies it to nearly every placement — it is the
+normal state of a busy fleet, not an edge case. The factor is not stamped, but
+`warm_holder` is whichever session most recently admitted or released on that box,
+which is exactly what the `start` and `done` records ARE, so a reader can rebuild
+it from the stream: `scripts/tune-check.py` does and divides it out before
+inverting, printing how many of its rows were penalty-priced and how many sit on a
+box whose holder predates the log (unknowable, so left uncorrected).
 is the reference reader: it states the bound, and keeps the inference-free
 comparisons (probe vs solo `tps`, price vs `tokens ÷ dur_ms`) separate from it.
 These per-decision numbers are the audit's cheap half; the ledger half

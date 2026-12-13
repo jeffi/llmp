@@ -269,7 +269,8 @@ struct TuneStamp {
   BackendId runner = 0;     // second-best candidate (0 = no rival)
   std::string runner_name;  // resolved while L3 is held
   double ratio = 0.0;       // winner ÷ second score (0 = no rival)
-  double price = 0.0;       // winner's score (predicted tok/s)
+  double price = 0.0;       // winner's score: predicted tok/s of the WHOLE TURN,
+                            // reservation factor already multiplied in (§5.6)
   double alt_hint = 0.0;    // static-hint argmax's box, same scoring
   double alt_rr = 0.0;      // round-robin continuation's box, same scoring
   bool div_hint = false;    // hint argmax ≠ winner

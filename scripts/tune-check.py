@@ -66,7 +66,7 @@ The tables:
                    placement charged. probe/solo near 1 says the box is steady;
                    bound below both says the tuner pays for credit it no longer
                    needs.
-  TURN-LEVEL       price vs tokens÷dur_ms: same denominators, no inversion at
+  TURN-LEVEL       score vs tokens÷dur_ms: same denominators, no inversion at
                    all, so it cross-checks the arithmetic above. Needs honest
                    wall clock: a mock that answers instantly has dur_ms≈0 and
                    this table says so and skips.
@@ -82,6 +82,24 @@ then inflated by that same factor, i.e. reads HIGH), and tokens_est's cold
 default 128. tokens_est itself is the deployment's generated-length EWMA, which
 is not stamped, so it is reconstructed here from the log's own completions —
 `--tokens-est` pins it if you would rather assert it.
+
+THE FACTOR THAT DOMINATES A BUSY FLEET. §7.1 multiplies the whole score by
+`--warm-penalty` (0.25) while a backend holds ANOTHER session's cache inside
+`--cache-reserve` (600 s), so `tune.price` is that penalty-times-rate product
+and the log never stamps the factor. On a box with more slots than one session
+needs, that is not a rare case: a busy fleet pays it nearly everywhere, and a
+reader that ignores it reports the RESERVATION as a 4× belief bias — including
+the trend table, where a shift in how contended the fleet is reads as the
+belief "diverging". So the factor is reconstructed from the log's own `start`
+and `done` records (warm_holder is the session of the box's most recent admit or
+release, which is exactly what those two events are) and divided out before any
+inversion; `--warm-penalty 1` turns the reconstruction off. Two honesty limits
+come with it: the first placement the log shows on a box cannot be classified
+(that session may have arrived before the log opened), and a release path that
+emitted no `done` moved warm_holder without saying so. Both are counted, and the
+share of each table's rows that were penalty-priced is printed beside it,
+because a group where every row is penalty-priced is a group whose `price floor`
+says nothing about the rate behind it.
 
 Read the circularity honestly too: both numbers come from the box's own
 `timings`, so a ratio near 1 says the tuner tracks the box's accounting. That
@@ -101,6 +119,9 @@ from collections import defaultdict
 
 K_DEFAULT_TOKENS_EST = 128.0   # policy.cpp: no generated-length history yet
 K_OPTIMISM_C = 0.5             # policy.cpp: belief-priced score ×= exp(C·σ)
+K_CACHE_RESERVE_S = 600.0      # --cache-reserve: how long a box stays reserved (§7.1)
+K_WARM_PENALTY = 0.25          # --warm-penalty: the factor on the SCORE when another
+                               # session holds that box's cache inside the reservation
 
 
 class Counter(dict):
@@ -164,12 +185,14 @@ class Pair:
     """One completed request whose placement was stamped, reduced to what the
     audit can actually support: what the tuner believed, and what the box did."""
 
-    __slots__ = ("t", "t_end", "session", "backend", "via", "price", "alt_hint",
-                 "alt_rr", "div_hint", "div_rr", "stream", "tps", "k_admit",
-                 "k_end", "tokens", "prompt_ms", "prompt_n", "cache_n", "dur_ms",
-                 "ttft_ms", "believed", "why_no_belief", "sensitivity")
+    __slots__ = ("t", "t_end", "session", "backend", "via", "price", "penalty",
+                 "score", "warm_state", "warm_age", "alt_hint", "alt_rr", "div_hint",
+                 "div_rr", "stream", "tps", "k_admit", "k_end", "tokens", "prompt_ms",
+                 "prompt_n", "cache_n", "dur_ms", "ttft_ms", "believed",
+                 "why_no_belief", "sensitivity")
 
-    def __init__(self, start, done, tokens_est, sigma=None, max_sens=0.5):
+    def __init__(self, start, done, tokens_est, sigma=None, max_sens=0.5,
+                 warm_penalty=K_WARM_PENALTY):
         tune = start.get("tune") or {}
         self.t = parse_ts(start)
         self.t_end = parse_ts(done)
@@ -177,6 +200,14 @@ class Pair:
         self.backend = done.get("backend", "")
         self.via = tune.get("via", "?")
         self.price = float(tune.get("price") or 0.0)
+        # §7.1's warm-slot reservation multiplies the WHOLE score, so the stamped
+        # price is penalty × rate. `pair()` reconstructed which factor was in force
+        # from the log's own placement stream ("held" = another session held it).
+        self.warm_state = start.get("_warm", "unknown")
+        self.warm_age = start.get("_warm_age")
+        self.penalty = warm_penalty if (self.warm_state == "held"
+                                        and warm_penalty > 0.0) else 1.0
+        self.score = self.price / self.penalty if self.price > 0 else self.price
         self.alt_hint = tune.get("alt_hint")
         self.alt_rr = tune.get("alt_rr")
         self.div_hint = bool(tune.get("div_hint"))
@@ -199,13 +230,15 @@ class Pair:
         tuner believed, in the realized number's units — or no bound at all, when
         the subtraction that produces it would be telling a story.
 
-        Overhead is positive, so price ≤ tps. Subtracting the prefill the box
+        Overhead is positive, so score ≤ tps. Subtracting the prefill the box
         REPORTED (prompt_ms) recovers the belief exactly only when the box reused
         what llmp's affinity index predicted; it subtracts too LITTLE when the box
         reused MORE than the bytes÷4 estimate of the uncached remainder — the
         ordinary case on a prefix-caching box — leaving the bound loose BELOW the
-        truth rather than above it. `t_que` and the warm-slot penalty sit inside
-        `price` too and push the same way.
+        truth rather than above it. `t_que` sits inside the score too and pushes the
+        same way. The warm-slot penalty does NOT: it multiplies the finished score,
+        so it is divided out first (`self.score`) instead of being mistaken for a
+        4× error in the rate.
 
         The bound is a difference of two quantities that can nearly cancel, so its
         RELIABILITY is what must be gated, not its size: with T = tokens_est/price
@@ -220,7 +253,7 @@ class Pair:
         if self.price <= 0 or tokens_est <= 0:
             return None, "no tokens_est", None
         opt = math.exp(K_OPTIMISM_C * sigma) if (sigma and self.via == "belief") else 1.0
-        turn = tokens_est / (self.price / opt)
+        turn = tokens_est / (self.score / opt)
         prefill = self.prompt_ms / 1000.0
         rem = turn - prefill
         if rem <= 0:
@@ -258,7 +291,8 @@ def load(path):
     return events, logs, torn
 
 
-def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens):
+def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens,
+         cache_reserve=K_CACHE_RESERVE_S, warm_penalty=K_WARM_PENALTY):
     """Match starts to dones, reconstruct tokens_est as it evolved, and collect
     the audit's one-way facts (probes, trust flips, fits, migrations)."""
     pending = defaultdict(list)          # session -> [(seq, start)] unmatched
@@ -267,9 +301,34 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens):
     probes = defaultdict(lambda: {"ok": 0, "fail": 0, "tps": [], "err": Counter()})
     trust, fits, migrations = [], [], []
     history = []                         # completed token counts, in order
+    holder = {}                          # backend -> (t, session): §7.1 warm_holder
 
     for rec in events:
         ev = rec["ev"]
+        # The warm-slot reservation (§7.1) is per BACKEND, and its holder is whichever
+        # session most recently ADMITTED or RELEASED there — which is exactly what a
+        # `start` and a `done` record ARE. The score is stamped with the penalty
+        # already multiplied in and never with the factor, so this reconstruction is
+        # the only way a reader can tell a rate belief from a cache reservation.
+        if ev in ("start", "done") and rec.get("backend") is not None:
+            at, be = parse_ts(rec), rec["backend"]
+            if at is not None:
+                if ev == "start":
+                    prior = holder.get(be)
+                    if prior is None:
+                        # A box may have held a session before the log opened.
+                        rec["_warm"], rec["_warm_age"] = "unknown", None
+                    elif prior[1] == rec.get("session"):
+                        rec["_warm"], rec["_warm_age"] = "own", at - prior[0]
+                    else:
+                        age = at - prior[0]
+                        # --cache-reserve 0 on the proxy means NO reservation at all
+                        # (the factor is 1.0 regardless of age), so "held" must never
+                        # fire there — not even for a placement in the same second.
+                        in_window = cache_reserve > 0.0 and age <= cache_reserve
+                        rec["_warm"] = "held" if in_window else "expired"
+                        rec["_warm_age"] = age
+                holder[be] = (at, rec.get("session"))
         if ev == "start":
             pending[rec.get("session", "")].append((rec.get("seq", 0), rec))
         elif ev == "done":
@@ -318,7 +377,7 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens):
             if est is None:
                 est = (sum(history[-len_window:]) / len(history[-len_window:])
                        if len(history) >= 1 else K_DEFAULT_TOKENS_EST)
-            p = Pair(start, rec, est, sigma, max_sens)
+            p = Pair(start, rec, est, sigma, max_sens, warm_penalty)
             if p.believed is None:
                 not_invertible[p.why_no_belief] += 1
             else:
@@ -349,10 +408,12 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens):
 
 
 def group_stats(pairs, key):
-    """Believed-bound vs realized, per group. `floor` is the raw price, the bound
-    with no overhead removed at all; `believed` is the bound after subtracting the
-    box's own reported prefill. Both are LOWER bounds on the same quantity, so
-    believed ≥ floor always, and a ratio above 1.00 needs no caveat."""
+    """Believed-bound vs realized, per group. `floor` is the raw price as stamped;
+    `believed` is what it becomes once the warm-reservation factor is divided out and
+    the box's own reported prefill subtracted. It stays a LOWER bound on the rate, so
+    believed ≥ floor holds once the rows are penalty-free, and a ratio above 1.00
+    needs no caveat. `held` is the share of rows that were penalty-priced: a group at
+    100% is one whose floor says nothing about the rate under it."""
     groups = defaultdict(list)
     for p in pairs:
         groups[key(p)].append(p)
@@ -365,6 +426,7 @@ def group_stats(pairs, key):
                      "believed": med(p.believed for p in g),
                      "real": med(p.tps for p in g),
                      "ratio": med(ratios),
+                     "held": 100.0 * sum(1 for p in g if p.penalty != 1.0) / len(g),
                      "p10": pctl(ratios, 0.10), "p90": pctl(ratios, 0.90)})
     return rows
 
@@ -390,6 +452,7 @@ def windows(pairs, count):
                         "floor": med(p.price for p in g),
                         "believed": med(p.believed for p in g),
                         "real": med(p.tps for p in g), "ratio": med(r),
+                        "held": 100.0 * sum(1 for p in g if p.penalty != 1.0) / len(g),
                         "lo": pctl(r, 0.10), "hi": pctl(r, 0.90)})
     else:
         step = max(1, len(pairs) // count)
@@ -399,6 +462,7 @@ def windows(pairs, count):
             out.append({"label": f"#{i + 1}-{i + len(g)}", "mode": "count",
                         "n": len(g), "believed": med(p.believed for p in g),
                         "real": med(p.tps for p in g), "ratio": med(r),
+                        "held": 100.0 * sum(1 for p in g if p.penalty != 1.0) / len(g),
                         "lo": pctl(r, 0.10), "hi": pctl(r, 0.90)})
     return out if len(out) >= 2 else []
 
@@ -424,11 +488,20 @@ def verdict(ratio_, n, thin):
     return f"mildly under the box ({(ratio_ - 1) * 100:+.0f}%)"
 
 
-def trend_words(suggest, first, last):
+def trend_words(suggest, first, last, n=0, thin=8):
     """Converging, diverging or settled: the sentence that decides whether a
-    pooled bias is a fact about the estimator or a record of it learning."""
+    pooled bias is a fact about the estimator or a record of it learning.
+
+    A trend needs enough SAMPLES PER WINDOW to survive one slow request, so a thin
+    box is told to stay quiet: three windows over six completions is three medians of
+    two requests each, and calling that "losing touch" is the tool inventing a story.
+    """
     if first is None or last is None or first is last:
         return "too few pairs to see a trend"
+    if n < 3 * thin:
+        return (f"unreadable on {n} pair(s): ~{max(1, n // 3)} per window. "
+                f"Judge the pooled\n  numbers, or drive more traffic "
+                f"(scripts/load-gen.py) to fill the windows")
     if abs(last - 1.0) <= 0.05 and abs(first - 1.0) > 0.10:
         return ("CONVERGING: the ratio reached 1.00, so the pooled numbers below are\n"
                 f"  the estimate's own education, not its bias. Judge the tail: {suggest}")
@@ -491,8 +564,22 @@ def main():
                     help="divide the tier's exp(C·σ) optimism out of belief-priced "
                          "scores, using σ from /stats measured.sigma_log; without it "
                          "those rows read HIGH by exp(%s·σ)" % K_OPTIMISM_C)
+    ap.add_argument("--cache-reserve", type=float, default=K_CACHE_RESERVE_S,
+                    metavar="SEC", help=f"the proxy's --cache-reserve (default "
+                    f"{K_CACHE_RESERVE_S:.0f}): a box stays reserved to the session that\n"
+                    "  last used it for this long, and everyone else's score is penalized")
+    ap.add_argument("--warm-penalty", type=float, default=K_WARM_PENALTY, metavar="F",
+                    help=f"the proxy's --warm-penalty (default {K_WARM_PENALTY}): the "
+                         "factor on the\n  score while another session holds that box. "
+                         "1.0 turns the correction\n  off and prints the stamped price as "
+                         "the belief, which is what a\n  busy fleet will read as a "
+                         f"≈{1.0 / K_WARM_PENALTY:.0f}× under-call")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     args = ap.parse_args()
+    if args.warm_penalty <= 0.0:
+        # Dividing by a zero penalty is not "no penalty", it is a crash or a NaN
+        # table, and an operator reaching for 0 means "turn this off".
+        ap.error("--warm-penalty must be > 0 (use 1.0 to disable the correction)")
 
     try:
         events, log_lines, torn = load(args.log)
@@ -503,7 +590,8 @@ def main():
     (pairs, probes, trust, fits, migrations, attempts_unseen, unstamped,
      done_no_start, not_invertible) = pair(
         events, args.min_tokens, max(1, args.len_window), args.tokens_est,
-        args.sigma, max(0.0, args.max_sensitivity))
+        args.sigma, max(0.0, args.max_sensitivity), max(0.0, args.cache_reserve),
+        args.warm_penalty)
 
     if args.backend:
         pairs = [p for p in pairs if p.backend == args.backend]
@@ -545,8 +633,13 @@ def main():
         g = sorted((p for p in pairs if p.backend == be), key=lambda p: p.t_end or 0.0)
         w = windows(g, max(2, min(args.windows, len(g) // 2))) if len(g) >= 4 else []
         trends.append({"backend": be, "n": len(g), "windows": w,
-                       "trend": trend_words(suggest, w[0]["ratio"], w[-1]["ratio"])
+                       "held": 100.0 * sum(1 for x in g if x.penalty != 1.0) / len(g),
+                       "trend": trend_words(suggest, w[0]["ratio"], w[-1]["ratio"],
+                                            len(g), args.thin)
                        if len(w) >= 2 else "too few pairs for a trend"})
+
+    held = sum(1 for p in pairs if p.penalty != 1.0)
+    unk = sum(1 for p in pairs if p.warm_state == "unknown")
 
     if args.json:
         print(json.dumps({
@@ -555,6 +648,8 @@ def main():
             "attempts_without_completion": attempts_unseen,
             "not_invertible": dict(not_invertible),
             "sigma": args.sigma, "tokens_est": args.tokens_est,
+            "warm_penalty": args.warm_penalty, "cache_reserve_s": args.cache_reserve,
+            "pairs_penalty_priced": held, "pairs_holder_unknown": unk,
             "decode_by_backend": group_stats(pairs, lambda p: p.backend),
             "decode_by_via": group_stats(pairs, lambda p: p.via),
             "decode_by_k": group_stats(pairs, lambda p: p.k_admit),
@@ -581,6 +676,18 @@ def main():
     else:
         print(f"  belief-priced rows still carry the tier's optimism multiplier "
               f"exp({K_OPTIMISM_C}·σ): they read HIGH by that factor")
+    if args.warm_penalty == 1.0:
+        print("  warm-reservation correction OFF (--warm-penalty 1): every number below is\n"
+              "  the STAMPED score against a decode rate, so on a fleet where sessions\n"
+              "  share boxes the reservation factor is inside the ratio, not the belief")
+    else:
+        print(f"  warm reservation reconstructed from the log's own placements: "
+              f"{held}/{len(pairs)}\n  pair(s) were scored ×{args.warm_penalty:g} "
+              f"(another session held that box within "
+              f"{args.cache_reserve:.0f} s) and that factor\n  is divided out before any "
+              f"belief is inferred"
+              + (f"; {unk} placement(s) sit on a box whose holder\n"
+                 f"  predates the log, so they stay uncorrected." if unk else "."))
     if not_invertible:
         print("  no belief recoverable for "
               + ", ".join(f"{v} row(s) whose {k}" for k, v in sorted(not_invertible.items()))
@@ -592,29 +699,33 @@ def main():
               f"{unstamped} unstamped start(s)")
 
     hdr = ["group", "n", "price floor", "believed tok/s", "real tok/s",
-           "believed/real", "p10", "p90", "reading"]
-    al = ["l", "r", "r", "r", "r", "r", "r", "r", "l"]
+           "believed/real", "p10", "p90", "held", "reading"]
+    al = ["l", "r", "r", "r", "r", "r", "r", "r", "r", "l"]
 
     print("\nOVER TIME — believed÷realized in windows across each box's OWN pairs,\n"
           "earliest first. Read this BEFORE the pooled tables, for two reasons. A\n"
           "belief LEARNS, so a log holding a cold start averages the estimate's own\n"
           "education into its bias. And a fleet-level ratio is a MIX: it moves when\n"
           "the busy hour moves to different hardware, with no belief moving at all.")
-    print(table(["backend", "n", "believed/real across the log", "trend"],
+    print(table(["backend", "n", "believed/real across the log", "held", "trend"],
                 [[t["backend"], t["n"],
                   " ".join(fmt(x["ratio"], 2) + ("" if x["mode"] == "time" else "*")
                            for x in t["windows"]) or "—",
-                  t["trend"]] for t in trends], ["l", "r", "l", "l"]))
+                  f"{t['held']:.0f}%", t["trend"]] for t in trends],
+                ["l", "r", "l", "r", "l"]))
     if any(x["mode"] == "count" for t in trends for x in t["windows"]):
         print("  (* = that box's pairs share fewer distinct seconds than there are\n"
               "  windows, so its row is ordered by arrival, not by time)")
 
     for title, key, note in (
             ("DECODE-LEVEL — by backend", lambda p: p.backend,
-             "  `price floor` is the score as stamped; `believed` is what it becomes\n"
-             "  once the box's own reported prefill is taken back out. Both are LOWER\n"
-             "  bounds, so over 1.00 is a finding and under it is not yet one. Every k\n"
-             "  and moment pooled — read OVER TIME and the k table before this one."),
+             "  `price floor` is the score as STAMPED, reservation factor still inside\n"
+             "  it; `believed` is what it becomes once that factor is divided out and\n"
+             "  the box's own reported prefill is taken back out. Both are LOWER\n"
+             "  bounds, so over 1.00 is a finding and under it is not yet one. `held` is\n"
+             "  the share of rows the reservation was applied to: a group at 100% is one\n"
+             "  whose floor says nothing about the rate under it. Every k and moment\n"
+             "  pooled — read OVER TIME and the k table before this one."),
             ("DECODE-LEVEL — by what sourced the rate (tune.via)", lambda p: p.via,
              "  hot = a k-bin with enough samples (so the row measures the EWMA's\n"
              "  RECENCY, both sides being the same field); belief = the posterior, the\n"
@@ -627,7 +738,8 @@ def main():
         print(note)
         print(table(hdr, [[r["group"], r["n"], fmt(r["floor"]), fmt(r["believed"]),
                            fmt(r["real"]), fmt(r["ratio"], 2), fmt(r["p10"], 2),
-                           fmt(r["p90"], 2), verdict(r["ratio"], r["n"], args.thin)]
+                           fmt(r["p90"], 2), f"{r['held']:.0f}%",
+                           verdict(r["ratio"], r["n"], args.thin)]
                           for r in group_stats(pairs, key)], al))
 
     solo = [p for p in pairs if p.k_admit == 1 and p.k_end == 1]
@@ -706,18 +818,18 @@ def main():
                   "  unobservable here — it is not wrong, it is unseen.")
 
     honest = [p for p in pairs if p.dur_ms > 0]
-    print("\nTURN-LEVEL — the cross-check that needs no inversion: price against")
-    print("tokens÷dur_ms, both the whole turn. If DECODE-LEVEL and this disagree, the")
-    print("inversion's invisible terms (queue wait, warm penalty) or the box's own")
-    print("prefill report is the thing to doubt.")
+    print("\nTURN-LEVEL — the cross-check that needs no inversion: the score (reservation")
+    print("factor divided out, same as DECODE-LEVEL) against tokens÷dur_ms, both the whole")
+    print("turn. If DECODE-LEVEL and this disagree, the inversion's remaining invisible")
+    print("term — queue wait — or the box's own prefill report is the thing to doubt.")
     if len(honest) >= 2:
         rows = []
         for be in sorted({p.backend for p in honest}):
             g = [p for p in honest if p.backend == be]
             turn = med(p.tokens / (p.dur_ms / 1000.0) for p in g)
-            rows.append([be, len(g), fmt(med(p.price for p in g)), fmt(turn),
-                         fmt(ratio(med(p.price for p in g), turn), 2)])
-        print(table(["backend", "n", "price tok/s", "turn tok/s", "price/turn"], rows,
+            rows.append([be, len(g), fmt(med(p.score for p in g)), fmt(turn),
+                         fmt(ratio(med(p.score for p in g), turn), 2)])
+        print(table(["backend", "n", "score tok/s", "turn tok/s", "score/turn"], rows,
                     ["l", "r", "r", "r", "r"]))
     else:
         print(f"  skipped: {len(honest)} of {len(pairs)} pairs carry a nonzero dur_ms. A")
@@ -729,8 +841,10 @@ def main():
     if hint or rr:
         print("\nQUOTED, NOT BILLED — what the same requests were worth in the boxes the")
         print("naive policies would have chosen, priced by the scores that decided. The")
-        print("tier's own beliefs price those worlds, so read it as indicative; the")
-        print("model-free fact is the last column: how often it WOULD have differed.")
+        print("tier's own beliefs price those worlds, so read it as indicative; both")
+        print("sides are QUOTED AS BILLED, reservation factor still inside (which box")
+        print("held whose cache offline is unknowable for a candidate that never ran).")
+        print("The model-free fact is the last column: how often it WOULD have differed.")
         rows = []
         if hint:
             rows.append(["hint argmax", len(hint), fmt(med(p.price for p in hint)),

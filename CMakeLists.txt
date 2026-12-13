@@ -4,7 +4,7 @@
 # — "violations fail review".
 
 cmake_minimum_required(VERSION 3.25)
-project(llmp VERSION 0.5.4 LANGUAGES CXX)
+project(llmp VERSION 0.5.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -236,6 +236,23 @@ foreach(choreo test_mockllama_pow test_tune_measured test_audit_measured)
     set_tests_properties(${choreo} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()
+
+# test_concurrency_sweep releases ONE parked request at a time and requires that
+# exact client's socket to show the completion inside latency(kSlackMs)=64 s at CI
+# slack. Nothing in that window is its own work — mockllama is HELD, so all of the
+# time is scheduling — which makes it the suite with the least tolerance for a
+# sibling. Observed on run 49150818899 (macOS gate, ASan pass under --parallel):
+# the FIRST release's gate expired with `client 0 never completed` after 65 s while
+# other fleet suites' fleets and header_purity's compiles shared the runner's few
+# cores, against 5 clean local TSan runs of the same binary at 23 s each (two of
+# them on a host saturated with spinners, which does not reproduce it: the crawl is
+# scheduling, not CPU demand). That is the shape ci.sh already documents — "the
+# suite's requests crawled ~80 s each (vs ~1 s of mock work)". Same doctrine as the
+# tune suites above: isolate the measurement, do not widen a bound that is doing its
+# job.
+if(TEST test_concurrency_sweep)
+  set_tests_properties(test_concurrency_sweep PROPERTIES RUN_SERIAL TRUE)
+endif()
 
 # The measured suite is EIGHT full fleets with seconds of choreography each
 # (metrics cadence, dwell, trust gates) — under the CI slack it legitimately
