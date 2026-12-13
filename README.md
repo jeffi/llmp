@@ -392,7 +392,7 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.5.3", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.5.4", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,
@@ -747,7 +747,8 @@ so this behavior is a tested contract, not a promise.
   step, no third-party script
 - `tests/` — unit + `tests/integration/` scenario suite over real subprocesses
 - `scripts/` — `ci.sh` (gating), `topology-llama.sh` + `smoke-opencode.sh`
-  (manual M5), `tune-check.py` (offline reader for the `--tune=measured` audit)
+  (manual M5), `tune-check.py` (offline reader for the `--tune=measured` audit) and
+  `load-gen.py` (simulated traffic that gives that audit something to say)
 
 ## License
 

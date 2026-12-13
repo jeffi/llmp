@@ -223,6 +223,26 @@ llmp --backend jaguar=http://127.0.0.1:18001,slots=2,speed=2.0 \
 
 - RAM budget: 3 × ~3 GB model + KV ≈ 12–15 GB — safe. Small model choice:
   Qwen3-4B Q4_K_M or llama3.2-3B (fast Metal prefill for cache experiments).
+- `scripts/load-gen.py`: simulated multi-user traffic against a LIVE proxy, for the
+  audits no unit mock can produce — several concurrencies lived at once, output
+  lengths across a range, and prefix reuse (a growing conversation resolves to the
+  SAME digest-derived session, §6.4, so `bind reason=prefix` and `cache_n` appear).
+  Four archetypes (chatter / poller / rag / oneshot), each because an audit table
+  needs its shape; a PHASE PLAN walks in-flight count over `--duration` (default
+  30m) because a flat load leaves r(k) unmeasured and the fitted curve stays the
+  formula's guess; content is written by the fleet itself, then asked about. It
+  pairs with `scripts/tune-check.py`, and its `--manifest` is the join to the JSONL
+  audit. That join needs two things the client is normally given neither of: the
+  audit's `session` is digest-derived (§6.4, no request header carries it), so the
+  key is `req_bytes` — and the proxy's `X-LLMP-Backend` RESPONSE header supplies the
+  placement, which turns `(bytes, maybe)` into `(bytes, backend)`. The manifest also
+  records the client-side `usage` (`prompt_tokens_details.cached_tokens`) and the
+  box's own `timings`: the independent witness the tier's byte-based estimates have
+  none. Both load-shaping controls fail silently rather than loudly, which is why
+  they are stated as invariants: the phase plan is enforced (a worker naps when the
+  target is already in flight) and `--users` bounds SIMULTANEOUS users (a retired
+  session frees its slot), or a long run quietly drifts to no load at all and the
+  audit reads as a box the tuner failed to learn from.
 - `scripts/smoke-opencode.sh`: configures a `~/.config/opencode` provider entry
   (`options.baseURL` → llmp) and drives 3 concurrent `opencode run` sessions with
   growing prompts; human-observed acceptance: TTFT drops on 2nd turn, `/stats`

@@ -351,3 +351,16 @@ multiplier using the σ `/stats` publishes). Read the trend table before the
 pooled ones: a log that contains a cold start averages the estimate's own
 education into its bias, and a converged tier gets accused of prices it no
 longer charges.
+
+Filling that audit on real hardware is `scripts/load-gen.py`, and it exists because
+the tier's own evidence is shape-sensitive in ways a mock fleet cannot supply: the
+concurrency curve needs several k values actually LIVED (a phase plan walks the
+in-flight count so each priced k gets traffic), the noise gate needs short
+completions to be seen discarding them, and the prefill term needs prefix reuse — a
+growing conversation resolves to the same digest-derived session (§6.4), which is
+what makes `cache_n` and `bind reason=prefix` appear at all. Its manifest carries
+the client-side `usage.prompt_tokens_details.cached_tokens` and the backend's
+`timings`, and the placement the proxy returned in `X-LLMP-Backend`, so the box's own
+accounting sits beside the tier's byte-based estimate of the same fact — the
+comparison the reader's bound cannot make on its own, at the granularity of one
+request rather than one pooled table.
