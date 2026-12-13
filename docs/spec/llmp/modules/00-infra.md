@@ -44,7 +44,8 @@ llmp/
 ├── scripts/
 │   ├── ci.sh                   # configure+build+ctest, both compilers if present
 │   ├── topology-llama.sh       # real llama.cpp jaguar/taddy topology (M5)
-│   └── smoke-opencode.sh       # manual OpenCode acceptance (M5)
+│   ├── smoke-opencode.sh       # manual OpenCode acceptance (M5)
+│   └── tune-check.py           # offline reader for the --tune=measured audit
 └── README.md
 ```
 

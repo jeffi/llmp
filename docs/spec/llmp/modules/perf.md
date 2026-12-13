@@ -326,3 +326,28 @@ formed — while its neighbour, on the same scheduler, is asked, adopts the
 answer and reaches its trust gate (the silence is the latch, not a dead
 ticker; and a neighbour whose belief became trusted correctly stops being
 asked, which is why the pin is the trust record rather than a probe count).
+
+The audit has an OFFLINE reader, and it exists because the audit's two numbers
+are not the same quantity. `scripts/tune-check.py` pairs a stamped `start` with
+its `done` and asks whether the tier's belief matched the box — but §7.1's score
+is `tokens_est ÷ (tokens_est÷tps + t_pre + t_que)`, the rate of the WHOLE TURN
+(times `exp(C·σ_log)` when belief-priced), while `done.tps` is the backend's
+DECODE rate. So `tps` beating `price` is arithmetic on any fleet that prefills,
+and a checker that called it optimism would be reporting its own units error —
+as would one that "fixed" it by inverting the discount, because `t_pre` is
+llmp's bytes÷4 estimate of the prefix ITS affinity index matched, which is not
+the prefill the box actually paid (its `prompt_ms`, the only prefill the log
+carries): on a prefix-caching box the two differ several-fold. What the log
+DOES support is a theorem — overhead is positive, so `price ≤ tps` and
+equality holds only on an all-cached idle box — and the tool reports the belief
+as that bound, with the inference-free comparisons kept separate: probe tok/s
+versus `k_admit == k_end == 1` tok/s (the quiet box against the busy one, no
+inference in either), `price` versus `tokens ÷ dur_ms` (turn over turn), and α̂
+from realized r(k) against the tier's own last `fit` record, which is the one
+curve verdict obtainable from traffic alone. `tokens_est` is not stamped either,
+so it is reconstructed per decision from the log's own prior completions rather
+than assumed (`--tokens-est` asserts it; `--sigma` removes the optimism
+multiplier using the σ `/stats` publishes). Read the trend table before the
+pooled ones: a log that contains a cold start averages the estimate's own
+education into its bias, and a converged tier gets accused of prices it no
+longer charges.
