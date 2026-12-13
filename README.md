@@ -370,8 +370,13 @@ Notes on the non-obvious parts:
   `tune.price` is the predicted rate of the whole TURN (prefill of the uncached
   prompt included), while `done.tps` is the backend's DECODE rate, so a raw
   `tps`/`price` ratio above 1 on a fleet that prefills is arithmetic, not
-  optimism; the tool states the belief as the bound the log actually supports
-  and keeps the inference-free checks beside it. A failed `probe` says why in
+  optimism. Neither is the score's `--warm-penalty` multiplier: while a box holds
+  another session's cache inside `--cache-reserve` its score is ×0.25, and on a box
+  with more slots than the fleet has sessions that is nearly every request — so the
+  tool rebuilds that factor from the log's own placements and divides it out before
+  reporting a bias (it prints the share of rows it did, and `--warm-penalty 1` leaves
+  it in). What remains is the belief as the bound the log actually supports, with the
+  inference-free checks kept beside it. A failed `probe` says why in
   the noun that matters:
   llmp finds out which generation surface a build answers (`/completion`,
   `/v1/completions`, or the chat route) and remembers it, and a build with

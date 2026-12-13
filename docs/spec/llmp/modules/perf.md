@@ -352,6 +352,24 @@ pooled ones: a log that contains a cold start averages the estimate's own
 education into its bias, and a converged tier gets accused of prices it no
 longer charges.
 
+A THIRD MULTIPLIER sits inside `price` and dominates a busy fleet: §7.1's warm
+reservation post-multiplies the finished score by `--warm-penalty` (0.25) while a
+backend holds ANOTHER session's cache inside `--cache-reserve` (600 s). The log
+stamps the product and never the factor, so a reader that ignores it reports the
+RESERVATION as a belief bias — and on a box with more slots than the fleet has
+sessions that is not an edge case but the ordinary state, which the trend table
+inherits: a shift in how contended the fleet is reads as a belief "diverging".
+`warm_holder` is the session of a box's most recent admit or release, which is what
+`start` and `done` records ARE, so the reader rebuilds the factor from the stream and
+divides it out before inverting anything (`--warm-penalty 1` leaves it in, and
+`--cache-reserve` must match what the proxy was told). Two limits travel with the
+reconstruction: who held a box before the log opened is unknowable, and a release
+that emitted no `done` moved the holder silently. Both are counted and printed, as is
+each table's share of penalty-priced rows — a group at 100% is a group whose stamped
+price says nothing at all about the rate beneath it. A trend needs samples per window
+too, so a box whose windows hold a couple of completions is told to stay quiet rather
+than handed a verdict about losing touch.
+
 Filling that audit on real hardware is `scripts/load-gen.py`, and it exists because
 the tier's own evidence is shape-sensitive in ways a mock fleet cannot supply: the
 concurrency curve needs several k values actually LIVED (a phase plan walks the
