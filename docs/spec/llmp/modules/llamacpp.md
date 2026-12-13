@@ -384,6 +384,47 @@ invent sentinels for.
   - `chat_template` (~94% of the fleet's body) is never copied out of the
     parse, so a reader of `/stats` cannot tell whether the backend sent 600 B
     or 11 KB — only the ~600 B of facts exists past the adapter boundary.
+- **The idle rate probe discovers its route (v0.5.2).** `Adapter::probe_decode`
+  is the only place llmp WRITES a request instead of relaying one, so it has to
+  know a route — and llmp knows no such thing anywhere else: a proxied request's
+  path is the client's, relayed verbatim (spec §8's prefix-join is identity in
+  v1), and the backend's self-descriptions (`/health`, `/props`, `/metrics`)
+  name no routes at all (checked against the live fleet's documents). llama.cpp
+  is not one route table either: stock answers the legacy `/completion`;
+  the live wrapper (measured 2026-12-12) answers `/completion`,
+  `/v1/completions`, `/tokenize` and `/apply-template` with
+  `{"error":{"message":"not found"}}` and generates only on
+  `/v1/chat/completions`. v0.5.1 assumed stock and logged `probe <be> FAILED
+  (HTTP 404)` at every `--probe-interval` on all four boxes — honest output,
+  useless question. So the probe walks a ladder ordered by what the ASK costs:
+  `/completion` (raw prompt: no template, no conversation, no slot),
+  `/v1/completions` (same ask, modern surface), `/v1/chat/completions` (the
+  route real traffic already proved, at the price of a templated prefill and one
+  synthetic conversation parked in a slot). The body's dialect follows the route
+  (`n_predict` / `max_tokens` / `messages`+`max_tokens`), and NO dialect sends
+  `model`: llama.cpp defaults to the loaded model and rejects a name it does not
+  recognize, so a guessed alias fails for a reason unrelated to routes.
+  - **Only "no such route" advances** (`404`/`405`/`501`). A transport failure
+    or a `400`/`500` ENDS the attempt: the first is a box that is not answering,
+    and walking three routes there would price a wedged backend at 3 ×
+    `--probe-timeout` against a budget spec §8 pins per probe; the second is a
+    route that exists and refused, which two more dialects would only bury.
+  - **The route that answers is latched** (`probe_route_`), so the walk is paid
+    once, and a stale latch (a backend replaced under llmp) is re-found by the
+    same walk on the next probe — a wrong latch costs one slow probe.
+  - **Every route refusing latches `probe_unsupported()`**, the `/props` and
+    `/metrics` discipline (a fact about the build, so one-way): the app's ticker
+    checks it before its cadence gate and stops asking. Four backends at
+    `--probe-interval 5` is a log line per second per box, and an operator
+    reading that cannot see the traffic it is supposed to describe.
+  - **The ladder is one ASK**: `probing.requests` counts the question, not the
+    POSTs, and a call that arrives already latched counts nothing — nothing
+    reached the wire.
+  - **Token count comes from the box, not the ask**: the answer's `timings` (or
+    legacy `timing`) is preferred, and in the wall-clock fallback the rate is
+    priced by `usage.completion_tokens` rather than `--probe-tokens`, because on
+    the chat surface the ask is a CAP — a decode that met EOS early generated 4
+    tokens, and dividing the asked 32 by the window would invent 8x the rate.
 - Control-plane traffic uses dedicated **non-pooled** `probe`/`probe_post`
   conns (§2, bounded by `--probe-timeout`); only the request-path relay
   (proxy → pooled `http::Client`) uses keep-alive pooling. Nothing in this
@@ -492,6 +533,36 @@ http — instead test through mockllama on loopback).
   `test_metrics_live_mockllama` parses the real binary's `--metrics-shape strata`
   bytes and latches once-ever on both stock realities (`none` ⇒ 404,
   `prometheus` ⇒ text/plain).
+- **Rate-probe route ladder (`test_llamacpp_probe.cpp`, v0.5.2)** — discovery:
+  `stock_answers_the_legacy_route_and_the_ladder_never_walks` (the cheap ask
+  answers, so `/v1/completions` and `/v1/chat/completions` are never mentioned —
+  a walk that continued past an answer would park a synthetic conversation in a
+  slot for no information; the body carries `prompt`+`n_predict`+`stream:false`
+  and NO `model` key), `v1_completions_is_the_middle_rung` (the chat surface is
+  the LAST resort, not the first), and
+  `chat_only_wrapper_is_found_once_and_then_latched` (the live wrapper's route
+  table: two refusals then an answer, THREE POSTs counted as ONE
+  `probe_requests`, each route in its own dialect — `messages` reaching chat and
+  no `prompt` there — and the second probe making exactly one request to the
+  latched route). What does NOT advance: `a_route_that_exists_and_refuses_ends_
+  the_attempt` (a 400 names the box's own sentence and latches nothing, while a
+  501 — a compiled-out surface — does advance) and
+  `a_backend_that_never_answers_costs_one_connection` (ConnectRefused: the
+  ladder walks routes, not health, so a wedged box costs one `--probe-timeout`).
+  Latching: `no_probeable_route_latches_and_is_never_asked_again` (the verdict
+  names all three routes and their codes; a second call reaches no route and
+  does not even count as an ask — a `probing` ledger growing on a permanent
+  answer is a ledger lying about work that did not happen) and
+  `a_stale_latch_is_refound_rather_than_trusted` (the route table flips under the
+  latch: one slow probe, re-latch, cheap again). Accounting:
+  `the_wall_fallback_prices_the_tokens_the_box_reports` (no `timings`, `usage`
+  says 4 decoded of the 32 asked ⇒ 4 tok/s, because a chat ask is a CAP; nothing
+  reported ⇒ the ask is the only number; a zero window is a FAILURE, not an
+  infinite rate; `tokens < 1` refuses before the wire). Live leg:
+  `the_ladder_works_on_real_builds_in_both_directions` runs both route tables on
+  the real binary (`--no-completion-endpoint --no-v1-completions-endpoint` is the
+  wrapper; no flags is stock) and checks the rate is the box's own decode
+  accounting rather than the wall clock.
 - **KV panel concurrency (`test_llamacpp_kv_concurrent.cpp`, v0.3, `concurrency`
   label ⇒ runs under TSan)** — `test_kv_reader_vs_writer` (the `/stats` gauge pull
   reads the cache while the poller writes it: an `Ok` entry is never a state/rows

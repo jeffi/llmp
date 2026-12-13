@@ -385,7 +385,12 @@ dashboard label now say `usd_priced` because that is what it is: the older
   the ratio that fired it, a concurrency curve appearing or shifting). Cadence
   bounds them, not a verbosity dial. A probe that failed prints
   `probe <name> FAILED (<err>)`, because an audit that reports only its
-  successes is a brochure. `migrate` truncates the session id like `bind` and
+  successes is a brochure — and since v0.5.2 `<err>` names the right noun: a
+  build with no generation surface llmp can ask prints
+  `probe <name> FAILED (no probeable route: /completion 404, /v1/completions
+  404, /v1/chat/completions 404)`, because the ROUTE was missing rather than the
+  backend, and the ladder that walked it is what knows all three refused
+  (llamacpp §3). `migrate` truncates the session id like `bind` and
   prints the ratio to one decimal.
 - **No ANSI/escape codes unless `isatty(fileno(stderr))`** — no color, no
   CR-redraw, ever; console goldens are plain byte streams, and non-TTY
