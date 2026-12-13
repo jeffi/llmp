@@ -364,7 +364,15 @@ Notes on the non-obvious parts:
   `start` record carries a `tune` object saying why its box won and what the
   naive policies' boxes would have been worth, and the tuner's own actions
   arrive as `probe` / `trust` / `migrate` / `fit` records. Both exist at that
-  tier and nowhere else. A failed `probe` says why in the noun that matters:
+  tier and nowhere else. **`scripts/tune-check.py <that file>`** reads it back
+  and answers "did the tuner's belief match the box?" — per backend, per what
+  sourced the rate, and over time. Note the units it is careful about:
+  `tune.price` is the predicted rate of the whole TURN (prefill of the uncached
+  prompt included), while `done.tps` is the backend's DECODE rate, so a raw
+  `tps`/`price` ratio above 1 on a fleet that prefills is arithmetic, not
+  optimism; the tool states the belief as the bound the log actually supports
+  and keeps the inference-free checks beside it. A failed `probe` says why in
+  the noun that matters:
   llmp finds out which generation surface a build answers (`/completion`,
   `/v1/completions`, or the chat route) and remembers it, and a build with
   none answers once and is then left alone rather than asked again every
@@ -384,7 +392,7 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.5.2", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.5.3", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,
@@ -739,7 +747,7 @@ so this behavior is a tested contract, not a promise.
   step, no third-party script
 - `tests/` — unit + `tests/integration/` scenario suite over real subprocesses
 - `scripts/` — `ci.sh` (gating), `topology-llama.sh` + `smoke-opencode.sh`
-  (manual M5)
+  (manual M5), `tune-check.py` (offline reader for the `--tune=measured` audit)
 
 ## License
 

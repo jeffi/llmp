@@ -683,15 +683,25 @@ the durable audit record, and a trail that omits the tuner's own decisions, its
 discards and its moves is a brochure. `start.tune` is the decision's own
 explanation, stamped by the selection loop as a read-only byproduct (never an
 input to it): `via` names the knowledge that priced the winner (`hot` bin,
-`belief` posterior, `prior` formula), `price` is the winner's score — predicted
-tok/s — `runner` + `ratio` the box it beat and by how much, and `alt_hint` /
-`alt_rr` what the naive baselines' box would have been worth **under the same
+`belief` posterior, `prior` formula), `price` is the winner's score — **predicted
+tok/s for the WHOLE TURN**, §7.1's `tokens_est ÷ (tokens_est÷tps + t_pre + t_que)`,
+with `× exp(C·σ)` when belief-priced — `runner` + `ratio` the box it beat and by
+how much, and `alt_hint` / `alt_rr` what the naive baselines' box would have been
+worth **under the same
 score**: the static hint argmax `speed/(active+1)` (the operator's words priced at
 the load they cannot see) and the round-robin continuation. `div_hint`/`div_rr`
 appear when a baseline would have chosen a different box. A baseline with no
 priced candidate is simply absent, and the whole `tune` object is absent on a path
-that made no choice (a bound-keep admit). These per-decision numbers are the
-audit's cheap half; the ledger half (`perf.tuning`, §5.6) counts them and quotes
+that made no choice (a bound-keep admit). Read the units before drawing a
+conclusion: `price` is a TURN rate while `done.tps` is the backend's DECODE rate,
+so on any fleet that prefills `tps` beats `price` and calling that a bias would be
+reading one's own confusion — and because `t_pre`/`t_que` are not themselves
+stamped, the decode rate a score implies is only recoverable as a LOWER bound
+(`price` is that bound with no overhead removed at all). `scripts/tune-check.py`
+is the reference reader: it states the bound, and keeps the inference-free
+comparisons (probe vs solo `tps`, price vs `tokens ÷ dur_ms`) separate from it.
+These per-decision numbers are the audit's cheap half; the ledger half
+(`perf.tuning`, §5.6) counts them and quotes
 what the alternatives would have cost the same traffic — quoted, not billed.
 
 The `EvAlert` **code list is a shared enum across llmp variants**. This set
