@@ -633,7 +633,9 @@ using StatusEvent = std::variant<
   EvBackendState,    // {name, healthy, detail}
   EvRequestStart,    // {session, backend, kind, stream, req_bytes, tune?} — per
                      //  attempt; the nested `tune` object exists ONLY when the
-                     //  measured tier stamped the decision (decision #40)
+                     //  measured tier priced the admit (decision #40), and a
+                     //  priced-but-uncontested admit (the binding held) carries
+                     //  `keep` with a price and nothing it compared
   EvRequestProgress, // {session, backend, tokens}      (throttled ≥1 s/request)
   EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags,
                      //  prompt_n, prompt_ms, cache_n, k_admit, k_end} — raw

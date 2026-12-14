@@ -260,7 +260,7 @@ class Pair:
         # A KEEP is an admit to the box a binding already pointed at: the score
         # billed it, but nothing was chosen (no runner-up, no baseline). Builds
         # before keeps were priced omit the key entirely, which is NOT the same
-        # as "there were no keeps" — the field’s absence is what that log says.
+        # as "there were no keeps" — the field's absence is what that log says.
         self.keep = bool(tune.get("keep"))
         self.tune_has_keep = "keep" in tune
         self.price = float(tune.get("price") or 0.0)
