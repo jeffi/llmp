@@ -380,7 +380,15 @@ Notes on the non-obvious parts:
   with more slots than the fleet has sessions that is nearly every request — so the
   tool rebuilds that factor from the log's own placements and divides it out before
   reporting a bias (it prints the share of rows it did, and `--warm-penalty 1` leaves
-  it in). Neither is the k a table is grouped by: placement prices a box at the
+  it in). Neither is `tokens_est`, the deployment-wide generated-length EWMA the score
+  divides by: it is never stamped, so the tool replays perf's own Ewma — time-weighted
+  on a 600 s half-life, seeded by the first sample, the constant 128 until 20 samples
+  land, fed by every completion *and every probe* — instead of averaging recent
+  completions, which is a different number on any fleet whose traffic is not uniform
+  (a proxy that booted cold priced its first twenty requests with 128 while a
+  recent-completions mean quoted 250, and `/stats`'s `perf.gen_tokens` is the tier's
+  own answer, so the replay can be checked against the binary rather than against
+  prose). Neither is the k a table is grouped by: placement prices a box at the
   occupancy of the request being admitted, while the model files that request's
   completion under the mean of its occupancy at admit and release, so a bin and an
   admit count are different populations — which is why the tool prints both
