@@ -58,7 +58,24 @@ someone else was supposed to print.
   (`-1` ⇒ not reported), `k_admit`/`k_end` (active-slot counts at admit —
   including self — and at completion).
 - **prefill_tps = prompt_n ÷ (prompt_ms/1000)** — `prompt_n` is already the
-  uncached tokens evaluated this turn (live-fleet validated; plan §3).
+  uncached tokens evaluated this turn (live-fleet validated; plan §3). THE RATIO IS
+  A RATE ONLY WHERE `prompt_n` IS LARGE. `prompt_ms` carries a per-turn floor — cache
+  lookup, batch admission, first token — measured near 0.33 s on a live box, so a turn
+  that reused its whole prefix and re-evaluated a handful of tokens reports the ratio
+  near 30 tok/s on the same box whose turns with real prefill work report 737.
+  `bp.prefill` is fed EVERY sample with `prompt_n > 0`, ungated (the decode bins have
+  `min_stream_tokens` for exactly this reason), so `prefill_tps` converges toward the
+  workload's prompt-length MIX — median 289 tok/s on that fleet — and core's
+  `t_pre = uncached_tok/pt` is overcharged by that factor, most where there is most to
+  re-prefill: it inflates the price of MOVING against staying warm, the very trade
+  §7.1's penalty was replaced to price honestly.
+  The floor cuts the same way from the other side: a full hit is charged `t_pre ≈ 0`
+  while the box still spends it. Both errors therefore bias toward cache glue. Not
+  fixed: what the score charges IS placement, so this needs its own decision and a
+  cold-box case measured against a real box's timings, not this log. The reader sees
+  the consequence without seeing the term — rows priced under the box's own rate, and
+  `score/turn` below 1 in TURN-LEVEL — which is why TURN-LEVEL says out loud that the
+  box's prefill report is the thing to doubt.
 - **gen_tokens (M6d)**: deployment-WIDE mean generated length (every sample
   with `tokens > 0`), NOT per-backend — a per-backend mean would skew
   same-request comparisons (load tier's `tokens_est`). Snapshot: root-level
