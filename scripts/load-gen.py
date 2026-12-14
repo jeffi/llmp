@@ -390,6 +390,12 @@ class Fleet:
             rec.update(status=exc.code, error="http", t_end=now_s())
             self.stats.record(kind, exc.code, rec, rec["t"], rec["t_end"])
             self.man.write(rec)
+            if self.stats.blocked:
+                # Stop the RUN, not just this attempt. Every worker will learn the
+                # same thing from its next response, and the audit gains nothing
+                # meanwhile: a rejected request never reaches a backend, so there is
+                # no placement, no timing and no belief to audit.
+                self.stop.set()
             return ""
         except Exception as exc:  # noqa: BLE001 - a load generator must not die on
             rec.update(status=0, error=type(exc).__name__[:40], t_end=now_s())
@@ -415,6 +421,23 @@ class Stats:
         self.prev_ok = 0
         self.prev_err = 0
         self.prev_t = now_s()
+        # Every-attempt-rejected is a CONFIGURATION answer, not a reading of the
+        # fleet: no amount of load fixes a missing credential, and a run that
+        # discovers this at minute 29 has spent 29 minutes proving the generator
+        # has no key. Counted here so the trip needs no second accounting.
+        self.total = 0
+        self.auth = 0
+        self.blocked = 0
+
+    def blocked_reason(self):
+        """The sentence to print when nothing can authenticate, or None."""
+        if not self.blocked:
+            return None
+        return (f"every attempt so far was rejected ({self.blocked}), which is a credential "
+                "problem and not\n  a fleet under load: nothing here can fix it by generating "
+                "more traffic. Set\n  $LLMP_API_KEY to the key the proxy was started with "
+                "(preferred over --api-key,\n  which `ps` exposes), or pass --api-key. The "
+                "proxy says whether it wants one\n  in its own startup lines.")
 
     def record(self, kind, status, rec, t0, t1):
         with self.lock:
@@ -422,6 +445,15 @@ class Stats:
             ok = 200 <= status < 300
             b["ok" if ok else "err"] += 1
             self.codes[status] = self.codes.get(status, 0) + 1
+            self.total += 1
+            if status in (401, 403):
+                self.auth += 1
+                # Three in a row with not one success is not a fleet that is
+                # occasionally rude: it is a credential that does not match. Three,
+                # not four, so a `--seed-docs 2` run trips before it ever spawns a
+                # worker — and a run whose seeding used the default 4 never starts.
+                if self.auth >= 3 and self.auth == self.total:
+                    self.blocked = status
             if ok:
                 dur = max(0.001, (rec.get("t_end") or t1) - (rec.get("t") or t0))
                 if rec.get("completion_chars"):
@@ -439,10 +471,15 @@ class Stats:
             n_ok = sum(b["ok"] for b in self.by.values())
             n_err = sum(b["err"] for b in self.by.values())
             span = max(0.001, now_s() - self.prev_t)
-            rps = (n_ok + n_err - self.prev_ok - self.prev_err) / span
+            n_since = n_ok + n_err - self.prev_ok - self.prev_err
+            # A window this short cannot carry a rate. The first line of a run that
+            # fails instantly — an auth rejection returns in milliseconds — would
+            # otherwise advertise hundreds of req/s made of nothing but failures,
+            # which reads like a hot fleet and is the opposite.
+            rps_s = f"{n_since / span:.2f} req/s" if span >= 5 else "rate —"
             self.prev_ok, self.prev_err, self.prev_t = n_ok, n_err, now_s()
             codes = " ".join(f"{c}:{n}" for c, n in sorted(self.codes.items()))
-            return (f"{n_ok} ok / {n_err} err · {rps:.2f} req/s · peak in-flight "
+            return (f"{n_ok} ok / {n_err} err · {rps_s} · peak in-flight "
                     f"{self.peak} · {len(self.ttft)} streamed"
                     + (f" · ~{statistics.median(self.rate):.1f} tok/s observed"
                        if self.rate else "")
@@ -508,8 +545,18 @@ class Content:
             t.join()
         self.docs = done[:args.seed_docs]
         if not self.docs:
-            print("  seeding got nothing usable; using locally-composed text",
-                  file=sys.stderr)
+            # Name the reason. "Nothing usable" reads like a content-quality problem
+            # and sends the operator to the prompt; a 401 here is the whole run
+            # failing early, and the fallback silently changes the workload too
+            # (locally-composed text is not the fleet's own prose).
+            seen = ""
+            if fleet is not None:
+                with fleet.stats.lock:
+                    codes = sorted(fleet.stats.codes.items())
+                seen = " (statuses " + ", ".join(f"{c}:{n}" for c, n in codes) + ")" \
+                    if codes else ""
+            print("  seeding got nothing usable" + seen
+                  + "; using locally-composed text", file=sys.stderr)
         else:
             print(f"  seeded {len(self.docs)} briefings "
                   f"({statistics.median([len(d) for d in self.docs]):.0f} chars median)",
@@ -716,6 +763,12 @@ def main():
         return 0
 
     content = Content(fleet, args, rng)
+    reason = stats.blocked_reason()
+    if reason:
+        # Seeding already proved it: no point starting a run whose every request
+        # the proxy will refuse. Fail in the first second, with the fix spelled out.
+        print(f"load-gen: {reason}", file=sys.stderr)
+        return 1
     print(f"load-gen: {args.duration/60.0:.1f} min, {args.phases} plan "
           f"{plan.levels} (target in-flight), {args.url}", file=sys.stderr)
 
@@ -752,6 +805,15 @@ def main():
         fleet.stop.wait(0.5)
 
     fleet.stop.set()
+    reason = stats.blocked_reason()
+    if reason:
+        # The trip already stopped the spawning; say why in the same breath the
+        # summary is about to give, so an aborted run is never mistaken for a
+        # quiet fleet.
+        print(f"\nload-gen: {reason}\n  Stopped after "
+              f"{(now_s() - start_t)/60.0:.1f} of {args.duration/60.0:.1f} planned "
+              "minutes: a refused request\n  never reaches a backend, so the audit "
+              "would gain nothing for the rest.", file=sys.stderr)
     deadline = now_s() + args.drain
     while now_s() < deadline and fleet.inflight > 0:
         time.sleep(0.25)
