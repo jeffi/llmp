@@ -375,7 +375,13 @@ Notes on the non-obvious parts:
   with more slots than the fleet has sessions that is nearly every request — so the
   tool rebuilds that factor from the log's own placements and divides it out before
   reporting a bias (it prints the share of rows it did, and `--warm-penalty 1` leaves
-  it in). What remains is the belief as the bound the log actually supports, with the
+  it in). Neither is the k a table is grouped by: placement prices a box at the
+  occupancy of the request being admitted, while the model files that request's
+  completion under the mean of its occupancy at admit and release, so a bin and an
+  admit count are different populations — which is why the tool prints both
+  groupings, marks each admit-k row with the share of its rows that really landed in
+  that bin, and calls only a ratio that survives both a finding about the fitted
+  curve. What remains is the belief as the bound the log actually supports, with the
   inference-free checks kept beside it. A failed `probe` says why in
   the noun that matters:
   llmp finds out which generation surface a build answers (`/completion`,
@@ -397,7 +403,7 @@ conversation, one taddy serving, one idle:
   "schema": 1,
   "t": 4212.6, "wall_t": 1762285002.9,
   "meta": {
-    "version": "0.5.5", "build": "Release", "listen": "127.0.0.1:8108",
+    "version": "0.5.6", "build": "Release", "listen": "127.0.0.1:8108",
     "tune": "off", "uptime_s": 4212.6, "ui": true, "ui_slots": true,
     "ui_interval_s": 1.0, "ui_slots_interval_s": 2.0,
     "ui_backend_metrics": true, "ui_backend_metrics_interval_s": 10.0,
