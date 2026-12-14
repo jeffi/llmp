@@ -259,9 +259,12 @@ enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // held and carried out on the Lease so the proxy can put it on the `start`
 // event. Selection never consults it: the candidate filter, the score calls and
 // the tie-break chain run exactly as they did, and `stamp == nullptr` (every
-// tier below `measured`, every path that makes no choice) skips the whole
+// tier below `measured`) skips the whole
 // byproduct pass. `via == 0` means "unstamped", and an unstamped record
-// serializes byte-identically to the pre-audit form. `alt_hint`/`alt_rr` price
+// serializes byte-identically to the pre-audit form. `keep` marks an admit that
+// was PRICED but not CONTESTED (the binding held), so it carries a price and
+// nothing else: no runner, no baselines, no divergence.
+// `alt_hint`/`alt_rr` price
 // the naive baselines' boxes with the SAME score that priced the winner — the
 // only honest common unit (quote doctrine, llmp-spec §5.3).
 struct TuneStamp {
@@ -453,7 +456,10 @@ class Router {          // ticket-first admission kernel (SHARED with the future
   is pure. The Router's round-robin cursor for the baseline advances ONLY on a
   stamped decision, so it is a witness to the rotation and never a participant
   in placement. A re-decide (a queued ticket resolving) IS a decision and stamps
-  too; a bound-keep admit that never consulted scoring does NOT, and the veto
+  too; a bound-keep admit that never consulted scoring stamps ONE score of the
+  box it kept, with `keep` set and no rival or baseline (it contested nothing, and
+  a fleet whose prefix-bound traffic wrote nothing would audit a minority of
+  itself), and the veto
   path stamps the box it moved TO with the ratio it compared.
 - **A migration is a fact, so it goes on the bus** (decision #40): when
   `migration_target` returns a different box and that box re-validates, the

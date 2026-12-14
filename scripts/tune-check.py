@@ -54,11 +54,12 @@ The tables:
                    belief LEARNS: a log holding the cold start averages the
                    estimate's own education into its bias, and a converged tuner
                    gets called pessimistic for prices it no longer charges.
-  DECODE-LEVEL     the bound vs realized, per backend, per `via` (hot bin /
-                   belief / cold prior) and per k — at ADMIT and as the tier
-                   binned it (see "the bin the tier actually wrote" below).
-                   Above 1.00 is the finding that needs no caveat; below it,
-                   read the k tables before concluding.
+  DECODE-LEVEL     the bound vs realized, per backend, per what SOURCED the
+                   rate (`via`: hot bin / belief / cold prior), per what the
+                   admit WAS (a choice or a kept binding) and per k — at ADMIT
+                   and as the tier binned it (see "the bin the tier
+                   actually wrote" below). Above 1.00 is the finding that
+                   needs no caveat; below it, read the k tables first.
   THE CURVE        realized per-stream rate per k bucket relative to the same
                    box's k=1 bucket — inversion-free, so this is the curve's own
                    verdict — with the priced side beside it as indicative only.
@@ -106,6 +107,20 @@ emitted no `done` moved warm_holder without saying so. Both are counted, and the
 share of each table's rows that were penalty-priced is printed beside it,
 because a group where every row is penalty-priced is a group whose `price floor`
 says nothing about the rate behind it.
+
+WHAT A ROW IS. A stamped row used to be only a CHOICE: placement scoring the fleet
+and picking a box. A session admitted back to the box its binding already pointed
+at — a KEEP — priced itself but competed against nothing, wrote no record at all,
+and so a prefix-caching fleet's dominant traffic was invisible to the reader while
+being billed: on a live 30-minute run, 260 of 266 long-prefix requests left no
+decision behind. Where the log carries the flag, the reader splits chosen from kept
+and prints both, and a keep's `held` share means something a chosen row's does not
+(a binding is a promise that this session's cache is on that box, so a kept row
+marked held says another session's admit or release was the most recent thing
+that box did). Where it does not, the reader
+says so plainly, because an old log's empty table is missing evidence, not evidence
+of an idle tuner. Kept rows stamp no runner-up and no baseline, so they cannot
+appear in QUOTED and must never be counted as agreement with the naive policies.
 
 THE BIN THE TIER ACTUALLY WROTE. Placement prices a box at the k of its NEXT
 request (`tps_at(b, b.active + 1)`), but a completion's rate is credited to
@@ -229,7 +244,8 @@ class Pair:
 
     __slots__ = ("t", "t_end", "session", "backend", "via", "price", "penalty",
                  "score", "warm_state", "warm_age", "alt_hint", "alt_rr", "div_hint",
-                 "div_rr", "stream", "tps", "k_admit", "k_end", "lived_k", "tokens",
+                 "div_rr", "stream", "tps", "keep", "tune_has_keep", "k_admit", "k_end",
+                 "lived_k", "tokens",
                  "prompt_ms", "prompt_n", "cache_n", "dur_ms", "ttft_ms", "believed",
                  "why_no_belief", "sensitivity")
 
@@ -241,6 +257,12 @@ class Pair:
         self.session = done.get("session", "")
         self.backend = done.get("backend", "")
         self.via = tune.get("via", "?")
+        # A KEEP is an admit to the box a binding already pointed at: the score
+        # billed it, but nothing was chosen (no runner-up, no baseline). Builds
+        # before keeps were priced omit the key entirely, which is NOT the same
+        # as "there were no keeps" — the field’s absence is what that log says.
+        self.keep = bool(tune.get("keep"))
+        self.tune_has_keep = "keep" in tune
         self.price = float(tune.get("price") or 0.0)
         # §7.1's warm-slot reservation multiplies the WHOLE score, so the stamped
         # price is penalty × rate. `pair()` reconstructed which factor was in force
@@ -701,6 +723,10 @@ def main():
             "warm_penalty": args.warm_penalty, "cache_reserve_s": args.cache_reserve,
             "pairs_penalty_priced": held, "pairs_holder_unknown": unk,
             "decode_by_backend": group_stats(pairs, lambda p: p.backend),
+            "pairs_kept": sum(1 for p in pairs if p.keep),
+            "log_prices_keeps": any(p.tune_has_keep for p in pairs),
+            "decode_by_kind": group_stats(pairs, lambda p: "kept" if p.keep
+                                          else "chosen"),
             "decode_by_via": group_stats(pairs, lambda p: p.via),
             "decode_by_k": group_stats(pairs, lambda p: p.k_admit, True),
             "decode_by_lived_k": group_stats(pairs, lambda p: p.lived_k),
@@ -739,6 +765,16 @@ def main():
               f"belief is inferred"
               + (f"; {unk} placement(s) sit on a box whose holder\n"
                  f"  predates the log, so they stay uncorrected." if unk else "."))
+    if any(p.tune_has_keep for p in pairs):
+        kept = sum(1 for p in pairs if p.keep)
+        print(f"  {kept}/{len(pairs)} pair(s) were a KEPT binding: priced by the score,"
+              f" never chosen" + (", so every row below was a competition" if not kept
+                                  else "\n  (those rows carry no runner-up and no baseline,"
+                                       " so they cannot appear in QUOTED)"))
+    else:
+        print("  this log's build priced only CHOSEN placements: a kept binding emitted\n"
+              "  no tune record at all, so a prefix-caching fleet's heavy traffic is\n"
+              "  missing below — never written, not measured and found unremarkable")
     if not_invertible:
         print("  no belief recoverable for "
               + ", ".join(f"{v} row(s) whose {k}" for k, v in sorted(not_invertible.items()))
@@ -778,6 +814,18 @@ def main():
              "  whose floor says nothing about the rate under it. `bin=` is only\n"
              "  meaningful per-k (— here). Every k and moment pooled — read OVER TIME\n"
              "  and the k tables before this one.", False),
+             ("DECODE-LEVEL — by what the admit was (choice vs kept binding)",
+              lambda p: "kept" if p.keep else "chosen",
+              "  A CHOSEN row is placement picking a box. A KEPT row is a session\n"
+              "  admitted back to the box its binding already pointed at, billed at that\n"
+              "  box's current score with nothing competed against. Most of a\n"
+              "  prefix-caching fleet's requests are kept, so this row is the one that\n"
+              "  describes what the fleet is actually charged — and it is the row an older\n"
+              "  build's log cannot show at all, because a keep wrote nothing. Kept rows\n"
+              "  stamp no runner-up, so they never appear in QUOTED; and a binding is a\n"
+              "  promise that this session's cache is on that box, so a KEPT row marked\n"
+              "  held says something specific rather than statistical: another session's\n"
+              "  admit or release was the most recent thing that box did.", False),
             ("DECODE-LEVEL — by what sourced the rate (tune.via)", lambda p: p.via,
              "  hot = a k-bin with enough samples (so the row measures the EWMA's\n"
              "  RECENCY, both sides being the same field); belief = the posterior, the\n"

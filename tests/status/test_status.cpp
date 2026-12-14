@@ -640,6 +640,19 @@ TEST(test_jsonl_schema) {
   ta.emit(EvTuneMigrate{"p12", "taddy-1", "jaguar", 1.4});
   ta.emit(EvTuneFit{"jaguar", true, 1.0, 0.35});
   ta.emit(EvTuneFit{"taddy-1", false, 0.0, 0.0});
+  // A PRICED KEEP last, so the lines above keep their pinned positions: the
+  // record says the box was billed, not chosen, and carries nothing a keep did
+  // not compare (no runner, no baselines).
+  EvRequestStart keep = stamped;
+  keep.tune_runner.clear();
+  keep.tune_ratio = 0.0;
+  keep.tune_alt_hint = 0.0;
+  keep.tune_alt_rr = 0.0;
+  keep.tune_div_hint = false;
+  keep.tune_div_rr = false;
+  keep.tune_price = 1.5;
+  keep.tune_keep = true;
+  ta.emit(keep);
   tv.render(util::now(), ta);
   const std::string raw3 = cap3.content();
   std::vector<std::string> tlines;
@@ -650,8 +663,8 @@ TEST(test_jsonl_schema) {
     if (nl > pos) tlines.emplace_back(raw3.substr(pos, nl - pos));
     pos = nl + 1;
   }
-  CHECK_EQ(tlines.size(), 8u);
-  const char* want_tune_keys[8] = {
+  CHECK_EQ(tlines.size(), 9u);
+  const char* want_tune_keys[9] = {
       "ts,ev,session,backend,kind,stream,req_bytes,tune",
       "ts,ev,session,backend,kind,stream,req_bytes,tune",
       "ts,ev,backend,ok,tps,tokens,ms",
@@ -660,8 +673,9 @@ TEST(test_jsonl_schema) {
       "ts,ev,session,from,to,ratio",
       "ts,ev,backend,fitted,a1,a2",
       "ts,ev,backend,fitted",
+      "ts,ev,session,backend,kind,stream,req_bytes,tune",
   };
-  for (size_t i = 0; i < tlines.size() && i < 8; ++i) {
+  for (size_t i = 0; i < tlines.size() && i < 9; ++i) {
     const json::Value v = parse_json_str(tlines[i]);
     CHECK_EQ(keys_of(v), std::string(want_tune_keys[i]));
   }
@@ -693,6 +707,21 @@ TEST(test_jsonl_schema) {
     CHECK_TRUE(t2.has("price"));  // a stamp always prices its winner
     CHECK_TRUE(t2.has("alt_hint"));
     CHECK_TRUE(t2.at("div_hint").as_bool(false));
+    // A CHOSEN row carries no `keep` key at all: the flag states that a keep
+    // happened, and nothing happened.
+    CHECK_TRUE(!t2.has("keep"));
+    // A priced KEEP: the flag is the ONLY new key, and everything a keep did
+    // not compare stays absent rather than zero-valued (a record states facts,
+    // and "this box beat no rival" is not a fact about a box nobody contested).
+    const json::Value l8 = parse_json_str(tlines[8]);
+    const json::Value& t3 = l8.at("tune");
+    CHECK_EQ(keys_of(t3), std::string("via,keep,price"));
+    CHECK_TRUE(t3.at("keep").as_bool(false));
+    CHECK(t3.at("price").as_double(0.0) == 1.5);
+    CHECK_TRUE(!t3.has("runner"));
+    CHECK_TRUE(!t3.has("ratio"));
+    CHECK_TRUE(!t3.has("alt_hint"));
+    CHECK_TRUE(!t3.has("alt_rr"));
     // probe: an adopted answer carries tps/tokens/ms; a failure carries err
     // and NO rate fields (there is no rate to claim).
     const json::Value p0 = parse_json_str(tlines[2]);

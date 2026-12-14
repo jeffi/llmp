@@ -360,13 +360,18 @@ Notes on the non-obvious parts:
 - **`--log-json`** replaces the human console lines on stderr with a JSONL
   event stream (the schema is the stable dashboard contract, spec §5.4);
   `--log-file` keeps logging in append mode regardless (no rotation). At
-  `--tune=measured` that stream is also the durable tuning audit: every
+  `--tune=measured` that stream is also the durable tuning audit: every priced
   `start` record carries a `tune` object saying why its box won and what the
-  naive policies' boxes would have been worth, and the tuner's own actions
+  naive policies' boxes would have been worth. An admit the tier billed without
+  contesting — the session's binding held — carries the kept box's price and a
+  `keep` flag, and nothing else: no runner-up, no baseline, because a keep
+  compared nothing. That flag is what puts a caching fleet's majority traffic in
+  the audit instead of only its minority of choices. The tuner's own actions
   arrive as `probe` / `trust` / `migrate` / `fit` records. Both exist at that
   tier and nowhere else. **`scripts/tune-check.py <that file>`** reads it back
   and answers "did the tuner's belief match the box?" — per backend, per what
-  sourced the rate, and over time. Note the units it is careful about:
+  sourced the rate, per whether the admit was chosen or kept, and over time. Note
+  the units it is careful about:
   `tune.price` is the predicted rate of the whole TURN (prefill of the uncached
   prompt included), while `done.tps` is the backend's DECODE rate, so a raw
   `tps`/`price` ratio above 1 on a fleet that prefills is arithmetic, not
