@@ -164,7 +164,13 @@ class PerfTap final : public status::StatusSink {
     // accumulates from the SAME events the operator's JSONL carries, not
     // from a second channel that could disagree with the log.
     if (const auto* s = std::get_if<status::EvRequestStart>(&ev)) {
-      if (!s->tune_via.empty()) {
+      // A priced KEEP is excluded here on purpose: this ledger answers what the
+      // tuner DECIDED and where it disagreed with the naive baselines, and a
+      // keep decided nothing (no runner-up, no baselines). The durable record
+      // is the JSONL stream, which carries keeps; /stats keeps counting choices
+      // so `placements`, `disagreement` and `quote` mean what they said before
+      // keeps were priced (§5.3 pinned fields).
+      if (!s->tune_via.empty() && !s->tune_keep) {
         perf::PerfModel::TunePlacement p;
         p.backend = s->backend;
         p.via = s->tune_via;

@@ -633,7 +633,9 @@ using StatusEvent = std::variant<
   EvBackendState,    // {name, healthy, detail}
   EvRequestStart,    // {session, backend, kind, stream, req_bytes, tune?} — per
                      //  attempt; the nested `tune` object exists ONLY when the
-                     //  measured tier stamped the decision (decision #40)
+                     //  measured tier priced the admit (decision #40), and a
+                     //  priced-but-uncontested admit (the binding held) carries
+                     //  `keep` with a price and nothing it compared
   EvRequestProgress, // {session, backend, tokens}      (throttled ≥1 s/request)
   EvRequestDone,     // {session, backend, status, ttft, dur, tokens, tps, flags,
                      //  prompt_n, prompt_ms, cache_n, k_admit, k_end} — raw
@@ -693,8 +695,13 @@ worth **under the same
 score**: the static hint argmax `speed/(active+1)` (the operator's words priced at
 the load they cannot see) and the round-robin continuation. `div_hint`/`div_rr`
 appear when a baseline would have chosen a different box. A baseline with no
-priced candidate is simply absent, and the whole `tune` object is absent on a path
-that made no choice (a bound-keep admit). Read the units before drawing a
+priced candidate is simply absent. A `keep` flag marks an admit the tier priced
+but did not CONTEST: the session's binding held and affinity outranks scoring, so
+there is no runner-up and no baseline to compare, yet the request was still billed
+at that box's current score — and since a prefix-bound workload takes this path for
+most of its requests, an audit that recorded only contests would leave the fleet's
+majority traffic unexplained. `keep` appears on no other row, and a lower tier's
+`start` carries no `tune` object at all, priced keep included. Read the units before drawing a
 conclusion: `price` is a TURN rate while `done.tps` is the backend's DECODE rate,
 so on any fleet that prefills `tps` beats `price` and calling that a bias would be
 reading one's own confusion — and because `t_pre`/`t_que` are not themselves
@@ -1216,11 +1223,14 @@ and the four `EvTune*` records of §5.4, plus the evidence and fleet ledgers of
   state (core.md §2 purity), and the audit's round-robin cursor advances only on
   a stamped decision, so it is a witness to the rotation and never a participant.
   A tier that could change a decision to explain it would explain nothing.
-- **The freeze is the existence rule.** Only a decision made among candidates
-  stamps: a bound-keep admit (affinity held, no veto) leaves the record unstamped,
-  and `via == ""` serializes to no `tune` object at all. Below `measured`,
+- **The freeze is the existence rule.** A path that contested nothing stamps no
+  contest: a bound-keep admit (affinity held, no veto) carries the kept box's score
+  with `keep` set and NO runner-up, no baselines and no divergence, and a tier that
+  priced nothing leaves `via == ""`, which serializes to no `tune` object at all.
+  Below `measured`,
   `stamp == nullptr`, nothing emits, nothing counts, and every new key is absent —
-  so the pinned goldens of the lower tiers are unaffected by the audit's existence.
+  so the pinned goldens of the lower tiers are unaffected by the audit's existence,
+  priced keeps included.
 - **Compare against the naive, not against a rival of your own making.** The
   baselines are the static hint argmax and a round-robin continuation — policies
   an operator could have written in a line. The quote they make is labeled as a

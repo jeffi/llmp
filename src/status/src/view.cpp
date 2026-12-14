@@ -145,6 +145,9 @@ void event_fields(json::Value& o, const StatusEvent& ev) {
           if (!e.tune_via.empty()) {
             json::Value t = json::Value::object();
             t["via"] = json::Value(e.tune_via);
+            // Priced, not chosen: the binding was kept, so this row has no
+            // rival and no baseline because a keep competed against nothing.
+            if (e.tune_keep) t["keep"] = json::Value(true);
             if (!e.tune_runner.empty()) {
               t["runner"] = json::Value(e.tune_runner);
               t["ratio"] = json::Value(e.tune_ratio);

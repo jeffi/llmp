@@ -641,6 +641,7 @@ void Pipeline::handle(http::Request&& req, http::Server::Sink& sink) {
     const core::TuneStamp& tst = lease->tune_stamp();
     if (tst.via > 0) {
       start_ev.tune_via = tst.via == 1 ? "hot" : tst.via == 2 ? "belief" : "prior";
+      start_ev.tune_keep = tst.keep;  // a priced keep: billed, never competed
       start_ev.tune_price = tst.price;
       start_ev.tune_alt_hint = tst.alt_hint;
       start_ev.tune_alt_rr = tst.alt_rr;

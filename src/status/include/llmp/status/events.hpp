@@ -28,6 +28,7 @@ struct EvRequestStart  { std::string session, backend, kind /*chat|completion*/;
                          // FACT, so it rides the same bus as done/bind: the JSONL
                          // stream is the durable audit log (status.md §4.4).
                          std::string tune_via;     // "hot"|"belief"|"prior"
+                         bool tune_keep = false;   // binding kept: priced, NOT chosen
                          std::string tune_runner;  // second-best box ("" = no rival)
                          double tune_ratio = 0.0;  // winner ÷ second score (0 = none)
                          double tune_price = 0.0;  // winner's score = predicted tok/s

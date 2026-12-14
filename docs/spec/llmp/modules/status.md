@@ -409,9 +409,11 @@ dashboard label now say `usd_priced` because that is what it is: the older
   `{"ts":"2026-10-31T12:04:11Z","ev":"done","session":"p3f9a...",
   "backend":"jaguar","status":200,...}` — key set is the contract; additive
   changes only. `start` is the one record that carries a NESTED object
-  (`tune:{via,price,runner?,ratio?,alt_hint?,alt_rr?,div_hint?,div_rr?}`,
-  M7.1 decision #40), and only when the measured tier stamped the decision:
-  an unstamped `start` — every lower tier, every path that made no choice —
+  (`tune:{via,keep?,price,runner?,ratio?,alt_hint?,alt_rr?,div_hint?,div_rr?}`,
+  M7.1 decision #40), and only when the measured tier priced the admit: `keep`
+  marks one the tier billed without contesting (the binding held), so it is the
+  only key a contest never emits. An unstamped `start` — every lower tier, and
+  any admit the tier did not price —
   has no `tune` key at all. `test_status::test_jsonl_schema` pins the key
   SEQUENCE of both `start` shapes (stamped and unstamped) and of every tuner
   record — including a probe's two shapes (answer vs failure) and the fit's

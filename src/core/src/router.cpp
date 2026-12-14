@@ -479,6 +479,32 @@ std::variant<Lease, TicketId, Reject> Router::try_acquire(const RouteRequest& re
             }
           }
         }
+        // A KEEP IS A PRICED ADMIT, not a decision (M7.1 audit, decision #40,
+        // extended): affinity outranks scoring here, so nothing was CHOSEN —
+        // but a session admitted to the box it is bound to is still BILLED at
+        // that box's current score, and an audit that records nothing for it
+        // cannot price the largest share of a prefix-caching fleet's traffic
+        // (a prefix-bound workload makes this the ordinary path, not the rare
+        // one). One score of the kept box — the same pure call the veto above
+        // makes at the same L3 with the same request — plus a flag saying no
+        // competition happened, and the row becomes readable: `price` means
+        // what a choice's `price` means and `via` names where the rate came
+        // from, while there is deliberately NO runner-up and no baseline,
+        // because a keep compared nothing. Guarded by `target == tb->id` so it
+        // cannot fire on the veto path (which has a rival and a ratio), and by
+        // a positive score so a candidate the policy refuses never gets a
+        // price it was not charged.
+        if (target == tb->id && mst.via == 0 &&
+            opts_.tune == util::TuneLevel::Measured) {
+          const double s_keep = policy_.score(*tb, scored);
+          mst.via = policy_.price_source(*tb, tb->active + 1);
+          if (mst.via > 0 && s_keep > 0.0) {
+            mst.price = s_keep;
+            mst.keep = true;
+          } else {
+            mst.via = 0;  // unpriced ⇒ unstamped: no half-record reaches the bus
+          }
+        }
         result = std::variant<Lease, TicketId, Reject>{
             std::in_place_type<Lease>,
             Lease{this, admit_locked(reg_.by_id(target), req.session.id, req.now),

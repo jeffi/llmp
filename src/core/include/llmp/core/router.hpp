@@ -57,6 +57,7 @@ enum class Reject { QueueTimeout, NoHealthyBackend, Shutdown, BoundFull };
 // doctrine, llmp-spec §5.3), never invoices.
 struct TuneStamp {
   int via = 0;                        // 1 hot bin · 2 trusted belief · 3 cold prior
+  bool keep = false;                  // the binding was KEPT: priced, not chosen
   BackendId runner = 0;               // second-best candidate (0 = no rival)
   std::string runner_name;            // resolved while L3 is held
   double ratio = 0.0;                 // winner ÷ second score (0 = no rival)

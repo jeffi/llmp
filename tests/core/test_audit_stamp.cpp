@@ -8,8 +8,12 @@
 //   * the SAME policy with the same traffic at a lower tier decides IDENTICALLY
 //     and stamps NOTHING — the freeze is about the record, and a byproduct that
 //     moved one decision would invalidate the explanation it is part of;
-//   * a path that makes no choice (a binding affinity kept) leaves the record
-//     unstamped, and a path that moves a session (the veto) IS a decision: it
+//   * a path that makes no choice (a binding affinity kept) is still PRICED: it
+//     stamps the kept box's own score with `keep` set and no runner-up, because
+//     a keep billed a real score and an audit that cannot show it leaves the
+//     prefix-caching fleet's majority traffic unexplained; at a lower tier the
+//     same keep still stamps NOTHING (the freeze covers priced keeps too);
+//     a path that moves a session (the veto) IS a decision: it
 //     stamps and it emits EvTuneMigrate with the ratio it compared;
 //   * a re-decide (a queued ticket resolving) stamps too, and a lone candidate
 //     prices its baselines without inventing a runner-up.
@@ -219,6 +223,20 @@ TEST(the_same_policy_at_a_lower_tier_decides_identically_and_says_nothing) {
     CHECK_FALSE(b.stamp.div_hint);
     CHECK_FALSE(b.stamp.div_rr);
   }
+  // A KEPT binding is priced at the top tier and silent at the lower one. The
+  // freeze has to reach the priced keep: an audit that only QUIET tiers omit
+  // would make a cache-tier fleet's own log the odd one out, and the tier flag
+  // would be leaking into what a fleet records about itself.
+  const json::Value v = chat_body("same prefix, twice");
+  const PromptDigest d = digest_of(v);
+  const AuditFixture::Outcome ka = on.bound_acquire("S", d, on.id("truth"), 2000);
+  const AuditFixture::Outcome kb = off.bound_acquire("S", d, off.id("truth"), 2000);
+  CHECK_EQ_MSG(ka.backend, kb.backend, "a priced keep changed the decision");
+  CHECK_MSG(ka.stamp.keep, "the measured tier prices the box it kept");
+  CHECK_EQ(ka.stamp.via, 2);
+  CHECK_EQ(kb.stamp.via, 0);
+  CHECK_EQ_MSG(kb.stamp.price, 0.0, "a lower tier priced a keep");
+  CHECK_FALSE(kb.stamp.keep);
 }
 
 TEST(an_unmeasured_fleet_stamps_the_prior_and_agrees_with_the_hint) {
@@ -264,10 +282,14 @@ TEST(the_rr_cursor_follows_reality_and_never_steers) {
   CHECK_MSG(near(c.stamp.alt_hint, 100.0), "");
 }
 
-TEST(a_kept_binding_stamps_nothing_and_a_veto_stamps_the_move) {
-  // A binding that affinity KEPT made no choice among candidates: no stamp, no
-  // event. The veto that moves a session made one — its stamp names the box it
-  // moved to and the ratio it compared, and the fact goes on the bus.
+TEST(a_kept_binding_is_priced_not_chosen_and_a_veto_stamps_the_move) {
+  // A KEEP IS BILLED, NOT DECIDED. Affinity outranks scoring, so nothing was
+  // chosen: no runner-up, no baselines, no divergence. But the session was
+  // admitted to a box at a price, and this workload is what a prefix-caching
+  // fleet mostly runs, so the audit that omitted it left the majority of the
+  // fleet's traffic unexplained. The veto that DOES move a session made a
+  // choice — its stamp names the box it moved to and the ratio it compared,
+  // and the fact goes on the bus.
   AuditFixture f{util::TuneLevel::Measured, {{"bound", 1.0, 0.0},
                                              {"fast", 2.0, 40.0}},
                  MigrationConfig{1.25, util::Duration(30000),
@@ -281,9 +303,21 @@ TEST(a_kept_binding_stamps_nothing_and_a_veto_stamps_the_move) {
   CHECK_EQ(f.bound_acquire("S", d, bnd, 0).backend, bnd);
   const AuditFixture::Outcome kept = f.bound_acquire("S", d, bnd, 20000);
   CHECK_EQ(kept.backend, bnd);
-  CHECK_EQ(kept.stamp.via, 0);
-  CHECK_EQ(kept.stamp.price, 0.0);
+  CHECK_MSG(kept.stamp.keep, "a kept binding must say it was kept");
+  CHECK_EQ(kept.stamp.via, 3);  // the cold prior priced it: no posterior, no bin
+  // The price IS the score a choice would have charged this box: speed 1.0 at
+  // one active stream. Read it as a lower bound like any other priced row.
+  CHECK_MSG(near(kept.stamp.price, 1.0),
+            "a keep billed at anything but the kept box's score is not the "
+            "number placement charged");
+  // And NOTHING that a keep did not compare.
   CHECK_EQ(kept.stamp.runner, BackendId{0});
+  CHECK_MSG(kept.stamp.runner_name.empty(), "a keep has no runner-up");
+  CHECK_MSG(near(kept.stamp.ratio, 0.0), "a keep compared no rival");
+  CHECK_MSG(near(kept.stamp.alt_hint, 0.0), "a keep priced no hint baseline");
+  CHECK_MSG(near(kept.stamp.alt_rr, 0.0), "a keep priced no rotation baseline");
+  CHECK_FALSE(kept.stamp.div_hint);
+  CHECK_FALSE(kept.stamp.div_rr);
   CHECK_EQ(f.sink_.template count<status::EvTuneMigrate>(), size_t{0});
 
   // t = 31 s: the margin held THROUGH the dwell. The move is a decision.

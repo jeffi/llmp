@@ -163,7 +163,10 @@ scoreboard}`, `rejected{noise_gate,unattributed,counter_resets}`,
 `lengths_used`/`lengths_rejected` — emitted whenever ANY evidence or refusal
 exists, which includes a backend with no belief at all, whose whole story is
 what was thrown away); and the root `tuning` object (`placements{total,hot,
-belief,prior}`, `migrations`, `disagreement{hint,roundrobin}`,
+belief,prior}` — CHOICES only: a kept binding is priced on the JSONL with `keep`
+and is deliberately not counted here, so this ledger keeps answering how often the
+tier had to decide rather than how often it billed; `migrations`,
+`disagreement{hint,roundrobin}`,
 `trust{trusted,believed}`, `calibration{n,bias_pct,consistency}` when any fusion
 has happened, `quote{tokens,tok_s{tuned,hint,roundrobin}}` once anything has
 been priced). Field-by-field meaning: llmp-spec §5.6. `band_*` and `confidence`
@@ -399,3 +402,16 @@ bin), and by treating only a ratio that survives BOTH tables as a finding about
 α. What remains irreducible is stamped, not guessed: `price` does not decompose its
 terms, so `tokens_est` stays reconstructed by the reader and the bin index a decision
 used stays implicit in the log.
+
+MOST OF A CACHING FLEET'S TRAFFIC WAS NEVER A CHOICE. A session admitted back to the box
+its binding already pointed at was billed at that box's score without contesting
+anything, and until that admit wrote a record the reader could only report the fleet's
+minority of decisions — on a 30-minute live run, 260 of 266 long-prefix requests left no
+priced admit behind. So `tune.keep` exists, the reader splits chosen from kept, and two
+readings follow. A kept row's `held` share says something a chosen row's does not: a
+binding is a promise that this session's cache is on that box, so a kept row marked held
+means another session's admit or release was the most recent thing that box did. And a
+kept row stamped no baseline, so it cannot appear in QUOTED and must never be counted as
+agreement with the naive policies. A log from a build without the flag is not a fleet
+that made only choices: the reader says the evidence is missing rather than letting an
+empty table read as a result.

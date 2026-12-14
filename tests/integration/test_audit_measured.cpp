@@ -254,11 +254,16 @@ TEST(cache_tier_grows_no_audit_key_anywhere) {
   for (int i = 1; i <= 4; ++i)
     CHECK_EQ_MSG(chat(p, "cache turn " + num(i)), std::string("beta"),
                  "the cache tier grew an opinion it must not have (turn " + num(i) + ")");
+  // And the SAME prompt twice more: at the top tier these are priced keeps, so
+  // the freeze has to reach them too — a cache-tier fleet's log must not grow a
+  // `keep` record just because a binding held.
+  for (int i = 0; i < 2; ++i) CHECK_EQ(chat(p, "cache turn 1"), std::string("beta"));
   std::this_thread::sleep_for(latency(7000));  // two probe windows would have fired
 
   const std::string log = l->log_contents();
   for (const char* needle : {"\"tune\"", "\"ev\":\"probe\"", "\"ev\":\"trust\"",
-                             "\"ev\":\"migrate\"", "\"ev\":\"fit\""})
+                             "\"ev\":\"migrate\"", "\"ev\":\"fit\"",
+                             "\"keep\":true"})
     CHECK_EQ(log.find(needle), std::string::npos);  // a lower tier never speaks
 
   const Value st = stats(p);
@@ -521,6 +526,66 @@ TEST(a_box_with_no_probeable_route_says_so_once) {
   }
   CHECK(ledger_seen);
   CHECK_FALSE(perf_of(p, "alpha").has("measured"));
+  CHECK_EQ(l->terminate(), 0);
+  CHECK_EQ(f.alpha.terminate(), 0);
+  CHECK_EQ(f.beta.terminate(), 0);
+}
+
+// ---- E ---------------------------------------------------------------------
+//
+// A PRICED KEEP. A session whose binding held contested nothing, but it was
+// BILLED: the box's current score priced the admit. That admit used to write no
+// record at all, so a prefix-bound workload — the ordinary shape of a caching
+// client, and the majority of its requests — left the audit while paying for it.
+TEST(a_kept_binding_is_priced_and_says_it_was_kept) {
+  Fleet f{{"--speed", "50", "--tokens", "24"},
+          {"--speed", "50", "--tokens", "24"},
+          50, 50};
+  const std::unique_ptr<LmpProc> l =
+      f.boot({"--tune", "measured", "--log-json", "--probe-interval", "inf",
+              "--tick-interval", "0.5"});
+  const uint16_t p = l->port();
+
+  // One conversation asked the same thing four times: the first admit chooses a
+  // box, the binding it made keeps the rest.
+  const std::string first = chat(p, "the same conversation every time");
+  for (int i = 0; i < 3; ++i)
+    CHECK_EQ_MSG(chat(p, "the same conversation every time"), first,
+                 "a held binding moved the session (round " + num(i) + ")");
+
+  int chosen = 0, kept = 0;
+  for (const Value& s : records_named(l->log_contents(), "start")) {
+    if (!s.has("tune")) continue;
+    const Value& tu = s.at("tune");
+    CHECK_MSG(tu.at("price").as_double(0) > 0.0,
+              "a priced row that prices nothing");
+    if (!tu.has("keep")) {
+      ++chosen;
+      continue;
+    }
+    ++kept;
+    CHECK(tu.at("keep").as_bool(false));
+    // A keep contested NOTHING, so it has no rival and no baseline to report;
+    // a keep that claimed a divergence would be inventing a road not taken.
+    CHECK_MSG(!tu.has("runner"), "a kept binding named a rival it never compared");
+    CHECK_MSG(!tu.has("ratio"), "a kept binding published a ratio it never drew");
+    CHECK_MSG(!tu.has("alt_hint") && !tu.has("alt_rr"),
+              "a kept binding priced a baseline policy it never ran");
+    CHECK_MSG(!tu.has("div_hint") && !tu.has("div_rr"),
+              "a kept binding claimed a divergence it did not contest");
+  }
+  CHECK_MSG(kept >= 3, "a held binding wrote no priced keep (kept=" + num(kept) + ")");
+  CHECK_MSG(chosen >= 1, "the first admit should have been a choice");
+
+  // /stats counts CHOICES. Kept rows belong to the durable log, not to the
+  // decision ledger, so `placements` still means what it meant before a keep
+  // could be priced at all.
+  const Value t = tuning_of(p);
+  REQUIRE(t.has("placements"));
+  const long long ledger = t.at("placements").at("total").as_int(0);
+  CHECK_MSG(ledger <= chosen,
+            "the /stats decision ledger counted kept rows: " + num(ledger) +
+                " ledger vs " + num(chosen) + " choices");
   CHECK_EQ(l->terminate(), 0);
   CHECK_EQ(f.alpha.terminate(), 0);
   CHECK_EQ(f.beta.terminate(), 0);
