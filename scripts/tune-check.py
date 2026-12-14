@@ -55,8 +55,10 @@ The tables:
                    estimate's own education into its bias, and a converged tuner
                    gets called pessimistic for prices it no longer charges.
   DECODE-LEVEL     the bound vs realized, per backend, per `via` (hot bin /
-                   belief / cold prior) and per k. Above 1.00 is the finding that
-                   needs no caveat; below it, read the k table before concluding.
+                   belief / cold prior) and per k — at ADMIT and as the tier
+                   binned it (see "the bin the tier actually wrote" below).
+                   Above 1.00 is the finding that needs no caveat; below it,
+                   read the k tables before concluding.
   THE CURVE        realized per-stream rate per k bucket relative to the same
                    box's k=1 bucket — inversion-free, so this is the curve's own
                    verdict — with the priced side beside it as indicative only.
@@ -75,12 +77,16 @@ The tables:
                    — indicative, never an invoice (§5.6). The model-free fact is
                    the count of times it WOULD have differed.
 
-Known constants taken from the source, not guessed: kOptimismC = 0.5 (belief-
-priced scores are multiplied by exp(0.5·σ) — pass --sigma with the box's
-measured sigma_log from /stats to divide it back out; the raw implied rate is
-then inflated by that same factor, i.e. reads HIGH), and tokens_est's cold
-default 128. tokens_est itself is the deployment's generated-length EWMA, which
-is not stamped, so it is reconstructed here from the log's own completions —
+Known constants taken from the source, not guessed: kOptimismC = 0.5 (a BELIEF-
+priced score is multiplied by exp(0.5·σ) — pass --sigma with the box's measured
+sigma_log from /stats to divide it back out; the raw implied rate is then inflated
+by that same factor, i.e. reads HIGH), max_bins = 8, and tokens_est's cold default
+128. The optimism applies to NO other row: policy.cpp returns a HOT bin's score
+unmultiplied ("hot bin: none") and returns the cold prior unmultiplied too, so
+--sigma touches only `via=belief` rows — reading it as a global deflation would
+turn a hot bin, which is the box's own number verbatim, into a 1.35× "under-call".
+tokens_est itself is the deployment's generated-length EWMA, which is not
+stamped, so it is reconstructed here from the log's own completions —
 `--tokens-est` pins it if you would rather assert it.
 
 THE FACTOR THAT DOMINATES A BUSY FLEET. §7.1 multiplies the whole score by
@@ -100,6 +106,22 @@ emitted no `done` moved warm_holder without saying so. Both are counted, and the
 share of each table's rows that were penalty-priced is printed beside it,
 because a group where every row is penalty-priced is a group whose `price floor`
 says nothing about the rate behind it.
+
+THE BIN THE TIER ACTUALLY WROTE. Placement prices a box at the k of its NEXT
+request (`tps_at(b, b.active + 1)`), but a completion's rate is credited to
+round-half-up MEAN of the occupancy at admit and at release — perf.md §3,
+perf.cpp's `b = (k_admit + k_end + 1) / 2`, clamped to `max_bins`. So a turn
+admitted at 5 that DRAINED to 3 feeds bin 4 with a rate the box earned at 3
+streams, and a turn admitted at 4 in a phase that crowded it to 6 feeds bin 5.
+That is sound attribution for the tier's own EWMA and it is NOT the same
+population as "rows priced as k=4", which is what `k_admit` groups: a bin
+receives evidence from turns that were never priced at its k, and the priced
+rows beside it include turns that did not live at that occupancy either. So
+the reader prints BOTH — `by concurrency at admit` and `by the bin the tier
+wrote` — with a `bin=` column giving the share of each admit-k group whose rate
+really landed in that bin. One table alone can flatter or frame the tuner: a
+ratio that holds in both is a finding, and one that shows in only one is the
+grouping talking.
 
 Read the circularity honestly too: both numbers come from the box's own
 `timings`, so a ratio near 1 says the tuner tracks the box's accounting. That
@@ -122,6 +144,8 @@ K_OPTIMISM_C = 0.5             # policy.cpp: belief-priced score ×= exp(C·σ)
 K_CACHE_RESERVE_S = 600.0      # --cache-reserve: how long a box stays reserved (§7.1)
 K_WARM_PENALTY = 0.25          # --warm-penalty: the factor on the SCORE when another
                                # session holds that box's cache inside the reservation
+K_MAX_BINS = 8                 # perf.hpp: tps_by_k is indexed 1..max_bins, and a sample
+                               # whose mean-k exceeds it is CLAMPED into the last bin
 
 
 class Counter(dict):
@@ -181,14 +205,32 @@ def parse_ts(rec):
         return None
 
 
+def bin_of(k_admit, k_end, max_bins=K_MAX_BINS):
+    """The bin a completion's rate is credited to — perf.cpp's ingest() attribution
+    rule, mirrored (`b = (k_admit + k_end + 1) / 2`, unknown side wins alone, then
+    clamped to 1..max_bins). Not a reader's opinion: this is the bin whose EWMA
+    priced the NEXT request at that k, so judging a priced k against any other
+    population compares a belief to evidence it was never given. `None` when
+    neither side was reported (a sample that never binned)."""
+    if k_admit > 0 and k_end > 0:
+        b = (k_admit + k_end + 1) // 2
+    elif k_admit > 0:
+        b = k_admit
+    elif k_end > 0:
+        b = k_end
+    else:
+        return None
+    return max(1, min(b, max_bins))
+
+
 class Pair:
     """One completed request whose placement was stamped, reduced to what the
     audit can actually support: what the tuner believed, and what the box did."""
 
     __slots__ = ("t", "t_end", "session", "backend", "via", "price", "penalty",
                  "score", "warm_state", "warm_age", "alt_hint", "alt_rr", "div_hint",
-                 "div_rr", "stream", "tps", "k_admit", "k_end", "tokens", "prompt_ms",
-                 "prompt_n", "cache_n", "dur_ms", "ttft_ms", "believed",
+                 "div_rr", "stream", "tps", "k_admit", "k_end", "lived_k", "tokens",
+                 "prompt_ms", "prompt_n", "cache_n", "dur_ms", "ttft_ms", "believed",
                  "why_no_belief", "sensitivity")
 
     def __init__(self, start, done, tokens_est, sigma=None, max_sens=0.5,
@@ -217,6 +259,10 @@ class Pair:
         self.k_admit = int(done.get("k_admit", -1))
         self.k_end = int(done.get("k_end", -1))
         self.tokens = int(done.get("tokens") or 0)
+        # The bin this turn's rate was credited to, which is NOT k_admit whenever the
+        # turn changed occupancy: placement priced it as k_admit, the tier recorded it
+        # at the mean. Both views are tables, because only their overlap is comparable.
+        self.lived_k = bin_of(self.k_admit, self.k_end)
         self.prompt_ms = float(done.get("prompt_ms") or 0.0)
         self.prompt_n = int(done.get("prompt_n") or 0)
         self.cache_n = int(done.get("cache_n") or 0)
@@ -407,13 +453,15 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens,
             done_no_start, not_invertible)
 
 
-def group_stats(pairs, key):
+def group_stats(pairs, key, admit_key=False):
     """Believed-bound vs realized, per group. `floor` is the raw price as stamped;
     `believed` is what it becomes once the warm-reservation factor is divided out and
     the box's own reported prefill subtracted. It stays a LOWER bound on the rate, so
     believed ≥ floor holds once the rows are penalty-free, and a ratio above 1.00
     needs no caveat. `held` is the share of rows that were penalty-priced: a group at
-    100% is one whose floor says nothing about the rate under it."""
+    100% is one whose floor says nothing about the rate under it. `bin_match`, when
+    the grouping IS admit-k, is the share of the group's rows whose rate the tier
+    binned at that same k — the only rows that are this bin's evidence (perf.md §3)."""
     groups = defaultdict(list)
     for p in pairs:
         groups[key(p)].append(p)
@@ -427,6 +475,8 @@ def group_stats(pairs, key):
                      "real": med(p.tps for p in g),
                      "ratio": med(ratios),
                      "held": 100.0 * sum(1 for p in g if p.penalty != 1.0) / len(g),
+                     "bin_match": (100.0 * sum(1 for p in g if p.lived_k == name) / len(g)
+                                   if admit_key else None),
                      "p10": pctl(ratios, 0.10), "p90": pctl(ratios, 0.90)})
     return rows
 
@@ -652,7 +702,8 @@ def main():
             "pairs_penalty_priced": held, "pairs_holder_unknown": unk,
             "decode_by_backend": group_stats(pairs, lambda p: p.backend),
             "decode_by_via": group_stats(pairs, lambda p: p.via),
-            "decode_by_k": group_stats(pairs, lambda p: p.k_admit),
+            "decode_by_k": group_stats(pairs, lambda p: p.k_admit, True),
+            "decode_by_lived_k": group_stats(pairs, lambda p: p.lived_k),
             "trend": trends,
             "probes": {k: {"ok": v["ok"], "fail": v["fail"],
                            "tps_median": med(v["tps"]),
@@ -699,8 +750,8 @@ def main():
               f"{unstamped} unstamped start(s)")
 
     hdr = ["group", "n", "price floor", "believed tok/s", "real tok/s",
-           "believed/real", "p10", "p90", "held", "reading"]
-    al = ["l", "r", "r", "r", "r", "r", "r", "r", "r", "l"]
+           "believed/real", "p10", "p90", "held", "bin=", "reading"]
+    al = ["l", "r", "r", "r", "r", "r", "r", "r", "r", "r", "l"]
 
     print("\nOVER TIME — believed÷realized in windows across each box's OWN pairs,\n"
           "earliest first. Read this BEFORE the pooled tables, for two reasons. A\n"
@@ -717,30 +768,51 @@ def main():
         print("  (* = that box's pairs share fewer distinct seconds than there are\n"
               "  windows, so its row is ordered by arrival, not by time)")
 
-    for title, key, note in (
+    for title, key, note, admit in (
             ("DECODE-LEVEL — by backend", lambda p: p.backend,
              "  `price floor` is the score as STAMPED, reservation factor still inside\n"
              "  it; `believed` is what it becomes once that factor is divided out and\n"
              "  the box's own reported prefill is taken back out. Both are LOWER\n"
              "  bounds, so over 1.00 is a finding and under it is not yet one. `held` is\n"
              "  the share of rows the reservation was applied to: a group at 100% is one\n"
-             "  whose floor says nothing about the rate under it. Every k and moment\n"
-             "  pooled — read OVER TIME and the k table before this one."),
+             "  whose floor says nothing about the rate under it. `bin=` is only\n"
+             "  meaningful per-k (— here). Every k and moment pooled — read OVER TIME\n"
+             "  and the k tables before this one.", False),
             ("DECODE-LEVEL — by what sourced the rate (tune.via)", lambda p: p.via,
              "  hot = a k-bin with enough samples (so the row measures the EWMA's\n"
              "  RECENCY, both sides being the same field); belief = the posterior, the\n"
              "  fusion under test; prior = the operator's speed= hint at 1/k, so that\n"
-             "  row is the HINT under test, not the tuner."),
+             "  row is the HINT under test, not the tuner. Only belief rows carry the\n"
+             "  exp(C·σ) optimism, which is why --sigma moves this table's belief row\n"
+             "  and must leave a hot row alone: that row IS the box's own number.", False),
             ("DECODE-LEVEL — by concurrency at admit (k_admit)", lambda p: p.k_admit,
              "  k=1 is the LEVEL test; k>1 is the CURVE test. A k=1 match with a k>1\n"
-             "  miss means a fitted α is wrong, not the solo rate.")):
+             "  miss means a fitted α is wrong, not the solo rate. `bin=` = the share of\n"
+             "  this group the tier binned at THIS k, i.e. how much of it really is bin k.\n"
+             "  Placement prices at admit-k but credits a completion to mean(admit,\n"
+             "  release), so a row mixes turns the next request was priced as k with turns\n"
+             "  that moved and earned their rate at another occupancy: read a low-`bin=`\n"
+             "  row WITH the table below and let the two agree before blaming α. A\n"
+             "  finding that survives both is not the grouping talking.", True),
+            ("DECODE-LEVEL — by the bin the tier wrote (mean of k_admit, k_end)",
+             lambda p: p.lived_k,
+             "  The turns whose rates BECAME each bin: grouped the way perf.cpp bins a\n"
+             "  sample, so this is the population a bin's EWMA is made of. Its rows were\n"
+             "  priced at their own admit-k, so this is not the bin's price against its\n"
+             "  samples — it is the bin's samples against whatever they were charged. Two\n"
+             "  tables on purpose: where they agree the k verdict is real, and where they\n"
+             "  disagree the gap is how much of a crowded box's belief came from turns\n"
+             "  that drained into the bin (reading fast) or crowded out of it (reading\n"
+             "  slow).",
+             False)):
         print(f"\n{title}")
         print(note)
         print(table(hdr, [[r["group"], r["n"], fmt(r["floor"]), fmt(r["believed"]),
                            fmt(r["real"]), fmt(r["ratio"], 2), fmt(r["p10"], 2),
                            fmt(r["p90"], 2), f"{r['held']:.0f}%",
+                           "—" if r["bin_match"] is None else f"{r['bin_match']:.0f}%",
                            verdict(r["ratio"], r["n"], args.thin)]
-                          for r in group_stats(pairs, key)], al))
+                          for r in group_stats(pairs, key, admit)], al))
 
     solo = [p for p in pairs if p.k_admit == 1 and p.k_end == 1]
     if probes or solo:
@@ -780,9 +852,13 @@ def main():
               "own k=1 rate is r(k), and α̂ = −ln r(k) ÷ ln k is the exponent the box\n"
               "actually runs at. The tier's last published fit for the same box is\n"
               "beside it (from the log's own `fit` records), which makes this the one\n"
-              "table that can say the CURVE is wrong rather than the level. Two\n"
+              "table that can say the CURVE is wrong rather than the level. Three\n"
               "honest limits: the knot (the k where the fit switches from α¹ to α²) is\n"
               "not in the log, so a row past it is comparing α̂ to the wrong exponent;\n"
+              "this table groups by k_admit while the tier's fit describes bins\n"
+              "binned at mean(admit, release), so part of any disagreement belongs to\n"
+              "that gap and not to the exponent — the lived-k table above\n"
+              "is the like-for-like one;\n"
               "and r(k) averages over requests that did not overlap perfectly, so k=2\n"
               "measured on a box that was briefly at k=3 reads low.")
         rows = []

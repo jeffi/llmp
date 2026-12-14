@@ -382,3 +382,20 @@ the client-side `usage.prompt_tokens_details.cached_tokens` and the backend's
 accounting sits beside the tier's byte-based estimate of the same fact — the
 comparison the reader's bound cannot make on its own, at the granularity of one
 request rather than one pooled table.
+
+A BIN IS NOT ITS ADMIT COUNT, and a reader must not let one stand for the other.
+Placement prices a box at the occupancy of the request being admitted
+(`tps_at(b, b.active + 1)`), while §3 credits a completion's rate to
+round-half-up mean of the occupancy at admit and at release, clamped to
+`max_bins`. Both are correct — the first is the next request's reality, the second
+is when a rate was actually earned — but they are different populations, and a
+table grouped by `k_admit` therefore charges bin k with turns that fed a different
+bin while comparing its priced rows against turns that did not live at k. A crowded
+box amplifies this: turns that drain into a bin read fast and turns that crowd out
+of it read slow, so a k-table row can flatter the tuner or frame it depending on the
+phase the log happened to catch. The reader answers this by printing both groupings
+and a `bin=` column (the share of an admit-k group whose rate really landed in that
+bin), and by treating only a ratio that survives BOTH tables as a finding about
+α. What remains irreducible is stamped, not guessed: `price` does not decompose its
+terms, so `tokens_est` stays reconstructed by the reader and the bin index a decision
+used stays implicit in the log.
