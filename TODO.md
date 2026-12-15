@@ -1,0 +1,415 @@
+# TODO
+
+## What this file is for
+
+Each entry is **one package of work for one session** — a thing we have decided we want,
+written so a fresh session (or a fresh agent) can start from it without re-deriving it.
+
+* **Append anything we discover but are not doing now.** If a task uncovers a real defect,
+  a missing signal, or a question that deserves its own session, it goes here with the
+  evidence that raised it, and the session moves on. This file exists so the discovery is
+  not lost and the session is not scattered.
+* **Do not work the list.** A session works its own task; it may *edit* an entry (sharpen
+  the gap, note what it found, mark it done) but it does not pick the next item.
+* **What is not for here.** Bugs with a reproduction go in GitHub issues (the tracker is at
+  zero today — every one of #1, #2, #11, #12, #14 is closed). Spec-level future hooks go in
+  `docs/spec/llmp/llmp-spec.md` §12, which remains the contract; this file is the queue of
+  work we have *chosen*, not the universe of work that is *possible*.
+* **An entry states what already exists**, with `file:line`, before it states a gap. Half of
+  a session's cost is rediscovering that a thing is already built — llmp's measured tier,
+  class pooling and state persistence have all been asked for twice already.
+* **Done means shipped**: merged to `main`, tagged, CI green on all three runs. Remove the
+  entry in the release commit that ships it, or mark it `SHIPPED v0.x.y` if the prose is
+  worth keeping as history.
+
+Status words: `unmeasured` (needs a measurement before anyone may propose a fix) ·
+`open` (ready for a session) · `partial` (something exists; the gap is named) ·
+`shipped, default off` (built and correct; the work is a default and a decision) ·
+`blocked on operator` (needs the live fleet, a decision, or both).
+
+---
+
+## Measured model
+
+### #41 — Price the prefill term honestly (the `prompt_ms` floor) · `unmeasured`
+
+**Ask.** Stop overcharging re-prefill, which is currently biasing placement toward cache
+glue on a caching fleet.
+
+**Exists today.** `core` prices a candidate's re-prefill as `t_pre = uncached_tok / pt`
+(`src/core/src/policy.cpp:128-152`), and `CachePolicy` drops the §7.1 warm penalty for a
+candidate only when that estimate is hot (`policy.cpp:165-167`). `prefill_tps` is the EWMA
+of the ratio `prompt_n ÷ (prompt_ms/1000)` fed by **every** sample with `prompt_n > 0`,
+ungated (`src/perf/src/perf.cpp:160-168`). `docs/spec/llmp/modules/perf.md` §3 records the
+consequence as a known limitation, deliberately *not* fixed.
+
+**Gap.** `prompt_ms` carries a per-turn floor (~0.33 s measured on a live box: cache
+lookup, batch admission, first token), so the ratio is a rate only where `prompt_n` is
+large. The estimate converges on the workload's prompt-length mix (median 289 tok/s where
+real turns run 737), which inflates the price of moving against staying warm — the exact
+trade §7.1 replaced the binary penalty to price — and a full cache hit is charged `t_pre ≈
+0` while the box spends the floor anyway. Both errors point the same way.
+
+**First step, and it is not a code change.** Regress `prompt_ms ≈ f + prompt_n / r` per
+backend from logs we already have (the JSONL `done` record carries `prompt_n`/`prompt_ms`/
+`cache_n` — `src/status/src/view.cpp:182-183`), fitting cold turns (`cache_n ≈ 0`) and warm
+turns separately, and print which case the fleet is in: real floor, or a prompt-length mix
+artifact. That answer picks the fix (two-parameter estimator vs a `prompt_n` gate like the
+decode bins' `min_stream_tokens`), and no fix may be proposed before it exists.
+`mockllama` cannot express the defect today — `timing_object()` computes `prompt_ms` with no
+floor (`tools/mockllama/main.cpp:498-533`) — so it needs `--prefill-floor MS` before the
+arithmetic is testable.
+
+**Decisions.** Gated to `--tune=measured` or applied at `load|cache` too (the lower tiers
+are byte-frozen below `Config::measured`, `src/perf/include/llmp/perf/perf.hpp:50-54`), and
+a routing-behavior change is not a patch: this is `v0.6` work, not `v0.5.x`.
+
+### Pool same-spec machines into one model class · `partial`
+
+**Ask.** All `taddi-mason-*` machines are the same spec; treat them as one class so the
+evidence from three boxes fits one model instead of three thin ones.
+
+**Exists today — more of this is built than the ask assumes.** Two mechanisms ship:
+
+* **Explicit** `class=S` on a `--backend`: "backends with the same class share the fitted
+  concurrency curve, and a class sibling's trusted level centers a newcomer's prior"
+  (`src/util/src/argparse.cpp:41-43`, parsed at `:300-305`). Pooling is always SHAPE
+  (`src/perf/src/perf.cpp:446-485`, the level-normalized hot bins of every member), and an
+  explicit class **additionally** centers the newcomer's level prior (`perf.cpp:534-545`,
+  `pool_level` at `perf.hpp:117-121`).
+* **Automatic** classing already runs: the ticker derives
+  `fp:build_info|model_alias|n_ctx|total_slots` from the backend's own `/props` and files
+  untagged backends under it, shape-only, never overwriting an explicit `class=`
+  (`src/app/main.cpp:1168-1183`). Decision #39 states the split: an explicit class pools shape
+  *and* level, a fingerprint match pools shape only (`docs/spec/llmp/llmp-spec.md:855-857`).
+
+**Gap.** `fp:` keys on build + model + capacity, **not silicon** — `hardware` is dropped at
+the parse boundary by doctrine (`src/llamacpp/include/llmp/llamacpp/metrics.hpp:24-27`), so no
+GPU/vendor fact survives anywhere and two different GPUs running the same build with the same
+alias and `n_ctx` collide into one class and pool curve shapes across genuinely different
+physics. Conversely one box serving two backends shares a fingerprint (shape-pooling is
+coincidentally right there — levels stay separate — but shared-core contention is invisible to
+the fit).
+
+**First step, and it is an operator action with zero code.** On a homogeneous fleet, say the
+class out loud: `--backend url,slots=…,class=taddi-mason` on each box. That switches on the
+level-prior pooling a fingerprint deliberately withholds, so a new or restarted box starts at
+its siblings' level instead of the `speed=` hint. The code question left over is a decision,
+not a defect.
+
+**Decisions.** (1) Is the fingerprint good enough to document as "same build + model +
+capacity, **not** same box" (`main.cpp:1168-1182` comment + `llmp-spec.md:1168`)? (2) Or is it
+worth re-admitting one vendor `hardware` string across a boundary that intentionally dropped it
+— a field in `BeMetrics`, one parse branch at `src/llamacpp/src/adapter.cpp:605`, its digest
+appended to the `fp:` key at `main.cpp:1179-1181` — to separate twins that differ only in
+silicon? If (2): pin the parse in `tests/llamacpp/` and make a mockllama pair differing only in
+`hardware` land in different classes while identical fingerprints share one shape.
+
+### Store the performance model between runs · `shipped, default off`
+
+**Ask.** Do not relearn the fleet on every restart.
+
+**Exists today — this is built, and it round-trips.** `--state-file` (M6b) writes atomically on
+`--state-save-interval` plus once in the shutdown drain, loads once at startup, rebases ages by
+the wall-clock gap since `saved_ts`, drops unknown names and URL-swapped rows
+(`src/app/main.cpp:325-352`), discounts each entry's samples by `0.5^(age/half_life)` and
+applies `--stat-ttl` (`perf.cpp:857,877`). For the **measured** submodel specifically the
+posterior's mean **and** variance are de-projected and restored
+(`mu = log(level_tps)`, `s2 = sigma_log² − kProcessQ·age`, `perf.cpp:904-919`) together with the
+trust gate's `has_mu/s2/last_obs/trusted_once` Schmitt latch — pinned at
+`tests/perf/test_measured.cpp:484-510`. `--persist-bindings` puts the affinity table in the same
+document.
+
+**Gap (narrow, and mostly deliberate).** Off by default: an empty `state_file` disables load
+*and* save entirely (`src/util/include/llmp/util/options.hpp:80-83`). Deliberately not restored:
+the decision #40 audit counters (written, never read back — "the durable record is the JSONL
+stream", `llmp-spec.md:881-884`) and the probe cadence (`probe_last` is ticker-local,
+`main.cpp:1109`, so the first idle tick may probe immediately). And the fit is never restored
+*as a fit*: it is re-derived at read time from the restored hot bins (`perf.cpp:446-511`), so
+the age discount can quietly drop a class's bins below `min_samples` and the curve reverts to
+the 1/k prior with only a `fit` edge event to mark that it happened.
+
+**First step.** Decide whether this fleet should run with `--state-file` at all — for the ask as
+phrased there is no code to write. Then verify what a restart actually keeps, which today is
+covered only at `--tune=observe`: `tests/integration/test_state_file.cpp` should gain a
+`--tune=measured` case that restarts a mockllama fleet and asserts `measured.level_tps/n_eff/
+trusted` survive a <300 s gap, and that a >300 s gap reads `trusted:false` alongside an immediate
+probe record.
+
+**Decisions.** Whether a state file older than the 300 s trust age should ever restore trust —
+relaxing that at load means placing traffic on a belief the gate exists to refuse. And whether
+"the discount can break a class fit" earns a sentence in `modules/perf.md` §5 (it deserves one
+either way).
+
+### Back the probes off as the model firms up · `partial`
+
+**Ask.** A probe is a real decode on a real box; a box that is well known should be asked less
+often than one nobody has measured.
+
+**Exists today — half the ask already works.** The probe runs only on the maintenance ticker
+(T3), only at `--tune=measured` (`src/app/main.cpp:1159-1206`), never while the box is unhealthy
+or busy (`:1188`), over a dedicated non-pooled connection with the whole transaction capped by
+`--probe-timeout` (`src/http/src/client.cpp:649-655`), with a route ladder
+`/completion`→`/v1/completions`→`/v1/chat/completions` latched per backend and a one-way
+`probe_unsupported` latch on all-404 (`src/llamacpp/src/adapter.cpp:153-157, 719-726`). **A
+trusted posterior is never probed at all** (`main.cpp:1189`, gate
+`src/perf/src/perf.cpp:582-592`) — that is a back-off, and it is the one that matters most.
+Its result is ingested honestly as a k=1 sample with `src=2` and its own audit counter, and
+discarded if the concurrency pair was not 0/0.
+
+**Gap.** Inside the untrusted state the cadence is a constant: `--probe-interval` forever, with
+no scaling by `σ_log`, `n_eff`, the age since the last real observation, or repeated failure — a
+box that times out is re-asked on schedule (only a 404 latches silence), and the σ and `n_eff`
+needed to do better are **read at `main.cpp:1187` and thrown away**. Worse, there is no
+fleet-wide budget: N idle untrusted boxes cost N × ≤5 s of serialized decode **inside one T3
+tick**, delaying `affinity.sweep`, the `EvictSink` drain and the state save behind them.
+
+**Smallest honest change.** Extract the gate into a testable seam —
+`perf::PerfModel::probe_due(backend, now) → {due, why}` — called from the ticker block at
+`main.cpp:1184-1206`, fed the σ/`n_eff`/age it already reads, plus a per-tick token bucket.
+Knobs in the house style: `--probe-interval-max` (the σ→0 ceiling, e.g. 4× the interval) and
+`--probe-budget SEC` (fleet decode-seconds per interval).
+
+**Test to write.** `tests/perf/test_measured.cpp` fake clock: one fused observation ⇒ no probe
+for ≥ interval, and σ regrowth to the demote boundary re-arms it **exactly once**; a budget test
+where 8 idle untrusted backends and a `--probe-budget` yield ≤ `ceil(budget/probe_ms)` asks per
+interval, asserted through the `probing.requests` ledger
+(`tests/integration/test_tune_measured.cpp:553-620` already asserts that ledger and its
+inertness one tier down).
+
+**Decision.** Is a probe allowed to hold up llmp's own maintenance (T3 head-of-line blocking of
+up to N × `--probe-timeout`), or must probes move off T3 / become cancellable when real traffic
+arrives?
+
+## Routing
+
+### Failover: a dead box still owns its queue, and a mid-stream death marks nobody · `partial`
+
+**Ask.** A backend dies ⇒ its requests go elsewhere, promptly, without the operator watching
+429s pile up.
+
+**Exists today — the pre-head path is complete and correct.** A connect failure before the
+response head releases the lease, marks the backend unhealthy **immediately** (no waiting for the
+poller) and re-acquires with that backend excluded; the exclusion is honored in the candidate
+filter, at every wake, and for affinity (`src/proxy/src/pipeline.cpp:863-877`,
+`src/core/src/policy.cpp:47-49`, `src/core/src/router.cpp:309,328,431-435`). Bindings on a down
+box are evicted with reason `BackendDown` and its `warm_holder` is cleared
+(`router.cpp:677-681` → `src/core/src/affinity.cpp:201-213`). All-down answers 503
+`llmp_no_backends` at enqueue and releases waiters with `NoHealthyBackend` after one
+`--health-interval` of grace (`router.cpp:282-297,423-424`).
+
+**Gap — three specific things, not a general "failover is missing".**
+
+1. **A mid-stream death marks no one.** `Action::MidFail` (`pipeline.cpp:851-862`) closes the
+   client stream and records `upstream_failed`, but never calls `on_health(false)`, so the box
+   stays `Healthy` in the document until the next poll (≤ `--health-interval` 15 s) and keeps
+   winning admission in the meantime. Mid-stream *retry* is deliberately out (buffer-and-resume
+   is a §12 hook); the one-line health report on that path is not out, and is the cheap half.
+2. **Waiters bound to a dead backend burn the whole `--queue-timeout`.** `on_health` does wake
+   the kernel, but the bound-admission loop breaks on `!healthy()` (`router.cpp:308`), so under
+   the default `--bound-full-policy=wait` they sit out the full 120 s and expire as 429 on a box
+   llmp has already declared dead. Only `spill` rescues them (`router.cpp:257-273`).
+   `tests/core/test_router_failover.cpp` currently *pins* that behavior
+   (`bound_ticket_on_unhealthy_backend_times_out_not_spilled`) — a fix changes that test's shape,
+   deliberately and visibly, not silently.
+3. **`--retries` defaults to 2 attempts total**, so a fleet of three or more never tries
+   candidate #3 during an outage (`options.hpp:57`).
+
+**Smallest honest change.** Generalize the bound-waiter re-decide so it also fires for `Wait`
+when the bound backend is `Unhealthy` — keep the ticket number, rejoin the global FIFO, say so in
+the log (`router.cpp:257-273`); add one `on_health(bid, false, …)` to the `MidFail` branch; and
+let `--retries` mean "every candidate" at a sentinel value. No new knob is strictly required; if
+the rescue needs an opt-out it is `--wait-on-down wait|spill`, in the existing policy-naming
+style.
+
+**Tests.** Fake clock, `tests/core/test_router_failover.cpp`: a bound waiter resolves to a
+**survivor's** lease at `on_health(t1, false)`, and still times out at `--queue-timeout` when
+there is no survivor. Integration, `tests/failure_topology` (mid-run `SIGKILL`): the killed
+backend's `/stats` row reads `Unhealthy` **without** waiting a poll cycle, and `--retries 3`
+across three mockllamas turns a 502 into a 200.
+
+**Decisions.** May a waiter be re-pointed off the backend its affinity binds it to — paying a
+full re-prefill and contradicting §6.3's "the binding follows service" — the instant that box is
+known down, and must that be reversible when it rejoins?
+
+### Move load onto a box that came back · `open`
+
+**Ask.** A backend returns ⇒ the fleet actually uses it, instead of letting it idle while
+`--persist-bindings` keeps everyone pinned where they were.
+
+**Exists today.** Recovery is a successful `GET /health` on the slow `--offline-probe-interval`
+(60 s) cadence (`src/llamacpp/src/health_poller.cpp:84-107`) → `Router::on_health(ok=true)`:
+cold rejoin, `warm_holder` and `down_since` cleared, then one admission pass that re-scores the
+global FIFO (`router.cpp:322-344`) — so **already-queued unbound waiters do land on it
+immediately**. It carries no warm penalty (its holder is empty) and its `active+1` denominator is
+1, which is exactly why a *fresh* conversation prefers a rejoiner over a warm-penalized survivor —
+pinned by `tests/integration/test_backend_offline_cycle.cpp`, which also pins that the
+pre-kill conversation does **not** land on it. The migration veto can move a bound session
+*onto* a newcomer too, because `migration_target` takes the global argmax rather than an escape
+hatch (`policy.cpp:271-279`) — but it needs 1.25× sustained 45 s, and a hint-priced box cannot
+outbid a hot-measured incumbent.
+
+**Gap.** There is **no rebalancer of any kind** — no placement pass on the ticker, no exploration
+bid for a candidate with no belief — so a restored box gets only whatever new unbound traffic
+happens to arrive, for exactly as long as its `speed=` hint understates it. Three structural
+holes:
+
+1. **The anti-exile boost is gated on having a belief.** `MeasuredPolicy::score` multiplies by
+   `exp(0.5·σ_log)` only when a *trusted* posterior supplied the rate
+   (`policy.cpp:217-226`); a box with no posterior falls to `speed/k_after` with no multiplier at
+   all (`policy.cpp:202-211`) — the one state that most needs the bid gets none of it.
+2. **Nothing re-validates a rejoining box's model.** `PerfModel::states_` is keyed by name and
+   nothing clears it on down/rejoin (no reset exists in `perf.cpp`/`perf.hpp`), so a box down
+   < 300 s rejoins **still trusted on its pre-restart belief** — possibly a different build or
+   `-np` — and its idle probe stays suppressed by that belief.
+3. **The rejoin itself triggers no probe.** The surviving `probe_last[name]` (`main.cpp:1200`)
+   keeps the ticker from asking the newcomer what it can actually do.
+
+**Smallest honest change.** Give a candidate with no trusted posterior the prior's own σ
+(`σ_log = ln 2` ⇒ ×√2, the constant already documented at `policy.cpp:183-188`) so an unmeasured
+box bids, samples, and earns the real multiplier; and on a `Healthy` rejoin mark its perf entry
+untrusted-and-due (`perf::PerfModel::invalidate(backend, now)`) and clear `probe_last[name]` so
+the ticker asks it on the next tick. Knob, house style: `--coldstart-bonus F` (default √2, 1
+disables).
+
+**Tests.** `tests/core/test_measured_policy.cpp`: an oracle that answers for one box and not the
+other must still let the unmeasured box win while idle — and note this **narrows the file's
+existing "ALL-COLD is bit-identical" property**, which must be re-scoped on purpose, with the
+reason in the test's own comment, not quietly worked around.
+`tests/integration/test_backend_offline_cycle.cpp`: restart on the same port ⇒ `X-LLMP-Backend`
+shifts **existing** conversations onto the rejoiner, and `probing.requests` rises within one
+`--probe-interval`.
+
+**Decisions.** May an already-bound conversation be interrupted and moved onto a recovered box (a
+paid full re-prefill against §6.3)? And may a rejoining box's retained posterior be thrown away —
+or is "I already measured that box this morning" exactly what the operator wants kept?
+
+### Two requests land on one box while its idle siblings wait · `blocked on operator`
+
+**Ask.** The operator's report: "2 requests get routed to taddi-mason-1 while
+taddi-mason-2 and -3 are idle. There is no way that is a better load balance than
+distributing." Either it is intended and the page should say so, or it is a bug and it needs
+a test.
+
+**Verdict from the code (no fleet access needed to reach it).** Three answers cover the
+observation, and only the third is a defect candidate:
+
+1. **Same session, never scored.** A digest hit whose target is healthy and has a free slot is
+   direct-admitted with **zero** `best_locked` calls (`src/core/src/router.cpp:442-443,
+   508-511`) — §6.3, intended. And §6.2/§6.4 make it wider than it looks: identity is derived
+   from the digest (`src/core/src/digest.cpp:86-102`), the pipeline **adopts the hit's session
+   id** and ignores `X-LLMP-Session` (`src/proxy/src/pipeline.cpp:545-552`), and a shallower
+   conversation sharing a checkpoint adopts the deeper owner's session
+   (`src/core/src/affinity.cpp:104-124`). Two agents running one harness with one system prompt
+   are one session, so they stack by design.
+   *Fingerprint:* `live` is keyed by session (`src/status/src/model.cpp:109,300-305`), so
+   same-session concurrency renders as **one `live[]` row while `backends[].active == 2`**.
+2. **Warm reservation, the arithmetic that stacks.** An idle sibling inside `--cache-reserve`
+   (600 s) is multiplied by `warm_penalty` 0.25 (`src/core/src/policy.cpp:58-71`), and
+   `warm_since` is **refreshed at every release** (`router.cpp:578-579`). So a busy box-1 scores
+   `1/(1+1) = 0.5` and an idle-but-just-released sibling scores `1/1 × 0.25 = 0.25` — the new
+   session stacks. With equal `speed=` a *clean* idle box wins 1.0 > 0.5, so the static tier
+   never stacks on arithmetic alone: **the only stacking path is a still-discounted idle box.**
+   Related and worth knowing: ties break fewer-active then **lexicographic name**
+   (`router.cpp:161-163`), so a cold fleet always opens on `taddi-mason-1`.
+3. **Refuted, so nobody spends a session on it.** Synthetic probes hold no lease — they run only
+   when `active == 0` and never enter the router (`src/app/main.cpp:1188,1218`), so they cannot
+   make a box look busy; `cfg.slots` appears only in the candidate filter and the bound-queue
+   divisor, so a big `slots=` *permits* stacking and never *prefers* it; and the migration veto
+   only moves a session **off** a box (`policy.cpp:262-302`), it cannot stack (though two
+   sessions may each migrate *onto* a posterior-fast box).
+
+**Operator recipe — settle it in one request while it is happening** (`/stats` takes the API key
+or the dashboard token):
+
+1. `curl -s -H "Authorization: Bearer $KEY" localhost:4000/stats | jq '[.live[]|{session,
+   backend,req_bytes}],[.backends[]|{name,active,slots,healthy,warm_holder,queued}]'` — the same
+   `live[].session` on both = mechanism 1; distinct ids = not binding.
+2. `.bindings_view[]|{session,backend,depth}` — one session → box-1 at small `depth` for two
+   different workloads = the §6.2 prefix-merge; two bindings that both chose box-1 = go on.
+3. `curl -s 'localhost:4000/stats?since=0' | jq '[.events[]|select(.ev=="start")][-4:]'` —
+   `tune.keep:true` is a direct admit, `tune.div_hint:true` means the measured tier diverged from
+   the static hint, and **no `tune` object at all means the tier is off**, which kills the
+   "it believes box-1 is faster" theory in one look (`.meta.tune` confirms).
+4. Siblings' `healthy`/`last_error`/`down_since` — `Unknown` and `Unhealthy` are never candidates
+   (`policy.cpp:45`), and recovery waits a `--offline-probe-interval` (60 s).
+5. Warm-reservation check: `.backends[]|{name,warm_holder,active}` beside `.recent[:6]` — box-2/-3
+   idle with `warm_holder` set by a `done` under 600 s ago, while box-1 carries a stream older
+   than that = mechanism 2, the defect-shaped one.
+6. Control experiment, definitive and client-side: send two bodies whose **system prompts
+   differ**. Byte-identical prefixes always land together (intended); if differing prefixes
+   spread, it was identity all along.
+
+**The test that decides it.** `tests/core/test_router_prefix_merge.cpp`, fake-clock jaguar/taddy
+harness (`tests/core/core_test.hpp`, the `test_router_motivating` pattern):
+*Pass-if-intended* — bind session A to taddy-1, acquire the same digest again while the lease is
+held, assert both leases on taddy-1 with `taddy-2.active == 0` (no candidate was ever scored).
+*FAIL-able, the real question* — taddy-1 holds one lease **older** than `cache_reserve` (its own
+window dead) and taddy-2 is idle but released someone 1 s ago (window open); a third session
+acquires. Today it lands on **busy taddy-1** (0.5 > 0.25). If the answer is "a box with no
+traffic should not still be discounted", the fix is to drop or bound the discount once
+`active == 0`, and that assertion flips — which is a placement change, so it is `v0.6`-line work
+with the same semver care as #41. Mirror at integration level on a 3-mockllama topology using the
+`test_opencode_shape.cpp` real-harness fixtures, asserting distinct-vs-shared `X-LLMP-Backend`
+per hypothesis.
+
+## Dashboard
+
+### Draw the learned model per backend · `open`
+
+**Ask.** Show, per server, the performance model llmp actually believes — the operator's
+image is a simple line plot.
+
+**Exists today.** Every number a plot needs is already on the wire, so **no `/stats` field is
+required** (and `schema` stays 1 either way). The `perf` section is merged by the proxy after
+`render_stats`, **full documents only** (`src/proxy/src/ui.cpp:266-268`) and is retained
+across ticks (`src/ui/app.js:1155-1167`) — the 1 s tick frame deliberately carries none of it
+("everything that moves between two ticks", `src/status/src/view.cpp:674-676`). Per backend
+(`src/perf/src/perf.cpp:643-733`): `tps_by_k[]{k,samples,tps,hot,avg_out?}` (only bins that
+were lived; bin = round-half-up mean of `k_admit`/`k_end`),
+`measured{level_tps,sigma_log,n_eff,trusted,band_lo_tps,band_hi_tps,confidence,
+curve{alpha1,alpha2,fitted}}`, and `audit{samples,rejected,lengths_used[],lengths_rejected[]}`.
+The model's shape is `r(k) = k^-α1` to the knot, `knot^-α1·(k/knot)^-α2` beyond, fitted by
+least squares on level-normalized hot bins pooled across the class, α clamped [0,2], and
+**no fit anywhere ⇒ `r(k) = 1/k`, the §7.1 cold prior itself** (`perf.cpp:446-517`).
+The page also already knows how to earn a card line: the tuner line's `.tbin` bars
+(`app.js:776-807`, `app.css:156-168`) and the fleet's two remaining canvases
+(`app.js:1080-1147`).
+
+**Gap — what to draw, and what must not be.** Plot **rate against concurrency**, not rate
+against time: x = k (1..`max_bins`), y = decode tok/s. That axis has no time dimension, so it
+cannot scroll — which was precisely why v0.4 deleted the two per-backend sparklines ("a flat
+series still scrolls"; an instantaneous value plotted against time reads as traffic in an idle
+box, `app.js:136-140`, `app.css:184-188`).
+
+* **Measured** = the bin points. `hot:true` solid (placement prices those verbatim),
+  `hot:false` faded — measured but untrusted, consumers "MUST fall back"
+  (`src/perf/include/llmp/perf/perf.hpp:90-91`). Hover keeps `samples` + `avg_out`, as the
+  `.tbin` line already does.
+* **Fit** = the `r(k)` polyline through `level_tps`, drawn only when `curve.fitted` and
+  labeled *fit* (the card already prints `curve 1.00/k0.35`, `app.js:748-749`). Unfitted, the
+  curve **is** the 1/k prior: dashed, labeled *prior 1/k (unfitted)*, never as data.
+* **Guess** = the band `band_lo_tps·r(k)` … `band_hi_tps·r(k)` — `exp(μ±σ)` projected
+  uncertainty, whose standing is the word `confidence: reliable|learning`, the same gate
+  placement consults.
+* **Must not be drawn:** a value at any k with no bin (absence, not interpolation), any
+  extrapolation past the largest lived bin, the band as if it were measured, and class pooling
+  as if it were per-box — `class`/`pool_level` and the curve `knot` are **not serialized**
+  (`perf.cpp:694-699`), though the knot is the operator's `slots=`, which the page already has
+  as `backends[].slots`.
+
+**Implementation shape.** Inline SVG inside the existing `.tuner` area: no canvas, so the v0.4
+zero-width-in-a-fragment trap (`app.js:1082`, git `d882b80`) cannot recur. Cadence is the slow
+`/props` tier — bins are 600 s-half-life EWMAs and trust decays over 300 s — so it belongs to
+the 10 s re-baseline, never a tick frame. Files: `src/ui/app.js`, `src/ui/app.css`,
+`dashboard.html` help text. `tests/status/test_status.cpp`'s `TEST(test_render_stats)` (:780+)
+is byte-exact and unaffected (perf merges downstream); the model's shapes are pinned by
+`tests/integration/test_audit_measured.cpp`, and the page lane by
+`tests/integration/test_dashboard_lane.cpp` — neither needs a new field, so a plot over what
+exists changes no lane.
+
+**Decisions.** One mini-plot per backend card with its own y-axis (matches the per-card `.tbin`
+shape; `app.css:158-162` notes a cross-box figure would need a shared axis) **or** one curve
+per class with a shared axis — the latter is the honest picture for a homogeneous fleet but
+needs a server change first, because the class assignment is not in `/stats` at all. That
+makes this entry the display half of "Pool same-spec machines into one model class".

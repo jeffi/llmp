@@ -20,6 +20,24 @@ restarting it requires the operator.
 - **Probe instances bind unusual ports** (180xx-185xx), never 4000, never a fixed port that
   a test suite also uses, and are always stopped by recorded PID.
 
+## Work tracking: `TODO.md`
+
+[`TODO.md`](TODO.md) is the queue of work we have **chosen**; one entry is one session's
+package, written so a fresh session can start from it without re-deriving anything.
+
+- A session works **its own task**. It may sharpen an entry, record what it learned, or mark
+  an entry done — it does not pick the next item off the list.
+- Anything a task discovers but does not fix gets **appended here with the evidence that
+  raised it**, in the entry's own shape (what exists, with `file:line`, then the gap, then
+  the first step). Discoveries lost to a finished session are the failure mode the file
+  exists to prevent.
+- Before "adding" a capability, **read the entry and then the code it cites.** llmp's
+  measured model, class pooling and state persistence have each been asked for at least
+  twice; usually a part of it exists and only the gap is real.
+- Reproducible bugs are GitHub issues, spec-level future hooks are llmp-spec §12, and the
+  binding contract is always `docs/spec/`. `TODO.md` claims nothing normative.
+- An entry is done when it is **shipped**: merged to `main`, tagged, CI green.
+
 ## Reproducing CI locally
 
 - Docker cannot bind-mount this repo (`mounts denied`); `git archive HEAD | docker exec -i

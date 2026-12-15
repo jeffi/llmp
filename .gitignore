@@ -17,3 +17,8 @@ __pycache__/
 audit-*.jsonl
 loadgen-*.jsonl
 loadgen-*.log
+# …and any one-off verification run named after what it checked (a keep-flag run, a
+# failover run): same shape, same reason — records the operator reads, never sources
+*-check.jsonl
+*-check.log
+*-check
