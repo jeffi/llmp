@@ -86,9 +86,22 @@ by that same factor, i.e. reads HIGH), max_bins = 8, and tokens_est's cold defau
 unmultiplied ("hot bin: none") and returns the cold prior unmultiplied too, so
 --sigma touches only `via=belief` rows — reading it as a global deflation would
 turn a hot bin, which is the box's own number verbatim, into a 1.35× "under-call".
-tokens_est itself is the deployment's generated-length EWMA, which is not
-stamped, so it is reconstructed here from the log's own completions —
-`--tokens-est` pins it if you would rather assert it.
+tokens_est itself is the deployment's generated-length EWMA, and it is NOT stamped,
+so the reader REPLAYS it: perf.cpp's `ingest()` feeds one fleet-wide Ewma with every
+completion's tokens (and every probe's — a probe enters through the same function),
+and policy.cpp prices with its slow component once 20 samples have landed, or with
+the constant 128 before that. Half-life is 600 s, so the estimate is TIME-weighted
+and carries a change in the length mix for minutes. Averaging the last few
+completions instead — which is what this reader used to do — diverges from the tier
+which is what this reader used to do — diverges from the tier on any fleet whose
+traffic is not uniform, and it diverges in the direction that flatters the tier: a
+proxy serving both a chatty agent and a poller was replayed at ~250 where the tier
+had been pricing with 128 since boot, and the same kept-binding population read 0.55
+against 0.89 depending on which of the two was used. The flags `--min-samples` and
+`--tokens-halflife` mirror a build compiled with a different Config; `--tokens-est`
+pins the number if you would rather assert it than replay it. Either
+way the banner says which of the three happened, because a "believed" figure is only
+as good as the tokens_est it was inverted with.
 
 THE FACTOR THAT DOMINATES A BUSY FLEET. §7.1 multiplies the whole score by
 `--warm-penalty` (0.25) while a backend holds ANOTHER session's cache inside
@@ -161,6 +174,65 @@ K_WARM_PENALTY = 0.25          # --warm-penalty: the factor on the SCORE when an
                                # session holds that box's cache inside the reservation
 K_MAX_BINS = 8                 # perf.hpp: tps_by_k is indexed 1..max_bins, and a sample
                                # whose mean-k exceeds it is CLAMPED into the last bin
+K_TOKENS_HALFLIFE_S = 600.0    # perf.hpp Config: half_life_s — the decay tokens_est's
+                               # EWMA actually runs on (llmp exposes no flag for it)
+K_MIN_SAMPLES = 20             # perf.hpp Config: min_samples — the EWMA's hot gate, the
+                               # point before which policy.cpp prices with the 128 default
+
+
+class GenLenEwma:
+    """The tier's OWN generated-length EWMA, replayed rather than approximated.
+
+    perf.cpp's `ingest()` feeds ONE fleet-wide Ewma with every completion's tokens —
+    and every probe's, since a probe is ingested through the same function — and
+    policy.cpp's `tokens_est` is that EWMA's `slow` once hot, `kDefaultTokensEst`
+    (128) until then. A "mean of the last N completions" gets three properties of it
+    wrong, and a mixed fleet shows all three:
+
+      * It is TIME-weighted (half-life 600 s), not count-weighted: a burst of long
+        turns keeps pricing the next many minutes of short ones, so a fleet whose mix
+        changed two minutes ago is still being priced by the old mix. A window of the
+        last few completions tracks the burst instead of the tier.
+      * It is cold until `min_samples` (20) and prices with the constant 128 before
+        that, whatever the traffic looked like — so every boot's first decisions were
+        made with a number no client ever sent.
+      * It is fed by EVERY completion and probe, not the subset a report keeps. A
+        fleet of 8-token holds has a `tokens_est` near 8 even though every table shows
+        no rows at all (--min-tokens drops them from the TABLES, not from the tier).
+
+    The log stamps seconds where the tier saw nanoseconds, so a burst inside one
+    second advances this replay less than it advanced the tier. That is the replay's
+    whole error, and at a 600 s half-life it is a fraction of a second of drift
+    (α ≈ 0.001155·dt); --tokens-est is the escape hatch when an operator would rather
+    assert the number than reconstruct it, and --tokens-halflife mirrors a build
+    compiled with a different Config.
+    """
+
+    def __init__(self, half_life=K_TOKENS_HALFLIFE_S, min_samples=K_MIN_SAMPLES):
+        self.half_life = half_life if half_life > 0 else 0.0
+        self.min_samples = max(1, min_samples)
+        self.slow = 0.0
+        self.samples = 0
+        self.last = None
+        self.first_hot = None       # the first value placement ever priced from
+
+    def value(self):
+        """What `gen_tokens()` would answer right now — 128 until the gate opens."""
+        return self.slow if self.samples >= self.min_samples else K_DEFAULT_TOKENS_EST
+
+    def update(self, tokens, at):
+        """Ewma::update verbatim: the first sample SEEDS it, then the blend."""
+        if not tokens > 0.0:
+            return                  # ingest()'s `if (s.tokens > 0)` guard
+        if self.samples == 0:
+            self.slow, self.last, self.samples = tokens, at, 1
+        else:
+            dt = 0.0 if self.last is None or at is None else max(0.0, at - self.last)
+            if self.half_life > 0.0 and dt > 0.0:
+                self.slow += (1.0 - 0.5 ** (dt / self.half_life)) * (tokens - self.slow)
+            self.last, self.samples = at, self.samples + 1
+        if self.first_hot is None and self.samples >= self.min_samples:
+            self.first_hot = self.slow
 
 
 class Counter(dict):
@@ -359,16 +431,16 @@ def load(path):
     return events, logs, torn
 
 
-def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens,
-         cache_reserve=K_CACHE_RESERVE_S, warm_penalty=K_WARM_PENALTY):
-    """Match starts to dones, reconstruct tokens_est as it evolved, and collect
-    the audit's one-way facts (probes, trust flips, fits, migrations)."""
+def pair(events, min_tokens, tokens_halflife, min_samples, tokens_est_fixed, sigma,
+         max_sens, cache_reserve=K_CACHE_RESERVE_S, warm_penalty=K_WARM_PENALTY):
+    """Match starts to dones, replay tokens_est as the tier ran it, and collect the
+    audit's one-way facts (probes, trust flips, fits, migrations)."""
     pending = defaultdict(list)          # session -> [(seq, start)] unmatched
     pairs, attempts_unseen, unstamped, done_no_start = [], 0, 0, 0
     not_invertible = Counter()
     probes = defaultdict(lambda: {"ok": 0, "fail": 0, "tps": [], "err": Counter()})
     trust, fits, migrations = [], [], []
-    history = []                         # completed token counts, in order
+    gen_len = GenLenEwma(tokens_halflife, min_samples)  # the tier's own EWMA, replayed
     holder = {}                          # backend -> (t, session): §7.1 warm_holder
 
     for rec in events:
@@ -400,6 +472,18 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens,
         if ev == "start":
             pending[rec.get("session", "")].append((rec.get("seq", 0), rec))
         elif ev == "done":
+            # tokens_est is the tier's generated-length EWMA AT DECISION time, so it is
+            # read here BEFORE this completion enters it, never from the future. The
+            # completion's timestamp stands in for the admit's: against a 600 s
+            # half-life the two are the same number, and a whole second of skew moves
+            # the blend by ~0.1%.
+            est = tokens_est_fixed
+            if est is None:
+                est = gen_len.value()
+            # Ingested whether or not this report keeps the row: the tier prices from
+            # EVERY completion, including the short ones --min-tokens drops out of the
+            # tables, so a fleet of 8-token holds really does run on tokens_est ≈ 8.
+            gen_len.update(float(rec.get("tokens") or 0.0), parse_ts(rec))
             sess = rec.get("session", "")
             queue = pending.get(sess, [])
             # A retried request stamps one start per ATTEMPT and completes once
@@ -438,24 +522,21 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens,
             tokens = int(rec.get("tokens") or 0)
             if tokens < min_tokens or float(rec.get("tps") or 0.0) <= 0:
                 continue
-            # tokens_est is the deployment's generated-length EWMA at DECISION
-            # time, so it is built from the completions that had finished by now,
-            # never from this one or from the future.
-            est = tokens_est_fixed
-            if est is None:
-                est = (sum(history[-len_window:]) / len(history[-len_window:])
-                       if len(history) >= 1 else K_DEFAULT_TOKENS_EST)
             p = Pair(start, rec, est, sigma, max_sens, warm_penalty)
             if p.believed is None:
                 not_invertible[p.why_no_belief] += 1
             else:
                 pairs.append(p)
-            history.append(tokens)
         elif ev == "probe":
             be = rec.get("backend", "?")
             if rec.get("ok"):
                 probes[be]["ok"] += 1
                 probes[be]["tps"].append(float(rec.get("tps") or 0.0))
+                # A probe is ingested through the SAME PerfModel::ingest as a client
+                # completion (main.cpp), so its 32 tokens are in tokens_est too. Omit
+                # them and a probe-heavy idle fleet reads as pricing longer turns than
+                # the tier thought it was pricing.
+                gen_len.update(float(rec.get("tokens") or 0.0), parse_ts(rec))
             else:
                 probes[be]["fail"] += 1
                 probes[be]["err"][str(rec.get("err", ""))[:72]] += 1
@@ -472,7 +553,7 @@ def pair(events, min_tokens, len_window, tokens_est_fixed, sigma, max_sens,
             if not st.get("tune"):
                 unstamped += 1
     return (pairs, probes, trust, fits, migrations, attempts_unseen, unstamped,
-            done_no_start, not_invertible)
+            done_no_start, not_invertible, gen_len)
 
 
 def group_stats(pairs, key, admit_key=False):
@@ -619,11 +700,17 @@ def main():
                     help="sample size below which a bias is reported but not judged")
     ap.add_argument("--windows", type=int, default=5, metavar="N",
                     help="buckets for the trend table (default 5)")
-    ap.add_argument("--len-window", type=int, default=10, metavar="N",
-                    help="how many previous completions approximate the generated-"
-                         "length EWMA that tokens_est was (default 10)")
+    ap.add_argument("--tokens-halflife", type=float, default=K_TOKENS_HALFLIFE_S,
+                    metavar="S",
+                    help="the generated-length EWMA's half-life in seconds, mirrored\n"
+                         f"  from perf's Config (default {K_TOKENS_HALFLIFE_S:.0f}; 0 makes\n"
+                         "  every sample the whole estimate)")
+    ap.add_argument("--min-samples", type=int, default=K_MIN_SAMPLES, metavar="N",
+                    help="samples before tokens_est stops being the cold default of\n"
+                         f"  {K_DEFAULT_TOKENS_EST:.0f}, mirrored from perf's Config "
+                         f"(default {K_MIN_SAMPLES})")
     ap.add_argument("--tokens-est", type=float, default=None, metavar="N",
-                    help=f"assert tokens_est instead of reconstructing it (llmp's own "
+                    help=f"assert tokens_est instead of replaying the EWMA (llmp's own "
                          f"cold default is {K_DEFAULT_TOKENS_EST:.0f})")
     ap.add_argument("--max-sensitivity", type=float, default=0.5, metavar="S",
                     help="keep a believed-rate row only while an error in tokens_est "
@@ -660,10 +747,10 @@ def main():
         return 2
 
     (pairs, probes, trust, fits, migrations, attempts_unseen, unstamped,
-     done_no_start, not_invertible) = pair(
-        events, args.min_tokens, max(1, args.len_window), args.tokens_est,
-        args.sigma, max(0.0, args.max_sensitivity), max(0.0, args.cache_reserve),
-        args.warm_penalty)
+     done_no_start, not_invertible, gen_len) = pair(
+        events, args.min_tokens, args.tokens_halflife, max(1, args.min_samples),
+        args.tokens_est, args.sigma, max(0.0, args.max_sensitivity),
+        max(0.0, args.cache_reserve), args.warm_penalty)
 
     if args.backend:
         pairs = [p for p in pairs if p.backend == args.backend]
@@ -720,6 +807,14 @@ def main():
             "attempts_without_completion": attempts_unseen,
             "not_invertible": dict(not_invertible),
             "sigma": args.sigma, "tokens_est": args.tokens_est,
+            # What the tier actually priced with, when the reader replayed it instead
+            # of being told: a machine re-deriving `believed` needs the same number,
+            # including the stretch where it was still the 128 cold default.
+            "tokens_est_replayed": None if args.tokens_est else {
+                "samples_absorbed": gen_len.samples,
+                "half_life_s": args.tokens_halflife, "min_samples": args.min_samples,
+                "gate_opened_at": gen_len.first_hot, "final": gen_len.slow,
+                "cold_default": K_DEFAULT_TOKENS_EST},
             "warm_penalty": args.warm_penalty, "cache_reserve_s": args.cache_reserve,
             "pairs_penalty_priced": held, "pairs_holder_unknown": unk,
             "decode_by_backend": group_stats(pairs, lambda p: p.backend),
@@ -744,9 +839,20 @@ def main():
     print(f"tune-check {args.log}")
     print(f"  {len(events)} events (+{log_lines} log records, {torn} torn) · {stamped} "
           f"stamped placement(s) · {len(pairs)} paired{span}")
-    print(f"  tokens_est reconstructed per decision from the log's own completions"
-          f"{f' (asserted: {args.tokens_est:.0f})' if args.tokens_est else ''}"
-          f"; median assumed {fmt(med(p.tokens for p in pairs), 0)}")
+    if args.tokens_est:
+        print(f"  tokens_est asserted: {args.tokens_est:.0f} (the tier's own cold default "
+              f"is {K_DEFAULT_TOKENS_EST:.0f}); median paired completion "
+              f"{fmt(med(p.tokens for p in pairs), 0)}")
+    else:
+        gate = (f"the gate opened at {gen_len.first_hot:.0f} tokens"
+                if gen_len.first_hot is not None
+                else f"never hot: the tier priced EVERY decision here with the "
+                     f"{K_DEFAULT_TOKENS_EST:.0f} default")
+        print(f"  tokens_est replayed from the tier's own EWMA (half-life "
+              f"{args.tokens_halflife:.0f} s, {K_DEFAULT_TOKENS_EST:.0f} until "
+              f"{args.min_samples} samples, fed by every completion AND every probe): "
+              f"{gen_len.samples} absorbed, {gate}, now {fmt(gen_len.slow, 0)}"
+              f"; median paired completion {fmt(med(p.tokens for p in pairs), 0)}")
     if args.sigma:
         print(f"  optimism divided out of belief-priced rows: exp({K_OPTIMISM_C}·"
               f"{args.sigma}) = {math.exp(K_OPTIMISM_C * args.sigma):.3f}")
