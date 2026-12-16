@@ -26,7 +26,9 @@ Status words: `unmeasured` (needs a measurement before anyone may propose a fix)
 `open` (ready for a session) · `partial` (something exists; the gap is named) ·
 `shipped, default off` or `shipped, in use` (built and correct; the work left is a default, a
 window, or a decision) ·
-`blocked on operator` (needs the live fleet, a decision, or both).
+`blocked on operator` (needs the live fleet, a decision, or both) ·
+`answered, fence to write` (the mechanism is identified and measured; what remains is a test that
+pins the behaviour so a future change cannot regress it silently — not a fix).
 
 ---
 
@@ -209,8 +211,11 @@ it was re-probed at 13:42:08 — **256 s later**. That is not the interval, it i
 un-latching: `kTrustAgeS = 300` demotes a silent box outright (`src/perf/src/perf.cpp:57-59`) and
 σ-regrowth demotes it sooner when its evidence is thin, since
 `n_eff(t) = n₀ / (1 + n₀·t/1800)` (`kProcessQ = (ln 2)²/1800`, `perf.cpp:47`) crosses the
-Schmitt floor `kTrustLo = 3` at `t = 1800(n₀−3)/(3n₀)` — 256 s at `n₀ = 5.24`, and **saturating at
-600 s as `n₀ → ∞`**. So an idle box is re-asked every ≤300 s whatever `--probe-interval` says, and
+Schmitt floor `kTrustLo = 3` at `t = 1800(n₀−3)/(3n₀)` — **256 s at the boot value `n₀ = 5.24`, to
+the second.** That σ arm's asymptote is 600 s as `n₀ → ∞`, but on the second boot, with the boxes
+seeded to `n₀` 8.2-8.6 (σ arm ≈ 390 s), the observed steady-state gap was **301-302 s on every
+box**: `kTrustAgeS = 300` fires first, and the 600 s asymptote is unreachable while the age cap
+stands. Either way an idle box is re-asked every ≤300 s whatever `--probe-interval` says, and
 `--probe-interval` only sets the floor once demoted and the re-ask rate of a box whose probes keep
 failing (only a 404 latches silence). The previous day's 1855 probes over 41 h — one per box per
 ~320 s — *is* that ceiling, not the `10 s` the fleet was launched with. Two consequences for this
@@ -229,8 +234,10 @@ the σ and `n_eff` needed to do better are **read at `main.cpp:1187` and thrown 
 `main.cpp:1184-1206`, fed the σ/`n_eff`/age it already reads, plus a per-tick token bucket. The
 back-off has to move the **demote boundary**, not the cadence, or it changes nothing: let the age
 cap scale with evidence (`max(kTrustAgeS, t_demote(n₀))`, bounded by a `--probe-max-age`) so a
-heavily-observed box can go 10 silent minutes instead of 5. A `--probe-interval-max` alone is
-inert for exactly the reason above — write that down before anyone spends a session adding it.
+heavily-observed box can go 10 silent minutes instead of 5. Moving only the σ path changes nothing
+for a box that is well known — that is exactly what the 301-302 s measurement says. A
+`--probe-interval-max` alone is inert for the same reason — write that down before anyone spends a
+session adding it.
 `--probe-budget SEC` (fleet decode-seconds per interval) remains the knob worth having.
 
 **Test to write.** `tests/perf/test_measured.cpp` fake clock: one fused observation ⇒ no probe
@@ -347,7 +354,7 @@ shifts **existing** conversations onto the rejoiner, and `probing.requests` rise
 paid full re-prefill against §6.3)? And may a rejoining box's retained posterior be thrown away —
 or is "I already measured that box this morning" exactly what the operator wants kept?
 
-### Two requests land on one box while its idle siblings wait · `blocked on operator`
+### Two requests land on one box while its idle siblings wait · `answered, fence to write`
 
 **Ask.** The operator's report: "2 requests get routed to taddi-mason-1 while
 taddi-mason-2 and -3 are idle. There is no way that is a better load balance than
@@ -381,6 +388,23 @@ observation, and only the third is a defect candidate:
    divisor, so a big `slots=` *permits* stacking and never *prefers* it; and the migration veto
    only moves a session **off** a box (`policy.cpp:262-302`), it cannot stack (though two
    sessions may each migrate *onto* a posterior-fast box).
+
+**Measured on the operator's own logs before anything else — and it changes the mix.** The
+2026-12-13 run (`audit-20261213c.jsonl`, 515 requests over 41 h) says the load-balancing tier
+barely gets a vote, so item 3's refuted mechanisms were never in play and item 1 is the fleet's
+actual shape:
+**bind reason `prefix` 471 vs `load` 45**, and **469 of 515 admits carried `keep:true`** — 91% of
+admissions rode an existing binding and were never scored. Scanning all 515 for the reported shape,
+two *distinct* sessions overlapping ≥2 s on one taddi box while another taddi box had nothing in
+flight, yields **exactly one event, and that admit was also `keep:true`** — affinity, not the warm
+discount: **hypothesis 2 has never actually fired on this fleet**, so its FAIL-able assertion below
+is a fence to write, not a bug to fix. Stacking on **jaguar** was common (73 such overlaps) and is
+correct arithmetic: jaguar measures 81 tok/s solo, 45.6 at k=2 and **40.6 at k=3**, against an idle
+taddi's 35, so a busy jaguar genuinely beats an idle sibling and "distribute anyway" would make the
+fleet slower. Two facts to carry into any real fix: the k=2/k=3 bins come **only** from real traffic,
+because probes run only when `active == 0` and can therefore never fill k>1 — and there is **no
+measurement of jaguar past k=3** while `slots=16` lets llmp put up to 16 streams there, so everything
+the tier believes about jaguar at high k is the fitted curve extrapolating.
 
 **Operator recipe — settle it in one request while it is happening** (`/stats` takes the API key
 or the dashboard token):
