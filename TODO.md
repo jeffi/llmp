@@ -67,6 +67,15 @@ arithmetic is testable.
 are byte-frozen below `Config::measured`, `src/perf/include/llmp/perf/perf.hpp:50-54`), and
 a routing-behavior change is not a patch: this is `v0.6` work, not `v0.5.x`.
 
+**Workplan.** `docs/workplan-41-prefill-floor.md` is this entry written out seam by seam — the
+estimator design against the existing `Curve` precedent, the three options and why the gated
+two-parameter one is recommended *if* step 0 says the floor is real, the `PlacementOracle` read
+defaulted so the frozen tiers cannot move, persistence, the `mockllama --prefill-floor` testkit
+gap, the test matrix, the docs to change (including deleting `perf.md` §3's "Not fixed"
+paragraph), the gates and the `v0.6.0` ritual. It opens with the step-0 evidence that is already on
+disk. Step 0 still comes first: the plan branches on its answer, and a fix proposed without it is
+what the entry's `unmeasured` status exists to prevent.
+
 ### Pool same-spec machines into one model class · `partial`
 
 **Ask.** All `taddi-mason-*` machines are the same spec; treat them as one class so the
