@@ -24,7 +24,8 @@ written so a fresh session (or a fresh agent) can start from it without re-deriv
 
 Status words: `unmeasured` (needs a measurement before anyone may propose a fix) ·
 `open` (ready for a session) · `partial` (something exists; the gap is named) ·
-`shipped, default off` (built and correct; the work is a default and a decision) ·
+`shipped, default off` or `shipped, in use` (built and correct; the work left is a default, a
+window, or a decision) ·
 `blocked on operator` (needs the live fleet, a decision, or both).
 
 ---
@@ -105,7 +106,7 @@ appended to the `fp:` key at `main.cpp:1179-1181` — to separate twins that dif
 silicon? If (2): pin the parse in `tests/llamacpp/` and make a mockllama pair differing only in
 `hardware` land in different classes while identical fingerprints share one shape.
 
-### Store the performance model between runs · `shipped, default off`
+### Store the performance model between runs · `shipped, in use on the live fleet; default off`
 
 **Ask.** Do not relearn the fleet on every restart.
 
@@ -140,6 +141,50 @@ probe record.
 relaxing that at load means placing traffic on a belief the gate exists to refuse. And whether
 "the discount can break a class fit" earns a sentence in `modules/perf.md` §5 (it deserves one
 either way).
+
+**Measured on the live fleet, 2026-12-16 (`~/.llmp/logs/20261216b.jsonl`) — the experiment above
+ran itself.** Kill at 08:58, relaunch at 09:04, so the doc was 312 s old at load, i.e. 12 s past
+`kTrustAgeS = 300`: `state: loaded 4 backend(s), 0 discarded (312 s old) → seeded` and
+`bindings restored 1, dropped 0` — so the *evidence* survives (it is governed by `--stat-ttl`,
+7 d) while *trust* does not, and all four boxes took one boot probe (`main.cpp:1200-1205`,
+deliberate: "a warm start is worth one controlled decode") and re-crossed the gate 4 s later. The
+seed is measurably not nothing: the first trust edge came at **`n_eff` 8.2-8.6**, against **5.24**
+on the cold-booted run the same morning. Two things for the test above, then: the practical window
+is "restart inside ~4 min of the last save" (`--state-save-interval 15` widens it), and the cost of
+missing it is four synthetic decodes, not a cold fleet — which is a real argument for keeping the
+gate strict.
+
+**The open question the restart raised, and it is the expensive one.** The first request of the
+restored session logged `bind reason:"load"` — **a fresh binding** (`src/core/src/affinity.cpp:95`),
+not the `"prefix"` refresh (`:81`) that every later request in the same run logged and that 471 of
+515 requests logged before the restart. `index()` looks the session up by id and the id printed
+identical, and the row was reported restored-not-dropped, so either the restored row was not
+visible to the first admit's `index()`/`resolve()`, or the `full`+`chain` pair in the document does
+not reproduce a checkpoint match for a conversation that grew while the proxy was down
+(`main.cpp:476-521` synthesizes a `PromptDigest` and rides the normal path; §6.3 replaces the chain
+on a re-index). Today it cost nothing — the scored placement agreed with the restored row (jaguar)
+and the first `done` reused 128 122 tokens, so the KV was where it should be — and that is exactly
+why it would stay invisible: **the case that hurts is the one where scoring picks a different box
+than the restored row, and on this fleet that is ~128 k tokens re-evaluated, ≈110 s at the
+measured 1162 tok/s.**
+
+**Correction to what I wrote here first, because the repo's own rule applies to me too.** I claimed
+`--persist-bindings` had no integration coverage. It has a dedicated file,
+`tests/integration/test_persist_bindings.cpp`, and its case A is close to the assertion I said was
+missing: boot 1 places prompt P on the better-hint box, boot 2 **flips the hints** so cold placement
+would move P, and the reloaded binding direct-admits the original box — "binding beats placement ⇒
+reload is live", with the hash-only document shape pinned too; case B is expiry-drops-at-load, case
+C is flag-off-ignores-the-array, plus `persist_bindings_corrupt_rows_are_dropped_not_fatal`
+(`:111`, `bindings restored 3, dropped 8`). So the reload is proven live. What case A replays is a
+**byte-identical prompt**, which is the easy digest: the stored chain is a prefix of itself. The gap
+this restart points at is the narrower one — **a conversation that grew during the outage**, whose
+incoming chain has checkpoints past the stored `full`, where §6.2's deepest→shallowest walk should
+still land on the stored deepest checkpoint at depth n−1. The test worth writing is case A with one
+extra turn appended between the two boots, asserting the second admit is a direct-admit to the
+stored backend (`reason:"prefix"` at worst, `keep:true` in the stamp) and NOT a scored placement
+that happens to agree — "happens to agree" is precisely the outcome that makes a 110-second
+mis-placement look like a pass in a two-box test, so the fixture must flip the hints while the
+conversation grows, or it proves nothing that case A did not already.
 
 ### Back the probes off as the model firms up · `partial`
 
