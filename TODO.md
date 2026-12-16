@@ -157,18 +157,36 @@ trusted posterior is never probed at all** (`main.cpp:1189`, gate
 Its result is ingested honestly as a k=1 sample with `src=2` and its own audit counter, and
 discarded if the concurrency pair was not 0/0.
 
-**Gap.** Inside the untrusted state the cadence is a constant: `--probe-interval` forever, with
-no scaling by `σ_log`, `n_eff`, the age since the last real observation, or repeated failure — a
-box that times out is re-asked on schedule (only a 404 latches silence), and the σ and `n_eff`
-needed to do better are **read at `main.cpp:1187` and thrown away**. Worse, there is no
-fleet-wide budget: N idle untrusted boxes cost N × ≤5 s of serialized decode **inside one T3
-tick**, delaying `affinity.sweep`, the `EvictSink` drain and the state save behind them.
+**Gap — and the binding constraint is not the one the flag names.** Measured on the live fleet
+when it was restarted on 2026-12-16 (`~/.llmp/logs/20261216a.jsonl`, `--probe-interval 60`): a
+box's boot probe at 13:37:52 took it to `trusted` at `n_eff 5.24`, and with **no traffic at all**
+it was re-probed at 13:42:08 — **256 s later**. That is not the interval, it is the trust gate
+un-latching: `kTrustAgeS = 300` demotes a silent box outright (`src/perf/src/perf.cpp:57-59`) and
+σ-regrowth demotes it sooner when its evidence is thin, since
+`n_eff(t) = n₀ / (1 + n₀·t/1800)` (`kProcessQ = (ln 2)²/1800`, `perf.cpp:47`) crosses the
+Schmitt floor `kTrustLo = 3` at `t = 1800(n₀−3)/(3n₀)` — 256 s at `n₀ = 5.24`, and **saturating at
+600 s as `n₀ → ∞`**. So an idle box is re-asked every ≤300 s whatever `--probe-interval` says, and
+`--probe-interval` only sets the floor once demoted and the re-ask rate of a box whose probes keep
+failing (only a 404 latches silence). The previous day's 1855 probes over 41 h — one per box per
+~320 s — *is* that ceiling, not the `10 s` the fleet was launched with. Two consequences for this
+entry: the ask "a well-known box should be measured less often" is **capped at 5 minutes of
+silence today, no matter how well known it is**, and the cost is not the emergency I first
+reported — a probe is ~1.0-1.2 s (`ms` median 1125 today; 519 jaguar / 1060 taddi on 2026-12-13),
+so one per 300 s is **~0.35% of a box's wall clock**; the "8-12%" figure is a share of *busy*
+decode-seconds on a fleet that was idle for most of those 41 h, which is the wrong denominator and
+I should not have led with it. What is still genuinely missing is the **fleet-wide budget** (the
+thing that bites at 40 boxes, not 4: N idle untrusted boxes cost N serialized decodes inside one
+T3 tick, delaying `affinity.sweep`, the `EvictSink` drain and the state save) and the fact that
+the σ and `n_eff` needed to do better are **read at `main.cpp:1187` and thrown away**.
 
 **Smallest honest change.** Extract the gate into a testable seam —
 `perf::PerfModel::probe_due(backend, now) → {due, why}` — called from the ticker block at
-`main.cpp:1184-1206`, fed the σ/`n_eff`/age it already reads, plus a per-tick token bucket.
-Knobs in the house style: `--probe-interval-max` (the σ→0 ceiling, e.g. 4× the interval) and
-`--probe-budget SEC` (fleet decode-seconds per interval).
+`main.cpp:1184-1206`, fed the σ/`n_eff`/age it already reads, plus a per-tick token bucket. The
+back-off has to move the **demote boundary**, not the cadence, or it changes nothing: let the age
+cap scale with evidence (`max(kTrustAgeS, t_demote(n₀))`, bounded by a `--probe-max-age`) so a
+heavily-observed box can go 10 silent minutes instead of 5. A `--probe-interval-max` alone is
+inert for exactly the reason above — write that down before anyone spends a session adding it.
+`--probe-budget SEC` (fleet decode-seconds per interval) remains the knob worth having.
 
 **Test to write.** `tests/perf/test_measured.cpp` fake clock: one fused observation ⇒ no probe
 for ≥ interval, and σ regrowth to the demote boundary re-arms it **exactly once**; a budget test
