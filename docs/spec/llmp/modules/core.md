@@ -175,6 +175,9 @@ class TunedPolicy : public StaticWeightPolicy {
 // M7: rate_estimate is NOT pure-virtual — existing fakes and callers compile
 // and behave unchanged (default false = "no posterior", the measured tier
 // then runs load/cache scoring verbatim).
+// #41: prefill_floor is defaulted for exactly the same reason — default
+// false IS the freeze: every existing fake and every tier below measured
+// compiles and behaves exactly pre-#41.
 struct RateEst { double tps = 0.0;    // posterior mean carried through the
                                        // fitted concurrency ratio at k
                  double sigma_log = 0.0; };  // posterior std of ln-rate; the
@@ -190,6 +193,16 @@ class PlacementOracle {
   // contract as tps_at.
   virtual bool rate_estimate(std::string_view backend, int k,
                              RateEst& out) const { return false; }
+  // #41 measured tier (llmp-spec §7.1 prefill floor): the backend's per-turn
+  // prefill FLOOR in SECONDS — the part of prompt_ms that is NOT proportional
+  // to the uncached length (cache lookup, batch admission, first token).
+  // True ONLY for a trustworthy fit, gated SEPARATELY from and harder than
+  // the prefill_tps gate (a level the score CHARGES needs more evidence than
+  // a rate it divides by); a negative fit never answers true. Short leaf read
+  // (L9). DEFAULT false = "floor unknown" = today's arithmetic.
+  virtual bool prefill_floor(std::string_view backend, double& out_s) const {
+    (void)backend; (void)out_s; return false;
+  }
 };
 class LoadPolicy : public StaticWeightPolicy {
  public:
@@ -199,6 +212,16 @@ class LoadPolicy : public StaticWeightPolicy {
   // M7: the tps(k|b) line of §7.1 factored out verbatim (hot bin else
   // speed/k) so the measured tier overrides ONLY the cold-bin rate source.
   virtual double tps_for(const Backend&, int k_after) const;
+  // #41: the per-turn prefill floor added to t_pre inside the EXISTING
+  // `prefill_hot && digest non-empty` block — so "prefill rate cold ⇒ no
+  // floor either" is structural, not a rule to remember, and the floor is
+  // charged even at uncached_tok == 0 (a full hit still spends it). Default
+  // 0.0 IS the freeze: `x + 0.0 == x` for every finite t_pre (IEEE round-to-
+  // nearest), and the full-hit `t_pre == 0.0` pure-rate shortcut survives
+  // (0.0/pt + 0.0 stays +0.0). The only override anywhere is MeasuredPolicy's.
+  virtual double prefill_floor_s(const Backend&, const RouteRequest&) const {
+    return 0.0;
+  }
 };
 // M6e cache tier (llmp-spec §7.1, self-tuning.md §17): load scoring, with
 // the binary warm penalty dropped ONLY where the stay-warm vs move trade is
@@ -209,6 +232,16 @@ class LoadPolicy : public StaticWeightPolicy {
 class CachePolicy : public LoadPolicy {
  public:
   using LoadPolicy::LoadPolicy;
+ protected:
+  // PROTECTED + VIRTUAL (#41 — promoted for MeasuredPolicy's tightening;
+  // this tier's ANSWER, i.e. the function body, is frozen): true iff the
+  // stay-warm/move trade is priced for THIS pair. test_cache_policy pins
+  // that a CachePolicy instance's escape, the ×4 exactness and the unpriced
+  // neighbour are byte-identical with a floor unknown AND answered —
+  // tune=cache cannot know the floor exists.
+  virtual bool arithmetic_covers(const Backend&, const RouteRequest&) const;
+ private:
+  double warm_factor(const Backend&, const RouteRequest&) const override;
 };
 // M7 measured tier (llmp-spec §7.1, decision #39): cache scoring with the
 // posterior filling COLD bins (hot bins stay verbatim), the uncertainty
@@ -218,6 +251,10 @@ class CachePolicy : public LoadPolicy {
 // migration_target (sustained --migrate-margin over --migrate-dwell, out of
 // --migrate-cooldown). Stateless w.r.t. scoring; dwell/cooldown witnesses are
 // bounded (LRU cap 1024 sessions).
+// #41 (decision #41) adds the prefill FLOOR at this tier only: t_pre becomes
+// uncached/prefill_tps + prefill_floor when the oracle knows the floor, and
+// the §7.1 warm penalty is priced away only when the floor is known too —
+// half-priced trades do not get to drop the penalty here (llmp-spec §7.1).
 struct MigrationConfig { double margin = 1.25;   // ≤ 1.0 disables the veto
                          util::Duration dwell = std::chrono::seconds(45);
                          util::Duration cooldown = std::chrono::seconds(600); };
@@ -233,6 +270,15 @@ class MeasuredPolicy : public CachePolicy {
   BackendId migration_target(const RouteRequest&,
                              std::span<Backend* const>,
                              BackendId bound) override;
+ private:
+  double tps_for(const Backend&, int k_after) const override;
+  // #41: the floor rides t_pre only when the oracle vouches for it — unknown,
+  // absent or negative ⇒ 0.0, this tier's pre-#41 arithmetic (a floor must
+  // never subsidise moving). And the escape needs BOTH halves of the trade
+  // measured: CachePolicy's conditions AND a known floor; the spill door of
+  // covers rides the same gate, since it is one gate with two doors.
+  double prefill_floor_s(const Backend&, const RouteRequest&) const override;
+  bool arithmetic_covers(const Backend&, const RouteRequest&) const override;
 };
 ```
 
@@ -557,12 +603,22 @@ now literally implementable.
   affinity backend (others honestly full); queue term
   queued_hint·(tokens_est/tps)/slots; filters short-circuit before any
   oracle read. `test_digest`: `hit_bytes_for` depth translation (0/partial/
-  full/clamped, §6.2 chain geometry).
+  full/clamped, §6.2 chain geometry). #41 freeze: this file's `FakeOracle`
+  answers `prefill_floor` FALSE on purpose — the pre-#41 surface — and
+  `freeze_the_floor_hook_defaults_to_zero` reproduces the pinned prefill double
+  and the full-hit pure-rate value from it; it exists to fail LOUDLY the day
+  the floor term becomes unconditional in `LoadPolicy::score` or a measured-
+  tier override leaks into load's virtual table.
 - `test_cache_policy` (M6e): cold model ⇒ bit-identical to LoadPolicy (the
   penalty survives unpriced); partial pricing (tps-only, prefill-only, no
   digest) keeps it; chain-hit-on-candidate and bound-overflow escape EXACTLY
   the 0.25 (×4 exactness asserted); per-candidate gating in one pass (a
   measured box escapes while its unmeasured neighbour keeps its penalty).
+  #41 freeze: `freeze_cache_tier_covers_answer_is_unchanged` pins that the
+  escape, the ×4 property and the unpriced neighbour are byte-identical with
+  the floor UNKNOWN and with it ANSWERED — decision #41 tightened
+  `arithmetic_covers` by a `MeasuredPolicy` override, not here, so tune=cache
+  placement cannot know the floor exists.
 - `test_audit_stamp` (M7.1, fake oracle + fake clock, decision #40): a measured
   admit stamps `via`/`price`/`runner`/`ratio` and prices BOTH naive baselines
   with the winner's own score, flagging each one whose box differed; the same
@@ -583,7 +639,19 @@ now literally implementable.
   short-circuit before every oracle read. `price_source` (M7.1, decision #40)
   answers hot/belief/prior for exactly the branch `tps_for` took at that k, 0
   for every tier below `measured`, and leaves a score byte-identical when
-  asked (purity: the audit is never a placement input).
+  asked (purity: the audit is never a placement input). #41 (decision #41):
+  `t_pre = uncached/pt + floor` at THIS tier only — an unknown floor is
+  bit-identical to pre-#41 (and the full-hit pure-rate shortcut comes back),
+  a FULL HIT charges the box's floor instead of ≈0, the §7.1 penalty is priced
+  away only when the floor is known — hit door and spill door, one gate two
+  doors — and an oracle that ANSWERS `prefill_floor` still leaves load|cache
+  on their old doubles; the warm-vs-move flip is pinned IN FLOOR UNITS in both
+  phases (`warm_rival_must_beat_the_incumbent_by_more_than_a_floor`): with
+  BOTH candidates' floors known and equal the floor CANCELS in the `T`
+  comparison — the rival wins by clearing the move's re-prefill cost by LESS
+  than one floor — while an UNKNOWN incumbent floor is a defense of exactly
+  one floor: the rival must beat the move cost by MORE than it, and must not
+  win by less (both directions asserted; the phases' boundary is one floor).
 - `test_measured_migration` (M7, real Router, fake clock): bound direct-admit
   keeps its backend when the margin is under threshold, under dwell, or inside
   cooldown; a sustained margin ≥ threshold moves the admit AND re-binds
