@@ -298,3 +298,18 @@ add_test(NAME header_purity
           ${CMAKE_CURRENT_SOURCE_DIR}/src/core/include
           ${CMAKE_CURRENT_SOURCE_DIR}/src/llamacpp/include
           ${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/include)
+
+# The QA lane's adversarial battery for scripts/prefill-fit.py, wired the way
+# header_purity above is: a script run as a test, and ci.sh's UNFILTERED
+# gating ctest is exactly what picks registered-but-unlabelled tests up. It
+# carries the `integration` label on top so the label-scoped `-L integration`
+# runs (the fleet-suite net every #41 lane reports against) include it too —
+# it is an integration in the only way that matters here: the REAL script run
+# as fresh subprocesses against synthesized logs. Hermetic by contract (a
+# TemporaryDirectory, no port, no build inputs), so it needs neither the
+# fleet suites' RUN_SERIAL nor the sanitizer ENVIRONMENT — its children are
+# python — and it paths ROOT from __file__, so the build-tree CWD is none of
+# its business.
+add_test(NAME prefill_fit_attacks
+  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/attacks/prefill_fit_attacks.py)
+set_tests_properties(prefill_fit_attacks PROPERTIES LABELS "integration")
