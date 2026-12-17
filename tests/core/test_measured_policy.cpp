@@ -12,7 +12,12 @@
 //     never make a congested queue or a cold cache look cheap;
 //   * the anti-exile flip: an exiled box whose σ regrew eventually outscores
 //     the incumbent's hot truth, and re-probing collapses it back;
-//   * filters short-circuit before EVERY oracle read (score stays under L3).
+//   * filters short-circuit before EVERY oracle read (score stays under L3);
+//   * #41 (decision #41): t_pre = uncached/prefill_tps + prefill_floor at
+//     THIS tier only — an unknown floor is bit-identical to pre-#41, the
+//     §7.1 penalty is priced away only when the floor is known too, a full
+//     hit is charged the floor, and the load|cache tiers never read it even
+//     from an oracle that answers it.
 // The oracle here is a fake; the PerfModel adapter and end-to-end placement
 // are pinned by tests/integration/test_tune_measured.
 #include "core_test.hpp"
@@ -54,8 +59,10 @@ Backend bare(unsigned id, std::string name, double speed, int slots,
 
 // name → k → hot bin tps; name → {trusted posterior level, σ} (absent name
 // or `trusted == false` ⇒ rate_estimate answers false: the gate is closed);
-// name → hot prefill tps; gen > 0 ⇒ hot tokens_est. `calls` counts EVERY
-// oracle read: filtered candidates must produce zero.
+// name → hot prefill tps; name → KNOWN prefill floor (#41: absent ⇒ answers
+// false = "floor unknown", exactly the pre-#41 default surface); gen > 0 ⇒
+// hot tokens_est. `calls` counts EVERY oracle read: filtered candidates must
+// produce zero.
 struct FakeOracle final : PlacementOracle {
   struct Rate {
     double tps = 0.0;
@@ -64,6 +71,7 @@ struct FakeOracle final : PlacementOracle {
   };
   std::map<std::string, std::map<int, double>> tps;
   std::map<std::string, double> prefill;
+  std::map<std::string, double> floor;  // #41: name → floor in seconds
   std::map<std::string, Rate> rate;
   double gen = 0.0;
   mutable int calls = 0;
@@ -82,6 +90,13 @@ struct FakeOracle final : PlacementOracle {
     if (it == prefill.end()) return false;
     out = it->second;
     return out > 0.0;
+  }
+  bool prefill_floor(std::string_view n, double& out) const override {
+    ++calls;
+    auto it = floor.find(std::string(n));
+    if (it == floor.end()) return false;
+    out = it->second;
+    return true;
   }
   bool gen_tokens(double& out) const override {
     ++calls;
@@ -276,34 +291,106 @@ TEST(filters_short_circuit_before_every_oracle_read) {
   CHECK(src.calls > 0);    // and reads DO happen for real candidates
 }
 
-TEST(cache_tier_arithmetic_survives_the_measured_layer) {
+// MOVED GOLDEN — decision #41. Pre-#41 this was
+// cache_tier_arithmetic_survives_the_measured_layer, pinning "prefill hot +
+// hot bin + own hit ⇒ the §7.1 penalty drops" at the measured tier against
+// an oracle that answered NOTHING about floors. #41 §4.4 prices the
+// stay-warm/move trade away from the penalty only when the floor is known
+// too — a half-known term is worse than an unknown one — so this floorless
+// oracle now RETAINS the penalty. The prefill CHARGE itself is untouched:
+// the pre-#41 double survives bit-identically below the ×0.25. The escape
+// at this tier lives in measured_escape_needs_a_known_floor, and the gate
+// reaches the bound-overflow door of covers too in
+// measured_floor_gate_reaches_the_spill_door_too.
+TEST(measured_escape_requires_a_known_floor) {
   Fixture f;
   FakeOracle src;
-  // The priced pair: hot bin AND hot prefill on the candidate — the cache
-  // tier's escape fires exactly as at --tune=cache (warm_factor untouched,
-  // and the bin's VERBATIM status means no optimism rides on it either).
   src.tps["a"][1] = 100.0;
-  src.prefill["a"] = 1000.0;
+  src.prefill["a"] = 1000.0;  // hot RATE, unknown FLOOR: half-priced
   const MeasuredPolicy pol = measured(f, &src);
+  const LoadPolicy load{f.idx, f.opts, &src};
 
   const PromptDigest dig = digest_of_len(4000, 4);
   Backend a = bare(1, "a", 100.0, 4);
   a.warm_holder = std::string("OTHER");
   a.warm_since = t_at(0);
 
-  // Hit lands ON a ⇒ arithmetic_covers ⇒ no 0.25 penalty (the ×4 escape),
-  // prefill charge 928/4 ÷ 1000 into T, no optimism multiplier (hot bin).
+  // Hit lands ON a, everything hot except the floor: covers false ⇒ the
+  // value IS load's — the §7.1 penalty verbatim, on the pre-#41 double.
   const RouteRequest hit = req_of("S", t_at(0), &dig, AffinityInfo{1U, 3, 3072});
-  const double tokens = 128.0;  // cold gen
-  const double t = tokens / 100.0 + (928.0 / 4.0) / 1000.0;
-  CHECK_EQ(pol.score(a, hit), tokens / t);
-  CHECK(pol.score(a, hit) > (tokens / t) * 0.25);  // escaped the penalty
-  // A stranger's hit prices nobody: the penalty is verbatim AND the prefill
-  // term honestly re-charges the FULL canonical length (no hit credit on a
-  // non-affinity candidate — §7.1's load formula, cache doctrine kept).
+  const double t = 128.0 / 100.0 + (928.0 / 4.0) / 1000.0;  // the file's old pinned T
+  CHECK_EQ(pol.score(a, hit), (128.0 / t) * 0.25);
+  CHECK_EQ(pol.score(a, hit), load.score(a, hit));
+  // A stranger's hit prices nobody — unchanged behavior: penalty verbatim
+  // AND the prefill term honestly re-charges the FULL canonical length
+  // (no hit credit on a non-affinity candidate — §7.1's load formula).
   const RouteRequest stray = req_of("S", t_at(0), &dig, AffinityInfo{7U, 3, 3072});
-  const double t_full = tokens / 100.0 + (4000.0 / 4.0) / 1000.0;
-  CHECK_EQ(pol.score(a, stray), (tokens / t_full) * 0.25);
+  const double t_full = 128.0 / 100.0 + (4000.0 / 4.0) / 1000.0;
+  CHECK_EQ(pol.score(a, stray), (128.0 / t_full) * 0.25);
+}
+
+TEST(measured_floor_gate_reaches_the_spill_door_too) {
+  // arithmetic_covers is ONE gate with two relationship doors (own hit,
+  // bound-overflow spill). #41's floor condition rides the gate, so it
+  // tightens BOTH doors at this tier — the spill doctrine itself is
+  // untouched, it just now needs a priced floor like the hit door.
+  Fixture f;
+  FakeOracle src;
+  src.tps["a"][1] = 100.0;
+  src.prefill["a"] = 1000.0;
+  const MeasuredPolicy pol = measured(f, &src);
+  const LoadPolicy load{f.idx, f.opts, &src};
+
+  const PromptDigest dig = digest_of_len(4000, 4);
+  Backend a = bare(1, "a", 100.0, 4);
+  a.warm_holder = std::string("OTHER");
+  a.warm_since = t_at(0);
+  RouteRequest spill = req_of("S", t_at(0), &dig, AffinityInfo{});
+  spill.bound_overflow = true;
+
+  // Floor unknown: the spill keeps the §7.1 penalty (== load's value).
+  const double t = 128.0 / 100.0 + (4000.0 / 4.0) / 1000.0;
+  CHECK_EQ(pol.score(a, spill), (128.0 / t) * 0.25);
+  CHECK_EQ(pol.score(a, spill), load.score(a, spill));
+  // Floor known: the spill escapes ON A FLOOR-CHARGED T — priced by #41's
+  // arithmetic, still exactly the penalty removed and nothing else.
+  src.floor["a"] = 0.0625;
+  const double t_f = 128.0 / 100.0 + ((4000.0 / 4.0) / 1000.0 + 0.0625) + 0.0;
+  CHECK_EQ(pol.score(a, spill), 128.0 / t_f);
+}
+
+TEST(measured_escape_needs_a_known_floor) {
+  Fixture f;
+  FakeOracle src;
+  src.tps["a"][1] = 100.0;
+  src.prefill["a"] = 1000.0;
+  src.floor["a"] = 0.0625;  // the oracle answer #41 added
+  const MeasuredPolicy pol = measured(f, &src);
+  const CachePolicy cache{f.idx, f.opts, &src};  // never consults the floor
+
+  const PromptDigest dig = digest_of_len(4000, 4);
+  Backend a = bare(1, "a", 100.0, 4);
+  a.warm_holder = std::string("OTHER");
+  a.warm_since = t_at(0);
+  Backend twin = a;
+  twin.warm_holder.reset();  // same backend minus a reservation: factor 1.0
+  const RouteRequest hit = req_of("S", t_at(0), &dig, AffinityInfo{1U, 3, 3072});
+
+  // Floor KNOWN ⇒ covers true ⇒ the escape fires, and it is the penalty
+  // removed and NOTHING else (decision #37's property survives #41): the
+  // factor-free twin's exact score.
+  CHECK_EQ(pol.score(a, hit), pol.score(twin, hit));
+  // And T prices the real turn: decode + 928/4 prefill + the box's floor.
+  const double t_pre = (928.0 / 4.0) / 1000.0 + 0.0625;  // the ops, in order
+  CHECK_EQ(pol.score(a, hit), 128.0 / (128.0 / 100.0 + t_pre + 0.0));
+
+  // The cache tier's answer is floor-INDEPENDENT — it never reads it: erase
+  // the floor and cache's double is unmoved while the measured tier's escape
+  // collapses to the §7.1 penalty (the moved golden above).
+  const double cache_v = cache.score(a, hit);
+  src.floor.erase("a");
+  CHECK_EQ(cache.score(a, hit), cache_v);
+  CHECK_EQ(pol.score(a, hit), cache_v * 0.25);  // cache's own T, penalty back
 }
 
 TEST(load_tier_formula_is_shared_verbatim) {
@@ -325,6 +412,114 @@ TEST(load_tier_formula_is_shared_verbatim) {
   CHECK_EQ(pol.score(a, hit), load.score(a, hit));
   a.active = 4;  // cold k ⇒ cold prior path for both
   CHECK_EQ(pol.score(a, hit), load.score(a, hit));
+}
+
+// #41 (decision #41, workplan-41 §4.4): t_pre = uncached/prefill_tps +
+// prefill_floor, AT THE MEASURED TIER ONLY. Every double mirrors the ops
+// score() runs, in the code's own association order (house pinning: replicate
+// the arithmetic, demand bit-identity — never an epsilon).
+TEST(prefill_floor_priced_at_the_measured_tier_only) {
+  Fixture f;
+  FakeOracle src;
+  src.tps["a"][1] = 100.0;      // hot bin ⇒ no optimism rides on these
+  src.prefill["a"] = 1024.0;    // tok/s
+  src.floor["a"] = 0.0625;      // a KNOWN floor, seconds
+  const MeasuredPolicy pol = measured(f, &src);
+  const LoadPolicy load{f.idx, f.opts, &src};
+  const CachePolicy cache{f.idx, f.opts, &src};
+
+  const PromptDigest dig = digest_of_len(4096, 4);
+  Backend a = bare(1, "a", 100.0, 4);
+
+  // Partial hit (3072 of 4096 BYTES): 1024 bytes = 256 uncached tokens (§3
+  // bytes÷4) ⇒ t_pre is 256/1024 + floor; T(b) is the turn's real price:
+  // decode + prefill + floor.
+  const RouteRequest hit = req_of("S", t_at(0), &dig, AffinityInfo{1U, 4, 3072});
+  CHECK_EQ(pol.score(a, hit),
+           128.0 / (128.0 / 100.0 + (256.0 / 1024.0 + 0.0625) + 0.0));
+  // A FULL HIT charges the box's floor, not 0: uncached_tok == 0 is exactly
+  // the turn pre-#41 charged ≈ 0 while cache lookup, batch admission and the
+  // first token all ran — the decision's visible consequence.
+  const RouteRequest full = req_of("S", t_at(0), &dig, AffinityInfo{1U, 4, 4096});
+  CHECK_EQ(pol.score(a, full),
+           128.0 / (128.0 / 100.0 + (0.0 / 1024.0 + 0.0625) + 0.0));
+  // Same oracle, lower tiers: the hook defaults to 0.0 and `x + 0.0 == x`
+  // (IEEE round-to-nearest ⇒ bit-exact), so an oracle that ANSWERS
+  // prefill_floor must still leave load|cache on pre-#41 doubles. Even the
+  // full-hit pure-rate shortcut survives: t_pre stays exactly +0.0.
+  CHECK_EQ(load.score(a, hit), 128.0 / (128.0 / 100.0 + (256.0 / 1024.0) + 0.0));
+  CHECK_EQ(load.score(a, full), 100.0);
+  CHECK_EQ(cache.score(a, hit), load.score(a, hit));
+  CHECK_EQ(cache.score(a, full), load.score(a, full));
+
+  // Floor unknown again (erase the answer): the measured tier's doubles are
+  // TODAY'S — the pre-#41 values — bit-identical, and the full-hit shortcut
+  // comes back. Unknown floor adds no number and moves no branch.
+  src.floor.erase("a");
+  CHECK_EQ(pol.score(a, hit), load.score(a, hit));
+  CHECK_EQ(pol.score(a, full), 100.0);
+}
+
+// The decision's visible consequence, pinned IN FLOOR UNITS. Derivation,
+// from the ops LoadPolicy::score() runs (score = tokens ÷ T, MAX wins ⇒
+// comparing T suffices; tokens_est: gen cold ⇒ 128 on both):
+//   incumbent w holds the FULL hit (uncached 0), rival r re-prefills the
+//   whole prompt (hit credit never touches a non-affinity candidate):
+//     T_w = G/tps_w + (0/r + [w's floor, if known])
+//     T_r = G/tps_r + (U/r + floor)              (r priced both terms)
+//     r wins  ⇔  T_r < T_w
+// With w's floor KNOWN both boxes pay F and it CANCELS: the rival must clear
+// exactly the move's re-prefill cost U/r — charging the floor on every turn
+// is honesty, not protection. With w's floor UNKNOWN the charge drops out of
+// w's PRICE only — and the defense the conversation actually carries is then
+// ONE FLOOR: the rival must beat the move cost by MORE than F to win, and
+// must NOT win by less. That unknown-floor phase is exactly what the fleet
+// runs until the S2 adapter forwards PerfModel::prefill_floor — so this test
+// also pins what placement does TODAY at --tune=measured. The two phases'
+// boundaries are one F apart, and the doubles below are exact binaries
+// (0.0625 = 2⁻⁴; decode times are set by storing G/d, which round-trips —
+// the floor-crossing rivals sit ≥ 0.03 s off the ties, far outside fp noise).
+TEST(warm_rival_must_beat_the_incumbent_by_more_than_a_floor) {
+  Fixture f;
+  FakeOracle src;
+  // G/tps_w = 2.0000 s; r re-prefills U = 4096/4 = 1024 tokens at 1024 tok/s
+  // ⇒ move cost U/r = 1.0000 s; floor F = 0.0625 s on priced boxes.
+  src.tps["w"][1] = 64.0;
+  src.prefill["w"] = 1024.0;
+  src.prefill["r"] = 1024.0;
+  src.floor["w"] = 0.0625;
+  src.floor["r"] = 0.0625;
+  const MeasuredPolicy pol = measured(f, &src);
+  const PromptDigest dig = digest_of_len(4096, 4);
+  const RouteRequest hit_w =
+      req_of("S", t_at(0), &dig, AffinityInfo{1U, 4, 4096});  // FULL hit on w
+  const Backend w = bare(1, "w", 100.0, 4);
+  Backend r = bare(2, "r", 100.0, 4);
+
+  // ---- Phase A: both floors known. Tie: G/tps_r = 2.0000 − 1.0000 = 1.0000
+  // s ⇒ tps 128.0, where T is exactly 2.0625 s for BOTH (exact binaries).
+  src.tps["r"][1] = 128.0;  // G/tps_r = 1.0000 s ⇒ explicit tie; MAX law is a
+  CHECK_EQ(pol.score(r, hit_w), pol.score(w, hit_w));      // strict >: equal
+  CHECK(!(pol.score(r, hit_w) > pol.score(w, hit_w)));     // scores do NOT win
+  src.tps["r"][1] = 128.0 / 1.03125;  // beats w by 1.03125 s: clears the move
+  CHECK(!(pol.score(r, hit_w) > pol.score(w, hit_w)));     // cost by <F ⇒ loses
+  src.tps["r"][1] = 128.0 / 0.96875;  // same 1.03125 s beat... (walked below)
+  CHECK(pol.score(r, hit_w) > pol.score(w, hit_w));        // ...WINS once w is honestly priced
+  const double t_w = 128.0 / 64.0 + (0.0 / 1024.0 + 0.0625) + 0.0;
+  CHECK_EQ(pol.score(w, hit_w), 128.0 / t_w);  // w's honest price, floor on it
+
+  // ---- Phase B: w's floor UNKNOWN (its rate gate is open, its floor gate is
+  // not — this lane's fleet state). w's price drops to 2.0000 s and the tie
+  // moves to G/tps_r = 2.0000 − 1.0000 − 0.0625 = 0.9375 s: the beat needs
+  // MORE THAN ONE FLOOR past the move cost.
+  src.floor.erase("w");
+  src.tps["r"][1] = 128.0 / 0.96875;  // 1.03125 s beat = move cost + F/2:
+  CHECK(!(pol.score(r, hit_w) > pol.score(w, hit_w)));     // less than a floor ⇒ NO win
+  src.tps["r"][1] = 128.0 / 0.90625;  // 1.09375 s beat = move cost + F + F/2:
+  CHECK(pol.score(r, hit_w) > pol.score(w, hit_w));        // more than a floor ⇒ wins
+  // The phase A/B pair at decode 0.96875 is THE FLIP, and its width is
+  // exactly F: knowing (pricing) the incumbent's floor removes a defense of
+  // exactly one floor that its unknown floor was silently carrying.
 }
 
 TEST(price_source_names_the_branch_score_took) {

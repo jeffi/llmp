@@ -44,6 +44,12 @@ class PerfModel {
     double half_life_s      = 600.0;  // slow EWMA: the estimate
     double fast_half_life_s = 60.0;   // fast EWMA: drift witness
     uint64_t min_samples    = 20;     // hot gate (fallback rule, decision #30)
+    // #41 prefill-fit gates: a SLOPE needs more evidence than a LEVEL, and
+    // the intercept (a floor that enters a score) more than either. 0 at
+    // construction derives the ladder 2× min_samples / 2× min_samples_prefill
+    // (the constructor normalises; an explicit value is never overwritten).
+    uint64_t min_samples_prefill = 0; // fitted gate for the prefill fit
+    uint64_t min_samples_floor   = 0; // prefill_floor read: gated harder
     int64_t min_stream_tokens = 20;   // noise gate for tps binning
     double drift_ratio      = 2.0;    // fast/slow divergence threshold
     int max_bins            = 8;      // concurrency bins are 1..max_bins
@@ -99,7 +105,19 @@ class PerfModel {
   // callers MUST fall back when false. gen_tokens is the deployment-wide
   // average generated length (tokens_est input; per-backend means would let
   // history asymmetries skew same-request comparisons).
+  // prefill_tps is the RATIO EWMA below Config::measured (byte-freeze) and
+  // the fitted rate 1000/slope at the measured tier (#41: the ungated ratio
+  // converges on the workload's prompt-length mix, not the box's prefill
+  // speed — prompt_ms carries a per-turn floor). NO ratio fallback at
+  // measured: an unfitted (or degenerate: zero-variance x, negative floor)
+  // fit answers false, never the number the defect taught us to distrust.
   bool prefill_tps(const std::string& backend, double& out) const;
+  // #41 floor read (measured tier only — false below it): the fitted
+  // intercept in SECONDS, the per-turn cost a full cache hit still pays.
+  // Gated HARDER than the rate (n ≥ min_samples_floor: a floor a score
+  // charges needs more evidence than a rate it divides by). Degenerate fit
+  // ⇒ false; the caller's fallback is "no floor known", never a guess.
+  bool prefill_floor(const std::string& backend, double& out_s) const;
   bool gen_tokens(double& out) const;
 
   // ---------------- measured tier (M7, llmp-spec §7.1/§5.6, decision #39) ----
@@ -187,7 +205,11 @@ class PerfModel {
   json::Value snapshot_json(util::TimePoint now) const;
   // Seeds SLOW only (fast = slow so drift never false-fires before fresh
   // traffic distinguishes them); age-discounts sample weights by half-life;
-  // entries older than max_age ignored. CONTRACT: call on a FRESH model —
+  // entries older than max_age ignored. #41: at the measured tier the fit's
+  // five sufficient statistics seed too (ADDITIVE `prefill` keys — `ver`
+  // stays 1, unknown keys ignored both ways, the M6b interop contract), the
+  // same 0.5^(age/half_life) discount the rows get applied to every sum.
+  // CONTRACT: call on a FRESH model —
   // malformed input returns false after possibly partial mutation, and the
   // M6b caller discards the model on false (cold start).
   bool load_json(const json::Value& v, util::TimePoint now, util::Duration max_age);
@@ -241,9 +263,25 @@ class PerfModel {
     } audit;
   };
 
+  // #41 (decision #41, workplan §4.1): the two-parameter prefill estimator
+  // for prompt_ms = intercept + slope·prompt_n (x = prompt_n, y = prompt_ms,
+  // both fed ONLY from the ratio Ewma's own guard, measured tier only). The
+  // exponentially-discounted sufficient-statistic set the normal equations
+  // need — the same slow-half-life decay discipline Ewma::update runs, so
+  // recency dominates without a history buffer (the module's pure-logic
+  // contract) and the five doubles round-trip straight through the state
+  // file. `last` timestamps the last feed (bookkeeping, not a statistic).
+  struct PrefillFit {
+    double n = 0.0;                    // discounted sample count
+    double sx = 0.0, sy = 0.0;         // Σx, Σy
+    double sxx = 0.0, sxy = 0.0;       // Σx², Σxy
+    util::TimePoint last{};            // last feed (drives the decay dt)
+  };
+
   struct State {
     BackendPerf bp;
     Measured md;
+    PrefillFit pf;  // #41: written ONLY when Config::measured (the freeze)
   };
 
   // Piecewise power-law concurrency ratio r(k) (knot at the backend's
@@ -256,6 +294,25 @@ class PerfModel {
     bool fitted = false;
   };
   Curve curve_locked(const State& self) const;  // mtx_ held
+
+  // #41 fit helpers (mtx_ held). Feed: decay ALL five sums by
+  // 0.5^(dt/half_life_s) — dt from the fit's own `last`, same discipline as
+  // the ratio Ewma (dt ≤ 0 ⇒ no decay, the sample still counts: idempotent
+  // redelivery keeps n honest exactly like Ewma keeps samples honest) —
+  // then add 1/x/y/x²/xy. A sample whose sums would land non-finite is
+  // REJECTED without counting it (the Ewma::update boundary doctrine:
+  // garbage may never make a fit trustworthy).
+  void feed_fit_locked(PrefillFit& pf, double x, double y,
+                       util::TimePoint now);
+  // Derive at read (never mutates): den = n·sxx − sx²; zero variance hides
+  // in the cancellation, so den must clear a RELATIVE epsilon of the n·sxx
+  // scale. slope = (n·sxy − sx·sy)/den ms/token; intercept = (sy − slope·sx)/n
+  // ms. True ONLY when n ≥ min_samples_prefill, den clears the epsilon,
+  // slope > 0 and intercept ≥ 0 — a NEGATIVE floor would SUBSIDISE moving,
+  // so it is denied, never clamped into a score. Degenerate (n < 2, den ≈ 0,
+  // underflow, non-finite) ⇒ false with the outs untouched.
+  bool derive_fit_locked(const PrefillFit& pf, double& slope_ms_per_tok,
+                         double& intercept_ms) const;
 
   // Every states_ creator goes through HERE: tps_at indexes tps_by_k after
   // a cfg_.max_bins RANGE guard, not a size check — a State created without

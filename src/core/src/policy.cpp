@@ -135,7 +135,15 @@ double LoadPolicy::score(const Backend& b, const RouteRequest& req) const {
     const size_t len = req.digest->canonical.size();
     const double uncached_tok =
         static_cast<double>(len > hb ? len - hb : 0) / 4.0;  // §3 bytes÷4
-    t_pre = uncached_tok / pt;
+    // #41 (decision #41): the box's per-turn floor rides on t_pre — the hook
+    // is 0.0 below the measured tier, so `x + 0.0 == x` keeps this tier's
+    // doubles EXACT (IEEE round-to-nearest). Charged even at uncached_tok == 0:
+    // a FULL HIT still spends the box's floor (cache lookup, batch admission,
+    // first token), and pre-#41 charged it 0 — the error that made staying
+    // warm look free and moving look dearer than it is. The visible
+    // consequence, pinned by tests/core/test_measured_policy: a warm box keeps
+    // its conversation unless a rival beats it by more than one floor.
+    t_pre = uncached_tok / pt + prefill_floor_s(b, req);
   }
   // Bound-FIFO wait: each queued ticket ahead occupies a slot for roughly a
   // mean turn; slots drain them concurrently (v1 approximation, plan §15).
@@ -186,6 +194,27 @@ namespace {
 // and the win is itself the re-probe. 0.5 keeps a fully-ignorant prior's bias
 // at exp(0.5·ln 2) = √2, a factor no plausible σ exceeds before samples land.
 constexpr double kOptimismC = 0.5;
+
+// #41 (decision #41, QA-lane fence): a floor is KNOWN only when the oracle
+// answers with a USABLE number — finite and non-negative. The estimator can
+// only answer with such a number (§4.1 denies a negative fit and gates
+// finiteness), but PlacementOracle is an interface, and the raw `true` it
+// returns is not a value check: +inf ≥ 0.0 sailed through the old hook as
+// "yes" (t_pre = inf bills a box an infinite turn — score exactly 0 —
+// instead of the pre-#41 arithmetic this hook's own comment promised), and
+// arithmetic_covers consulted the YES without ever looking at the number:
+// an oracle answering −5.0 or NaN removed the §7.1 warm penalty while
+// charging no floor — the subsidy of moving that a negative fit must never
+// buy (§4.1), and a half-known term counting as measured (§4.4) in one
+// door only. Both doors of the #41 gate now ride this ONE predicate.
+bool floor_known(const PlacementOracle& oracle, std::string_view name,
+                 double& out_s) {
+  double fl = 0.0;
+  if (!oracle.prefill_floor(name, fl) || !std::isfinite(fl) || fl < 0.0)
+    return false;
+  out_s = fl;
+  return true;
+}
 }  // namespace
 
 MeasuredPolicy::MeasuredPolicy(const AffinityIndex& affinity,
@@ -208,6 +237,39 @@ double MeasuredPolicy::tps_for(const Backend& b, int k_after) const {
       r.tps > 0.0)
     return r.tps;
   return b.cfg.speed / static_cast<double>(k_after);
+}
+
+// #41: the floor joins t_pre ONLY when the oracle vouches for a USABLE
+// number (floor_known: finite, ≥ 0). "Negative answers cannot reach this —
+// the estimator clamps" was the old comment, and it was the FENCE'S JOB to
+// make that belief unnecessary, not a reason to skip checking: +inf passed
+// `>= 0.0` and billed an infinite turn. A non-finite or negative answer now
+// means 0.0 — pre-#41 arithmetic, exactly as this hook has always claimed.
+// "Prefill rate cold ⇒ no floor either" needs no code here: LoadPolicy
+// calls this hook only inside its prefill_hot block.
+double MeasuredPolicy::prefill_floor_s(const Backend& b,
+                                       const RouteRequest&) const {
+  double fl = 0.0;
+  if (oracle() != nullptr && floor_known(*oracle(), b.cfg.name, fl)) return fl;
+  return 0.0;
+}
+
+// #41: the measured tier prices the stay-warm/move trade away from the §7.1
+// penalty only when BOTH halves of the trade are measured — CachePolicy's
+// conditions AND a USABLE floor (floor_known, the same predicate the t_pre
+// hook pays: a YES carrying −5.0 or NaN is not a measured term, it is a
+// bug elsewhere, and this door must not spend the reservation on it).
+// Unknown or unusable floor ⇒ the penalty stays VERBATIM at this tier even
+// when rate and prefill are hot: a half-known term is worse than an unknown
+// one (workplan-41 §4.4). No null-oracle guard needed: the base returns
+// true only after checking oracle() != nullptr, and `&&` short-circuits
+// otherwise. CachePolicy instances never reach this override — the cache
+// tier's covers answer is frozen.
+bool MeasuredPolicy::arithmetic_covers(const Backend& b,
+                                       const RouteRequest& req) const {
+  double fl = 0.0;
+  return CachePolicy::arithmetic_covers(b, req) &&
+         floor_known(*oracle(), b.cfg.name, fl);
 }
 
 // Cache arithmetic untouched below the multiplier; the multiplier applies

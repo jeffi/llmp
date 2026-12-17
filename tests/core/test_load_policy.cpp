@@ -11,7 +11,11 @@
 //     hit_bytes apply ONLY to the affinity backend (others honestly re-
 //     prefill); omitted entirely when prefill is cold or there is no digest;
 //   * the queue term is queued_hint·(tokens_est/tps)/slots;
-//   * filters run before any oracle read (score is under L3).
+//   * filters run before any oracle read (score is under L3);
+//   * #41 FREEZE: the t_pre line ends `+ prefill_floor_s(b, req)` and that
+//     hook DEFAULTS 0.0 — this tier never asks the oracle a floor and an
+//     answer there must never move a load double (`x + 0.0 == x` is an
+//     IEEE-exact statement, see freeze_the_floor_hook_defaults_to_zero).
 // The oracle here is a fake; the PerfModel adapter and end-to-end placement
 // are pinned by tests/integration/test_tune_load.
 #include "core_test.hpp"
@@ -52,6 +56,13 @@ struct FakeOracle final : PlacementOracle {
   std::map<std::string, double> prefill;
   double gen = 0.0;
   mutable int calls = 0;
+  // #41 freeze fence: answers NOTHING about floors — the explicit spelling
+  // of the pre-#41 oracle surface (the defaulted virtual). Freeze tests
+  // depend on this fake never answering prefill_floor: the load tier must
+  // not buy a floor with it, and must not even ask.
+  bool prefill_floor(std::string_view, double&) const override {
+    return false;
+  }
   bool tps_at(std::string_view n, int k, double& out) const override {
     ++calls;
     auto it = tps.find(std::string(n));
@@ -243,6 +254,39 @@ TEST(filters_short_circuit_before_the_oracle) {
   CHECK_EQ(src.calls, 0);  // no leaf reads bought on non-candidates
   CHECK_EQ(pol.score(bare(1, "a", 100.0, 2), req_of("S", t_at(0))), 4.0);
   CHECK(src.calls > 0);    // and reads DO happen for real candidates
+}
+
+// FREEZE FENCE — decision #41. The floor term entered the t_pre line through
+// a hook that defaults to 0.0, and FakeOracle above answers NOTHING about
+// floors — that IS the pre-#41 oracle surface, so the doubles pinned here are
+// exactly the ones #41 inherited. If the floor term ever becomes
+// unconditional, or a measured-tier override ever leaks into the load tier's
+// virtual table, THIS test fails loudly.
+TEST(freeze_the_floor_hook_defaults_to_zero) {
+  Fixture f;
+  FakeOracle src;  // hot everything the pre-#41 oracle could be…
+  src.tps["a"][1] = 100.0;
+  src.prefill["a"] = 1000.0;
+  src.gen = 64.0;
+  const LoadPolicy pol{f.idx, f.opts, &src};
+
+  const PromptDigest dig = digest_of_len(4000, 4);
+  const RouteRequest hit = req_of("S", t_at(0), &dig, AffinityInfo{1U, 3, 3072});
+  const RouteRequest full = req_of("S", t_at(0), &dig, AffinityInfo{1U, 3, 4000});
+  const Backend a = bare(1, "a", 100.0, 4);
+  // This file's pinned prefill shape, double-for-double from
+  // prefill_term_charges_only_the_affinity_backend: t_pre = uncached/pt,
+  // NO floor.
+  CHECK_EQ(pol.score(a, hit), 64.0 / (64.0 / 100.0 + 232.0 / 1000.0));
+  // A full hit still takes the PURE-RATE shortcut: t_pre stays exactly +0.0
+  // — the hook answers 0.0 and `x + 0.0 == x` (IEEE round-to-nearest), so
+  // the `t_pre == 0.0` branch is untouched at this tier.
+  CHECK_EQ(pol.score(a, full), 100.0);
+  // And the all-cold equivalence to §7.1 still holds on the hook path.
+  FakeOracle empty;
+  const LoadPolicy cold{f.idx, f.opts, &empty};
+  CHECK_EQ(cold.score(a, hit), f.base.score(a, hit));
+  CHECK_EQ(cold.score(a, full), f.base.score(a, full));
 }
 
 TEST_MAIN()

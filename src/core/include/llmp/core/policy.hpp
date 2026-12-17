@@ -130,6 +130,19 @@ class PlacementOracle {
     (void)backend; (void)k; (void)out;
     return false;
   }
+  // #41 measured tier (workplan-41 §4.3): the backend's per-turn prefill FLOOR
+  // in seconds — the part of prompt_ms that is not proportional to the
+  // uncached length (cache lookup, batch admission, first token). True ONLY
+  // for a trustworthy fit (perf-side gate is SEPARATE from, and larger than,
+  // the prefill_tps gate — a floor needs more evidence than a level, §4.2);
+  // a NEGATIVE fit never answers true (clamped to 0 with fitted=false: a
+  // negative floor would subsidise moving, §4.1). Short leaf read (L9), same
+  // contract as tps_at. DEFAULT false = "floor unknown" — every existing fake
+  // and lower tier compiles and behaves EXACTLY pre-#41.
+  virtual bool prefill_floor(std::string_view backend, double& out_s) const {
+    (void)backend; (void)out_s;
+    return false;
+  }
 };
 
 // load tier (llmp-spec §7.1, plan §15): score(b) = predicted effective
@@ -154,6 +167,17 @@ class LoadPolicy : public StaticWeightPolicy {
   // unclamped speed/k prior) so the measured tier overrides ONLY the
   // cold-bin rate source. Never returns ≤ 0 for a candidate.
   virtual double tps_for(const Backend&, int k_after) const;
+  // #41 (decision #41): the per-turn floor added to t_pre inside the EXISTING
+  // `prefill_hot && digest non-empty` block — so the workplan §4.4 rule holds
+  // structurally: cold prefill rate ⇒ t_pre stays 0 AND no floor is charged
+  // (a half-known term is worse than an unknown one). Default 0.0 keeps the
+  // load|cache byte-freeze IEEE-exactly: `x + 0.0 == x` for every finite t_pre
+  // (IEEE 754 round-to-nearest), and at a FULL HIT 0.0/pt + 0.0 stays exactly
+  // +0.0, so score()'s `t_pre == 0.0` pure-rate shortcut still fires — the
+  // lower tiers see NO floor EVER (the only override is MeasuredPolicy's).
+  virtual double prefill_floor_s(const Backend&, const RouteRequest&) const {
+    return 0.0;
+  }
 
  private:
   const PlacementOracle* oracle_;
@@ -177,10 +201,15 @@ class CachePolicy : public LoadPolicy {
  public:
   using LoadPolicy::LoadPolicy;
 
+ protected:
+  // PROTECTED + VIRTUAL (#41, no behavior change at this tier): the measured
+  // tier tightens WHERE the trade counts as priced (its floor must be known
+  // too); CachePolicy's own answer — this function's body — is frozen.
+  // True iff the stay-warm/move trade is priced for THIS pair (see above).
+  virtual bool arithmetic_covers(const Backend&, const RouteRequest&) const;
+
  private:
   double warm_factor(const Backend&, const RouteRequest&) const override;
-  // True iff the stay-warm/move trade is priced for THIS pair (see above).
-  bool arithmetic_covers(const Backend&, const RouteRequest&) const;
 };
 
 // Migration veto inputs (§7.1 migration note, decision #39) — the app passes
@@ -204,6 +233,10 @@ struct MigrationConfig {
 // §7.1's) arithmetic bit-identically: the lower tiers' doctrine survives
 // unamended. The multiplier lands on the SCORE, never the rate: queue and
 // prefill terms must price real congestion, not optimism.
+// #41 (decision #41) adds the prefill FLOOR at this tier only: a candidate's
+// t_pre becomes `uncached/prefill_tps + prefill_floor` when the oracle knows
+// the floor, and the §7.1 warm penalty is priced away only when the floor is
+// known too — half-priced trades do not get to drop the penalty here.
 // migration_target implements the bound-session veto: an alternative must
 // beat the bound box by `margin` THROUGHOUT `dwell` (per-session witness,
 // bounded LRU) and the session's last move must be older than `cooldown`.
@@ -222,6 +255,18 @@ class MeasuredPolicy : public CachePolicy {
 
  private:
   double tps_for(const Backend&, int k_after) const override;
+  // #41: the oracle's per-turn floor, when it is trustworthy (see
+  // LoadPolicy::prefill_floor_s and PlacementOracle::prefill_floor for the
+  // contracts). Unknown, absent, NEGATIVE or non-finite ⇒ 0.0 = this tier's
+  // pre-#41 arithmetic — the same "gate closed ⇒ answer nothing" doctrine as
+  // the rate; the fence lives here, not in the promise of every oracle.
+  double prefill_floor_s(const Backend&, const RouteRequest&) const override;
+  // #41: at the measured tier the penalty is priced away ONLY when the floor
+  // is known as well as the rate (workplan-41 §4.4) — a half-known term is
+  // worse than an unknown one, and "known" means the SAME usable number the
+  // t_pre hook pays (one predicate, both doors). CachePolicy's instances are
+  // untouched: the freeze lives in this override, not in the base.
+  bool arithmetic_covers(const Backend&, const RouteRequest&) const override;
 
   // Dwell/cooldown witness per session, mutated ONLY under L3 (the Router
   // calls migration_target there — same lock as the admit it decides).

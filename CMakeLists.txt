@@ -4,7 +4,7 @@
 # — "violations fail review".
 
 cmake_minimum_required(VERSION 3.25)
-project(llmp VERSION 0.5.9 LANGUAGES CXX)
+project(llmp VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -237,6 +237,30 @@ foreach(choreo test_mockllama_pow test_tune_measured test_audit_measured)
   endif()
 endforeach()
 
+# test_prefill_floor_flag pins a REPORTED timing at 0.01 ms against exact
+# arithmetic, so its two mock-only legs are load-proof by construction (they
+# finish in milliseconds). What needs the runner to itself is the third leg:
+# an llmp + mock fleet whose health gate and single relayed completion ride
+# latency()-scaled budgets, and those scale with the host's STATIC slack — they
+# cannot express a sibling suite's fleet booting on the same 2-core runner at
+# the same instant (the doctrine and the observed failure mode spelled out
+# above for the tune suites). Isolate the measurement, do not widen the bound.
+if(TEST test_prefill_floor_flag)
+  set_tests_properties(test_prefill_floor_flag PROPERTIES RUN_SERIAL TRUE)
+endif()
+
+# test_prefill_floor_flip choreographs two full measured-tier fleets (park
+# walls on --hold mocks, gate-crossing harvest, four probes read against
+# EXACT-tie start-record ratios) and its flag-off leg asserts IEEE-exact
+# comparisons — ratio == 1.0 to the bit, alternating placement bit-identical
+# across boxes. A sibling suite's boot storm on the same 2-core runner is
+# exactly the thing that makes an honest 30 s completion budget lie; the
+# fix is measurement isolation, not a wider bound (the doctrine spelled out
+# for the tune suites above).
+if(TEST test_prefill_floor_flip)
+  set_tests_properties(test_prefill_floor_flip PROPERTIES RUN_SERIAL TRUE)
+endif()
+
 # test_concurrency_sweep releases ONE parked request at a time and requires that
 # exact client's socket to show the completion inside latency(kSlackMs)=64 s at CI
 # slack. Nothing in that window is its own work — mockllama is HELD, so all of the
@@ -274,3 +298,18 @@ add_test(NAME header_purity
           ${CMAKE_CURRENT_SOURCE_DIR}/src/core/include
           ${CMAKE_CURRENT_SOURCE_DIR}/src/llamacpp/include
           ${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/include)
+
+# The QA lane's adversarial battery for scripts/prefill-fit.py, wired the way
+# header_purity above is: a script run as a test, and ci.sh's UNFILTERED
+# gating ctest is exactly what picks registered-but-unlabelled tests up. It
+# carries the `integration` label on top so the label-scoped `-L integration`
+# runs (the fleet-suite net every #41 lane reports against) include it too —
+# it is an integration in the only way that matters here: the REAL script run
+# as fresh subprocesses against synthesized logs. Hermetic by contract (a
+# TemporaryDirectory, no port, no build inputs), so it needs neither the
+# fleet suites' RUN_SERIAL nor the sanitizer ENVIRONMENT — its children are
+# python — and it paths ROOT from __file__, so the build-tree CWD is none of
+# its business.
+add_test(NAME prefill_fit_attacks
+  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/attacks/prefill_fit_attacks.py)
+set_tests_properties(prefill_fit_attacks PROPERTIES LABELS "integration")

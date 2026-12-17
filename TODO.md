@@ -34,47 +34,36 @@ pins the behaviour so a future change cannot regress it silently — not a fix).
 
 ## Measured model
 
-### #41 — Price the prefill term honestly (the `prompt_ms` floor) · `unmeasured`
+### The `prefill-fit` reader can print `-Infinity` in `--json` from a hostile-but-finite log · `open`
 
-**Ask.** Stop overcharging re-prefill, which is currently biasing placement toward cache
-glue on a caching fleet.
+**Exists today.** `scripts/prefill-fit.py`'s `ols_fit` (`scripts/prefill-fit.py:115`) treats
+every degenerate path as an answer, not a crash: the loader's `num()` (:110-112) refuses
+non-finite *inputs*, the squares multiply (:136-141, `** 2` raises OverflowError where `*`
+returns inf), and an `sxx` that overflows lands in the honest level-only branch (:144-152).
+`--self-test` and the attack battery — `tests/attacks/prefill_fit_attacks.py`, now the ctest
+`prefill_fit_attacks` — are green across that space, and the ordinary path's `--json` is
+verified strict-JSON-clean by the battery's rejecting parser.
 
-**Exists today.** `core` prices a candidate's re-prefill as `t_pre = uncached_tok / pt`
-(`src/core/src/policy.cpp:128-152`), and `CachePolicy` drops the §7.1 warm penalty for a
-candidate only when that estimate is hot (`policy.cpp:165-167`). `prefill_tps` is the EWMA
-of the ratio `prompt_n ÷ (prompt_ms/1000)` fed by **every** sample with `prompt_n > 0`,
-ungated (`src/perf/src/perf.cpp:160-168`). `docs/spec/llmp/modules/perf.md` §3 records the
-consequence as a known limitation, deliberately *not* fixed.
+**Gap (QA residual — recorded, not rewritten).** The gates stand on the *sums*, so a derived
+value still slips: measured on the current script, a log of five records with
+`prompt_n ∈ {1e-160…5e-160}` against `prompt_ms ∈ {1e160…5e160}` — every value finite, every
+value passes `num()` — keeps `sxx` finite (denormal, > 0, the :144 gate passes), and then
+`slope = sxy / sxx` (:153) returns `inf` and `f = ybar − slope·xbar` (:154) is `−inf`:
+`--json` (:509) prints `"f_ms": -Infinity` — **not strict JSON** (RFC 8259 has no such
+token; a strict parser rejects the document; `r2` leaks as `NaN` too) — while the human
+table renders `-inf` honestly, exit stays 0, and `--self-test` stays green. No C++ reader
+consumes this output anywhere in the tree, which is exactly why it survived: the battery's
+strict-JSON check rides the ordinary path, and its crash-regression cases are the 1e154
+class where `sxx` itself goes inf and :144 answers level-only. Recorded 2026-12-17 by the
+flip-suite QA lane and deliberately NOT folded into the #41 entry, whose release-commit
+pruning would otherwise take this residual down with it.
 
-**Gap.** `prompt_ms` carries a per-turn floor (~0.33 s measured on a live box: cache
-lookup, batch admission, first token), so the ratio is a rate only where `prompt_n` is
-large. The estimate converges on the workload's prompt-length mix (median 289 tok/s where
-real turns run 737), which inflates the price of moving against staying warm — the exact
-trade §7.1 replaced the binary penalty to price — and a full cache hit is charged `t_pre ≈
-0` while the box spends the floor anyway. Both errors point the same way.
-
-**First step, and it is not a code change.** Regress `prompt_ms ≈ f + prompt_n / r` per
-backend from logs we already have (the JSONL `done` record carries `prompt_n`/`prompt_ms`/
-`cache_n` — `src/status/src/view.cpp:182-183`), fitting cold turns (`cache_n ≈ 0`) and warm
-turns separately, and print which case the fleet is in: real floor, or a prompt-length mix
-artifact. That answer picks the fix (two-parameter estimator vs a `prompt_n` gate like the
-decode bins' `min_stream_tokens`), and no fix may be proposed before it exists.
-`mockllama` cannot express the defect today — `timing_object()` computes `prompt_ms` with no
-floor (`tools/mockllama/main.cpp:498-533`) — so it needs `--prefill-floor MS` before the
-arithmetic is testable.
-
-**Decisions.** Gated to `--tune=measured` or applied at `load|cache` too (the lower tiers
-are byte-frozen below `Config::measured`, `src/perf/include/llmp/perf/perf.hpp:50-54`), and
-a routing-behavior change is not a patch: this is `v0.6` work, not `v0.5.x`.
-
-**Workplan.** `docs/workplan-41-prefill-floor.md` is this entry written out seam by seam — the
-estimator design against the existing `Curve` precedent, the three options and why the gated
-two-parameter one is recommended *if* step 0 says the floor is real, the `PlacementOracle` read
-defaulted so the frozen tiers cannot move, persistence, the `mockllama --prefill-floor` testkit
-gap, the test matrix, the docs to change (including deleting `perf.md` §3's "Not fixed"
-paragraph), the gates and the `v0.6.0` ritual. It opens with the step-0 evidence that is already on
-disk. Step 0 still comes first: the plan branches on its answer, and a fix proposed without it is
-what the entry's `unmeasured` status exists to prevent.
+**First step.** Decide the semantics, do not sand them: an infinite DERIVED value is the
+same honest answer as an infinite sum — "this population does not support a line" — so gate
+`slope`/`f` on `isfinite` exactly as :144 gates the sums (level-only verdict, `r_tok_s`
+stays None), then extend `prefill_fit_attacks.py`'s strict-JSON assertion to cover the
+finite-huge path. The `-inf` in the human table may well be right; changing what the value
+means is the semantics call this note exists to defer on purpose.
 
 ### Pool same-spec machines into one model class · `partial`
 

@@ -121,6 +121,31 @@ mockllama --port P [--slots N] [--model NAME[,NAME2]]
                                    # REPORTED per-stream tps = speed/k at k
                                    # concurrent streams (reciprocal, M6d
                                    # curve tests); flat = speed always
+          [--prefill-floor MS]     # ADD MS to the REPORTED prompt_ms on turns
+                                   # with prompt_n > 0 — the per-turn floor a
+                                   # real box spends inside its own prompt_ms
+                                   # (cache lookup + batch admission + first
+                                   # token; decision #41). A turn that reused
+                                   # its whole prompt still reports
+                                   # prompt_n = prompt_ms = 0. TIMINGS
+                                   # REPORTING ONLY, like --speed-after:
+                                   # stream pacing, wall-clock behavior and
+                                   # prompt_n/cache_n stay exactly what --speed
+                                   # and the slot LCP produced. Default 0 =
+                                   # the exact pre-#41 uncached·1000/speed.
+                                   # A DIFFERENT thing from --prefill-ms,
+                                   # which is slot-shape simulation (synthetic
+                                   # busy-slot OCCUPANCY for --slots-shape
+                                   # strata) and says nothing about any
+                                   # reported timing
+          [--prefill-floor-after N=MS]
+                                   # generations 1..N report --prefill-floor,
+                                   # N+1.. report MS (the --speed-after
+                                   # precedent on the floor axis; its OWN
+                                   # generation counter, so a box may drift in
+                                   # rate and in floor at once without the two
+                                   # witnesses consuming each other's
+                                   # generations; MS may be 0)
           [--state-file PATH]      # dump JSON state on exit (conns seen, max
                                    # concurrent requests, per-slot prompt hashes,
                                    # health_probe_count, erase_count)
@@ -131,7 +156,17 @@ Behavior model:
   tests should rarely exceed it).
 - Tracks per-"slot" last prompt: computes LCP of incoming prompt vs slot contents
   (chars, coarse) to emulate cache-hit reporting: `timing_ms` field in response
-  includes `prompt_eval_ms = f(uncached_chars / speed)` — **integration tests can
+  includes `prompt_eval_ms = f(uncached_chars / speed)` — plus `--prefill-floor`
+  MS on turns with `prompt_n > 0` (decision #41: the mock learned the per-turn
+  floor real boxes report inside `prompt_ms`, which is what makes the floor's
+  arithmetic provable instead of argued from a live log). `test_prefill_floor_flag`
+  pins the flag as reporting-not-behavior — one flag apart, two otherwise
+  identical boxes differ by EXACTLY the floor in reported `prompt_ms` (both key
+  names), while `prompt_n`, `cache_n`, `predicted_ms` and `predicted_per_second`
+  are identical; a full hit reports `prompt_n = 0` / `prompt_ms = 0` with the
+  floor armed; `--prefill-floor-after` is pinned as each generation's OWN delta;
+  and an llmp leg pins the `done` JSONL carries the inflated `prompt_ms` verbatim
+  (the record the offline fit reads). **Integration tests can
   assert cache affinity via reported timings**, not just headers. The same
   object is ALSO emitted under the real llama.cpp key `timings`, carrying the
   production key names additively (`prompt_n`, `prompt_ms`, `cache_n`,
