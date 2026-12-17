@@ -979,6 +979,22 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
   std::lock_guard<std::mutex> g(mtx_);
   size_t loaded = 0;
   const double max_age_s = static_cast<double>(max_age.count()) / 1000.0;
+  // The load obeys the SAME half-life discipline as every live update
+  // (alpha_for, feed_fit_locked): a non-positive half_life_s is MEMORYLESS,
+  // never a divisor. validate() admits `--tune-half-life 0` ("must be >= 0
+  // or 'inf'") and 'inf' arrives as the -1 ms indefinite sentinel, so the
+  // naked `age / half_life_s` divided by zero: 0/0 = NaN at age 0 — which
+  // cast to uint64 for the rows (a float-cast-overflow report) and poisoned
+  // the #41 sums with NaN — and 2^(1000·age) for the negative sentinel, so
+  // a 3-sample document aged 0.5 s loaded with n = 2^500·3 and a TRUSTED
+  // FLOOR (the QA lane's probe: fitted=1, floor 0.4 s off three samples —
+  // the floor gate walked open on fabricated confidence). discount 0 means
+  // exactly what alpha 1 means on the live path: old evidence counts 0.
+  auto discount_for = [&](double age_s) {
+    return cfg_.half_life_s <= 0.0
+               ? 0.0
+               : std::pow(0.5, age_s / cfg_.half_life_s);
+  };
   auto seed = [&](Ewma& e, const json::Value& src, const char* key, double age,
                   double discount) {
     if (!src.is_object()) return;
@@ -1002,13 +1018,13 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
   if (gv.is_object() && gv.at("age_s").is_number()) {
     const double gage = gv.at("age_s").as_double(-1.0);
     if (gage >= 0.0 && gage <= max_age_s)
-      seed(gen_tokens_, gv, "tokens", gage, std::pow(0.5, gage / cfg_.half_life_s));
+      seed(gen_tokens_, gv, "tokens", gage, discount_for(gage));
   }
   for (const auto& [name, b] : v.at("backends").items()) {
     if (!b.is_object() || !b.at("age_s").is_number()) return false;
     const double age = b.at("age_s").as_double(-1.0);
     if (age < 0.0 || age > max_age_s) continue;  // stale ⇒ ignore
-    const double discount = std::pow(0.5, age / cfg_.half_life_s);
+    const double discount = discount_for(age);
     State& st = state_locked(name);
     st.bp.last_update = now - std::chrono::duration_cast<util::Duration>(
                                   std::chrono::duration<double>(age));
