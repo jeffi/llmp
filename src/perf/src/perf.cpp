@@ -58,6 +58,13 @@ const double kTrustAgeS = 300.0;  // last observation older ⇒ demote NOW: a
                                   // fleet that stopped talking is not trusted
                                   // on old news (probes re-open the gate)
 
+// #41: den = n·Σx² − (Σx)² is zero for a constant prompt_n by identity —
+// what survives at constant x is only the cancellation noise (a few ulps of
+// n·Σx²). A fit needs REAL spread to claim a slope, so den must clear this
+// fraction of its own scale or the answer is "unfitted", never a slope read
+// off rounding dust.
+constexpr double kFitDenRel = 1e-12;
+
 // The frozen json::Value API has no array-append (json.md §1) — established
 // doctrine (status/view.cpp, mockllama): compose via dump→concat→parse.
 json::Value array_of(const std::vector<json::Value>& elems) {
@@ -74,7 +81,16 @@ json::Value array_of(const std::vector<json::Value>& elems) {
 
 }  // namespace
 
-PerfModel::PerfModel(Config cfg) : cfg_(cfg) {}
+PerfModel::PerfModel(Config cfg) : cfg_(cfg) {
+  // #41 gate ladder derived once, so EVERY consumer (reads, snapshot, the
+  // future --tune-min-samples plumbing) sees the same effective number:
+  // a slope needs 2× the evidence of a level, the floor a score charges
+  // needs 2× again. An explicit non-zero config value outranks.
+  if (cfg_.min_samples_prefill == 0)
+    cfg_.min_samples_prefill = 2u * cfg_.min_samples;
+  if (cfg_.min_samples_floor == 0)
+    cfg_.min_samples_floor = 2u * cfg_.min_samples_prefill;
+}
 
 void PerfModel::Ewma::update(double v, util::TimePoint now, const Config& c) {
   // Finiteness at the boundary (hardening pass): a non-finite v would poison
@@ -163,8 +179,17 @@ void PerfModel::ingest(const std::string& backend, const Sample& s,
     // by zero (UBSan float-divide-by-zero) and poison the EWMA with inf.
     // Guard the denominator; the update() finiteness gate is the backstop.
     const double sec = s.prompt_ms / 1000.0;
-    if (sec > 0.0)
+    if (sec > 0.0) {
       st.bp.prefill.update(static_cast<double>(s.prompt_n) / sec, now, cfg_);
+      // #41: the fit rides the EXACT same guard — the underflow that must
+      // not reach the ratio has no business in a regression either. The
+      // ratio Ewma keeps being fed at EVERY tier (lower-tier freeze, and at
+      // measured it stays the /stats `tps` the operator compares the fit
+      // against); the fit exists only at the measured tier (freeze).
+      if (cfg_.measured)
+        feed_fit_locked(st.pf, static_cast<double>(s.prompt_n), s.prompt_ms,
+                        now);
+    }
   }
   if (s.prompt_n >= 0 && s.cache_n >= 0) {
     const double sum = static_cast<double>(s.prompt_n) + static_cast<double>(s.cache_n);
@@ -180,10 +205,39 @@ bool PerfModel::prefill_tps(const std::string& backend, double& out) const {
   std::lock_guard<std::mutex> g(mtx_);
   auto it = states_.find(backend);
   if (it == states_.end()) return false;
+  if (cfg_.measured) {
+    // #41: the fitted rate IS the answer at this tier — NO ratio fallback.
+    // An unfitted/degenerate fit returns false and the caller owns the
+    // fallback; returning the MIX-CONVERGED ratio here would re-buy the
+    // defect this estimator exists to fix.
+    double slope = 0.0, intercept = 0.0;
+    if (!derive_fit_locked(it->second.pf, slope, intercept)) return false;
+    const double rate = 1000.0 / slope;  // ms/token → tok/s
+    if (!(rate > 0.0) || !std::isfinite(rate)) return false;
+    out = rate;
+    return true;
+  }
+  // Below the measured tier: byte-freeze, today's ratio path verbatim.
   const Ewma& e = it->second.bp.prefill;
   if (!e.hot(cfg_.min_samples) || e.slow <= 0.0) return false;
   out = e.slow;
   return true;
+}
+
+bool PerfModel::prefill_floor(const std::string& backend, double& out_s) const {
+  if (!cfg_.measured) return false;  // tier gate: no floor below --tune=measured
+  std::lock_guard<std::mutex> g(mtx_);
+  auto it = states_.find(backend);
+  if (it == states_.end()) return false;
+  // The floor read is gated HARDER than the rate read (a level the score
+  // CHARGES needs more evidence than a rate it divides by), on top of every
+  // derive gate (slope > 0, intercept ≥ 0, real x-spread).
+  if (!(it->second.pf.n >= static_cast<double>(cfg_.min_samples_floor)))
+    return false;
+  double slope = 0.0, intercept = 0.0;
+  if (!derive_fit_locked(it->second.pf, slope, intercept)) return false;
+  out_s = intercept / 1000.0;  // ms → s (the score's unit)
+  return std::isfinite(out_s);
 }
 
 bool PerfModel::gen_tokens(double& out) const {
@@ -516,6 +570,68 @@ double PerfModel::ratio_at(const Curve& c, double k) {
   return std::pow(c.knot, -c.a1) * std::pow(k / c.knot, -c.a2);
 }
 
+void PerfModel::feed_fit_locked(PrefillFit& pf, double x, double y,
+                                util::TimePoint now) {
+  // Same decay discipline as Ewma (the SLOW half-life prices the fit): the
+  // old mass keeps weight 0.5^(dt/half_life) and the new sample rides at
+  // full weight. dt ≤ 0 (idempotent redelivery) discounts nothing yet still
+  // counts the sample — exactly what alpha = 0 does to the ratio Ewma.
+  double w = 1.0;
+  if (pf.n > 0.0) {
+    if (cfg_.half_life_s <= 0.0)
+      w = 0.0;  // mirrors Ewma's alpha = 1: a zero half-life has no memory
+    else {
+      const double dt =
+          static_cast<double>(
+              std::chrono::duration_cast<util::Duration>(now - pf.last).count()) /
+          1000.0;
+      if (dt > 0.0) w = std::pow(0.5, dt / cfg_.half_life_s);
+    }
+  }
+  // Compute-then-commit: a sample that sends any sum non-finite (x·y
+  // overflow on an adversarial prompt_ms — x itself is finite from int64)
+  // is REJECTED WITHOUT COUNTING IT. A poisoned sum is permanent under
+  // decay (0·inf = NaN, and NaN survives every w), and a NaN fit is a
+  // permanently mute estimator: the Ewma::update boundary doctrine, one
+  // statistic-class up.
+  const double n1 = pf.n * w + 1.0;
+  const double sx1 = pf.sx * w + x;
+  const double sy1 = pf.sy * w + y;
+  const double sxx1 = pf.sxx * w + x * x;
+  const double sxy1 = pf.sxy * w + x * y;
+  if (!(std::isfinite(n1) && std::isfinite(sx1) && std::isfinite(sy1) &&
+        std::isfinite(sxx1) && std::isfinite(sxy1)))
+    return;
+  pf.n = n1;
+  pf.sx = sx1;
+  pf.sy = sy1;
+  pf.sxx = sxx1;
+  pf.sxy = sxy1;
+  pf.last = now;
+}
+
+bool PerfModel::derive_fit_locked(const PrefillFit& pf,
+                                  double& slope_ms_per_tok,
+                                  double& intercept_ms) const {
+  if (!(pf.n >= static_cast<double>(cfg_.min_samples_prefill))) return false;
+  const double den = pf.n * pf.sxx - pf.sx * pf.sx;
+  // den ≤ n·sxx by Cauchy-Schwarz, so the test is scale-free: zero-variance
+  // prompt_n fails exactly (den = 0), noisy constant x lands in the dust far
+  // below the epsilon. NaN from an overflowed product fails `>` by IEEE.
+  if (!(den > kFitDenRel * pf.n * pf.sxx)) return false;
+  const double slope = (pf.n * pf.sxy - pf.sx * pf.sy) / den;
+  const double intercept = (pf.sy - slope * pf.sx) / pf.n;
+  // slope > 0: prefill work costs time (a fit reading otherwise is noise
+  // or an inverted mix). intercept ≥ 0: a NEGATIVE floor would SUBSIDISE
+  // moving, so it is denied here — clamping it to 0 and answering a rate
+  // would hide a fit the data does not support (decision #41, pinned).
+  if (!(slope > 0.0) || !(intercept >= 0.0)) return false;
+  if (!std::isfinite(slope) || !std::isfinite(intercept)) return false;
+  slope_ms_per_tok = slope;
+  intercept_ms = intercept;
+  return true;
+}
+
 void PerfModel::fuse_locked(State& st, double z, double r,
                             util::TimePoint now, int src) {
   Measured& md = st.md;
@@ -647,7 +763,25 @@ json::Value PerfModel::snapshot_json(util::TimePoint now) const {
     o["ttft_ms"] = json::Value(round2(bp.ttft.samples > 0 ? bp.ttft.slow : 0.0));
     o["age_s"] = json::Value(round2(age_seconds(bp.last_update, now)));
     o["drift_suspect"] = json::Value(drift_of(bp, cfg_));
-    o["prefill"] = ewma_json(bp.prefill, "tps", cfg_.min_samples);
+    // perf.prefill: the ratio Ewma's shape at every tier (byte-freeze). At
+    // the measured tier #41 adds the FIT: the derived floor (0 until fitted
+    // — the reader learns "no floor known", never a negative one), n, the
+    // fitted flag, and the five sufficient statistics themselves (this same
+    // document IS the state file: the additive persistence fields ride it,
+    // `ver` stays 1, a lower tier's document is unchanged).
+    json::Value pre = ewma_json(bp.prefill, "tps", cfg_.min_samples);
+    if (cfg_.measured) {
+      double slope = 0.0, intercept = 0.0;
+      const bool fitted = derive_fit_locked(st->pf, slope, intercept);
+      pre["floor_ms"] = json::Value(round2(fitted ? intercept : 0.0));
+      pre["n"] = json::Value(round2(st->pf.n));
+      pre["fitted"] = json::Value(fitted);
+      pre["sx"] = json::Value(round2(st->pf.sx));
+      pre["sy"] = json::Value(round2(st->pf.sy));
+      pre["sxx"] = json::Value(round2(st->pf.sxx));
+      pre["sxy"] = json::Value(round2(st->pf.sxy));
+    }
+    o["prefill"] = std::move(pre);
     o["cache_hit"] = ewma_json(bp.cache_hit, "ratio", cfg_.min_samples);
     std::vector<json::Value> bins;
     for (int k = 1; k <= cfg_.max_bins; ++k) {
@@ -880,6 +1014,44 @@ bool PerfModel::load_json(const json::Value& v, util::TimePoint now,
                                   std::chrono::duration<double>(age));
 
     seed(st.bp.prefill, b.at("prefill"), "tps", age, discount);
+    // #41 fit seed (measured tier ONLY — a lower tier never grows these
+    // keys, and the M6b interop contract ignores them in a document written
+    // by a newer binary; a pre-#41 document simply has no fit keys to seed).
+    // Every sum takes the SAME 0.5^(age/half_life) the rows took and `last`
+    // rebases like last_update, so a restart continues the evidence instead
+    // of relearning from zero — and because the discount is uniform, the
+    // DERIVED slope and intercept are age-invariant. fitted is never seeded
+    // (a saved document cannot fabricate a fit): it is re-derived from the
+    // statistics at every read, so saved-but-unfitted stays unfitted. The
+    // sums render round2 — idempotent at any magnitude a discounted statistic
+    // reaches (ulp ≪ 0.01 below ~2^46, and the fit gate dies far under that),
+    // which is what makes snapshot→load→snapshot byte-exact.
+    const json::Value& pfv = b.at("prefill");
+    if (cfg_.measured && pfv.is_object()) {
+      const double fn = pfv.at("n").as_double(-1.0);
+      const double fsx = pfv.at("sx").as_double(-1.0);
+      const double fsy = pfv.at("sy").as_double(-1.0);
+      const double fsxx = pfv.at("sxx").as_double(-1.0);
+      const double fsxy = pfv.at("sxy").as_double(-1.0);
+      const bool present = pfv.at("n").is_number() && pfv.at("sx").is_number() &&
+                           pfv.at("sy").is_number() && pfv.at("sxx").is_number() &&
+                           pfv.at("sxy").is_number();
+      // x, y > 0 by the ingest gate, so every statistic is ≥ 0 and finite by
+      // construction — a document claiming otherwise is corrupt, adopt nothing.
+      const bool sound = std::isfinite(fn) && std::isfinite(fsx) &&
+                         std::isfinite(fsy) && std::isfinite(fsxx) &&
+                         std::isfinite(fsxy) && fn >= 0.0 && fsx >= 0.0 &&
+                         fsy >= 0.0 && fsxx >= 0.0 && fsxy >= 0.0;
+      if (present && sound) {
+        st.pf.n = fn * discount;
+        st.pf.sx = fsx * discount;
+        st.pf.sy = fsy * discount;
+        st.pf.sxx = fsxx * discount;
+        st.pf.sxy = fsxy * discount;
+        st.pf.last = st.bp.last_update;  // same age rebase as every row
+        ++loaded;
+      }
+    }
     seed(st.bp.cache_hit, b.at("cache_hit"), "ratio", age, discount);
     if (b.at("tps_by_k").is_array()) {
       for (const auto& bin : b.at("tps_by_k").elems()) {
