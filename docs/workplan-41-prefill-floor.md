@@ -1,8 +1,9 @@
 # llmp workplan — decision #41: price the prefill term honestly (the `prompt_ms` floor)
 
-**Repo** `/Users/jeffi/agents/llmp`. As of 2026-12-16: `v0.5` tip `5245ca9` (docs since the
-`v0.5.8` tag), `main` at `c21db72` (the v0.5.8 merge), CI green, `docs/spec/` unchanged by any of
-it. **Cut this work as a new line `v0.6` from `main`** — see "Semver" at the bottom. Highest
+**Repo** `/Users/jeffi/agents/llmp`. As of the `v0.5.9` tag (2026-12-16), everything on this line
+after `v0.5.8` is documentation — **no C++ changed**, and `docs/spec/` is untouched, so the binding
+contract is exactly what v0.5.8 shipped.
+**Cut this work as a new line `v0.6` from `main`** — see "Semver" at the bottom. Highest
 existing decision number is **#40**, so this is **#41**.
 **The live fleet's launch line is now `local-llmp.sh`** (git-ignored; it carries the operator's
 API key, so never stage it). It changed on 2026-12-16 in two ways this plan must respect:
