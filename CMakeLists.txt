@@ -237,6 +237,18 @@ foreach(choreo test_mockllama_pow test_tune_measured test_audit_measured)
   endif()
 endforeach()
 
+# test_prefill_floor_flag pins a REPORTED timing at 0.01 ms against exact
+# arithmetic, so its two mock-only legs are load-proof by construction (they
+# finish in milliseconds). What needs the runner to itself is the third leg:
+# an llmp + mock fleet whose health gate and single relayed completion ride
+# latency()-scaled budgets, and those scale with the host's STATIC slack — they
+# cannot express a sibling suite's fleet booting on the same 2-core runner at
+# the same instant (the doctrine and the observed failure mode spelled out
+# above for the tune suites). Isolate the measurement, do not widen the bound.
+if(TEST test_prefill_floor_flag)
+  set_tests_properties(test_prefill_floor_flag PROPERTIES RUN_SERIAL TRUE)
+endif()
+
 # test_concurrency_sweep releases ONE parked request at a time and requires that
 # exact client's socket to show the completion inside latency(kSlackMs)=64 s at CI
 # slack. Nothing in that window is its own work — mockllama is HELD, so all of the
