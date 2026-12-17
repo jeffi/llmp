@@ -10,14 +10,33 @@
 // not, even when speed, load and hints match exactly. The floored box is
 // booted `--prefill-floor 330` — reporting only, pinned by
 // test_prefill_floor_flag: stream, wall clock and prompt_n untouched — so the
-// only thing its model can learn that the unfloored box cannot is an
-// intercept, and the only thing the score can charge differently is the floor.
+// only thing its model can learn that the twin's steady state cannot is an
+// intercept of 330 rather than ~0, and the only thing the score can charge
+// differently is the floor.
 //
 // Two legs, one fleet spec, `--tune-min-samples 3` so the ladder the ctor
 // derives (fit gate 2×3 = 6 prompt samples, floor gate 4×3 = 12) crosses
 // inside the budget instead of waiting on 80 turns per box:
 //
-//   FLOORED leg — box `aaa` carries --prefill-floor 330, `zzz` does not;
+//   FLOORED leg — box `aaa` carries --prefill-floor 330; `zzz` carries
+//   --prefill-floor 2 --prefill-floor-after 1=0 — a 2 ms floor on its FIRST
+//   reported generation (the O_z park below) and 0 steady state. The
+//   attribution is unchanged — the witness reads zzz's floor at a fraction
+//   of a ms against aaa's 330, bound below at 1 — and the flag exists for
+//   the intercept's SIGN, which the bare boot left to a coin. IN NUMBERS:
+//   boot zzz with no floor and every fed sample answers y = 10·x exactly,
+//   the LS intercept is mathematically 0, and the decayed sums land at
+//   0 ± ~1e-13 ms; one negative ulp trips perf's deny (derive_fit_locked's
+//   intercept ≥ 0, decision #41 — a negative floor would subsidise moving),
+//   fitted renders false, zzz is unpriced, and the REQUIRE at the witness
+//   correctly fires. That is the product being right; the release-gate
+//   machine landed that coin's tails twice running. Sign by construction
+//   kills the coin instead: a first generation carrying +2 ms over n ≈ 15
+//   samples puts the intercept at the mean-floor term ē = 2/n ≈ +0.13 ms
+//   plus the LS-leverage term (x̄ − x_first)·2/Sxx ≈ +0.25 ms ⇒ measured
+//   +0.38 ms — twelve orders above the ulp noise, so fitted=true is not a
+//   draw any more, it is the only side the arithmetic can land on. The
+//   steady 0 keeps the floor the probes price at ≈ 0: 330 vs ~0 stands;
 //   speeds equal (and the decode rate is the BACKEND-REPORTED
 //   predicted_per_second, exactly 100.0 in both models, so every surviving
 //   score term matches by construction, not by tolerance). Traffic is steered
@@ -183,12 +202,18 @@ void release_all(uint16_t ctrl) {
 // aaa = the candidate floored box. The name is load-bearing, not cosmetic:
 // on a FULL tie the §7.1 chain ends at the smaller name, so aaa wins every
 // tie the score cannot break — which is exactly why a zzz win can only be
-// arithmetic. zzz = the unfloored twin.
+// arithmetic. zzz = the twin whose floor lasts exactly ONE reported
+// generation (2 ms on O_z, then 0 — floored leg only; the flag-off boot is
+// bare). The header and the witness below carry the sign argument; brief:
+// the +2 ms first generation makes zzz's fitted intercept positive by
+// construction, so `fitted` cannot fall on the ulp side of the ≥ 0 gate.
 struct Fleet {
   explicit Fleet(bool floored)
       : aaa(make_mock(floored ? std::vector<std::string>{"--prefill-floor", "330"}
                               : std::vector<std::string>{})),
-        zzz(make_mock({})) {
+        zzz(make_mock(floored ? std::vector<std::string>{"--prefill-floor", "2",
+                                                         "--prefill-floor-after", "1=0"}
+                              : std::vector<std::string>{})) {
     REQUIRE_MSG(aaa.started() && zzz.started(), "mockllama spawn failed");
     ctrl_a = ctrl_or_die(aaa);
     ctrl_z = ctrl_or_die(zzz);
@@ -443,10 +468,11 @@ std::vector<std::string> run_fleet(Fleet& f, bool floored) {
   if (floored) {
     // The whole point, visible in the snapshot the score reads: aaa's fit is
     // fitted, its intercept is the mock's 330 ms floor, and n crossed the
-    // 4× gate. zzz received the SAME prompt shapes without the flag: its fit
-    // is fitted too (so its re-prefill IS priced — the probes do not land on
-    // zzz because zzz escaped pricing) and its derived floor is zero to
-    // rounding. The probes' zzz wins are the differential, not a free pass.
+    // 4× gate. zzz received the SAME prompt shapes with its floor switched
+    // off after its first generation: its fit is fitted too (so its
+    // re-prefill IS priced — the probes do not land on zzz because zzz
+    // escaped pricing) and its derived floor is a fraction of a ms against
+    // aaa's 330. The probes' zzz wins are the differential, not a free pass.
     REQUIRE_MSG(fa.at("fitted").as_bool(false),
                 "aaa's fit never engaged:\n" + llmp::json::dump(fa));
     CHECK_NEAR(fa.at("floor_ms").as_double(-1.0), 330.0, 1.0,
@@ -454,6 +480,21 @@ std::vector<std::string> run_fleet(Fleet& f, bool floored) {
     REQUIRE_MSG(fa.at("n").as_double(0.0) >= 12.0,  // 4 × --tune-min-samples
                 "aaa never crossed the floor gate: " +
                     num(static_cast<long long>(fa.at("n").as_double(0.0) * 100)));
+    // WHY THIS REQUIRE CANNOT OWN A COIN FLIP (sign by construction, in
+    // numbers). Booted bare, every sample zzz feeds satisfies y = 10·x
+    // exactly, so its LS intercept is mathematically 0 and the decayed-sum
+    // arithmetic lands at 0 ± ~1e-13 ms. A negative ulp trips
+    // derive_fit_locked's deny (intercept ≥ 0 — decision #41's correct
+    // doctrine: a negative floor would subsidise moving), fitted renders
+    // false, zzz comes unpriced, and this REQUIRE fires on a test bug, not
+    // a product one: the release-gate machine landed that tails twice
+    // running. So zzz boots --prefill-floor 2 --prefill-floor-after 1=0 —
+    // the +2 ms rides O_z alone — and the intercept becomes ē +
+    // (x̄−x_Oz)·2/Sxx ≈ +0.13 ms + +0.25 ms = the MEASURED +0.38 ms,
+    // twelve ORDERS above the ulp noise: the deny side is arithmetically
+    // unreachable and fitted=true is inevitable, not drawn. The bound below
+    // holds the attribution anyway: the measured 0.38 ms floor vs aaa's 330
+    // leaves the probes' differential entirely the 330.
     REQUIRE_MSG(fz.at("fitted").as_bool(false),
                 "zzz's fit never engaged — the contrast leg is unpriced:\n" +
                     llmp::json::dump(fz));
