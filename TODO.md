@@ -23,6 +23,9 @@ written so a fresh session (or a fresh agent) can start from it without re-deriv
   worth keeping as history.
 
 Status words: `unmeasured` (needs a measurement before anyone may propose a fix) ·
+`floor real — open` (the step-0 measurement that gated the decision has run, and the entry
+records what it found: the fix may now be proposed, and the verdict is part of the status
+word because the plan below it branches on that answer) ·
 `open` (ready for a session) · `partial` (something exists; the gap is named) ·
 `shipped, default off` or `shipped, in use` (built and correct; the work left is a default, a
 window, or a decision) ·
@@ -34,7 +37,7 @@ pins the behaviour so a future change cannot regress it silently — not a fix).
 
 ## Measured model
 
-### #41 — Price the prefill term honestly (the `prompt_ms` floor) · `unmeasured`
+### #41 — Price the prefill term honestly (the `prompt_ms` floor) · `floor real — open`
 
 **Ask.** Stop overcharging re-prefill, which is currently biasing placement toward cache
 glue on a caching fleet.
@@ -88,8 +91,41 @@ two-parameter one is recommended *if* step 0 says the floor is real, the `Placem
 defaulted so the frozen tiers cannot move, persistence, the `mockllama --prefill-floor` testkit
 gap, the test matrix, the docs to change (including deleting `perf.md` §3's "Not fixed"
 paragraph), the gates and the `v0.6.0` ritual. It opens with the step-0 evidence that is already on
-disk. Step 0 still comes first: the plan branches on its answer, and a fix proposed without it is
-what the entry's `unmeasured` status exists to prevent.
+disk. Step 0 still came first: the plan branches on its answer, and a fix proposed without it is
+what the entry's `unmeasured` status existed to prevent — the measurement has now run, and the
+verdict is below.
+
+**Measured 2026-12-16 — step 0 closed, verdict floor real.** `scripts/prefill-fit.py` now fits
+`prompt_ms ≈ f + prompt_n / r` per backend, OLS **with intercept**, from the `done` records the
+fleet already wrote (`src/status/src/view.cpp:182-183`); it sends no request anywhere, ever. The
+pinned reader is `python3 scripts/prefill-fit.py --self-test`: it recovers a known `f`/`r` from a
+synthetic mix within tolerance and demands the honest non-answers — `n=2` unfittable, zero
+`prompt_n`-variance level-only, full hits recovering the floor, negative intercepts reported
+negative, torn lines and `cache_n=−1` counted and skipped. The fits over
+`audit-20261213{a,b,c}.jsonl` and `20261216b.jsonl` (per-log table in
+`docs/workplan-41-prefill-floor.md` §2):
+
+| box | cold `f` → `r` | warm `f` → `r` | joint `r` | ratio estimator today (all / `prompt_n>500`) |
+|---|---|---|---|---|
+| jaguar (1213 logs) | 345–856 ms → 4,995–5,082 tok/s (n 19–402, R²≥0.997) | 436–776 ms → 4,170–4,507 (n 164–338) | 4,855–5,082 | 269–877 / 944–1,538 |
+| taddi-mason-1/2/3 (1213) | 252–770 ms → 946–1,269 (n 5–55); one n=5 fit came back **−2,467**, reported negative, flagged | 531–1,145 ms; n≥100 fits → 1,228–1,298 | 587–1,294, mix-dependent | 105–254 / 438–935 |
+| 20261216b (post-restart) | jaguar n=3 thin only | jaguar 684 ms → 4,222 (n=129); taddi 696–883 → 895–1,158 (n 20–39) | jaguar 4,608; taddi 1,158–1,204 | 104–553 / 627–1,488 |
+
+Twenty-five of the twenty-six fittable cold/warm populations carry intercepts of 252–1,145 ms
+(the 26th is the flagged negative) — the mix-artifact case this entry could have died on
+(cold `f ≈ 0`, joint `f ≈ 0.3` only) is not what the fleet shows. Three findings ride along,
+each changing a sentence above it: the TRUE rates (jaguar ~5,000, taddi ~1,200) exceed even the
+ratio estimator's **`prompt_n>500` medians** — the floor contaminates those too, so option B's
+gate buys part of the overcharge back and never the rate; the three taddi siblings agree within
+~10% where the fits are solid (warm 1,228–1,298 on 1213c, five percent apart) and ~15% where
+they are thin, which is class pooling (`class=taddi`, #39) validating itself on the floor
+dimension too; and the "~0.33 s floor" cited above understates taddi — jaguar's floor is
+0.35–0.86 s, taddi's is a measured 0.53–1.15 s, so one operator-set constant (option C) is
+wrong box-to-box and only option A learns it. One caveat travels with the numbers and goes in
+the decision text: the model carries **no k term**, and prefill slows under concurrency — the
+post-restart jaguar warm fit opened at 356 ms / 1,961 tok/s over its first 22 samples and read
+684 ms / 4,222 once long warm turns gave it leverage. Accepted limitation of a two-parameter
+estimate, recorded so the next session does not re-derive it from a residual plot.
 
 ### Pool same-spec machines into one model class · `partial`
 

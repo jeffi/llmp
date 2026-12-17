@@ -88,6 +88,64 @@ this repo's idiom:
 Deliverable of step 0: the numbers, and a one-line verdict — **floor real / mix artifact /
 both**. Everything below branches on it.
 
+**Step 0 result (2026-12-16):** `scripts/prefill-fit.py` is the fit. It reads the JSONL `done`
+record only — no request is ever sent — regresses `prompt_ms ≈ f + prompt_n / r` per backend
+with intercept, per population (cold `0 ≤ cache_n < 64`, warm `cache_n ≥ 1024`, the mid band
+between — reported, not dropped — and joint), guards samples exactly as `perf.cpp:161` does
+(`prompt_n > 0 && prompt_ms > 0`), gives `cache_n` missing/−1 its own counted-and-skipped
+bucket, prints the ratio estimator's medians (all samples, and `prompt_n > 500`) beside every
+fit, and never crashes on thin data: `n < 3` or zero `prompt_n`-variance prints **unfittable**
+(or, with zero variance, a level-only floor), and a negative intercept is reported **negative
+and flagged** — the clamping belongs to the price, not the measurement. The reader is pinned
+by `python3 scripts/prefill-fit.py --self-test`: a synthetic log with a stated cold/warm mix
+and KNOWN `f`=350 ms, `r`=1,250 tok/s must recover inside tolerance, and the degenerate cases
+(n=2, zero variance, torn lines, `cache_n=−1`, full hits `prompt_n=1` → floor) must answer
+honestly; non-zero exit on any miss. `--json` carries the whole analysis machine-readable
+(the `--json`-carries-the-replay precedent). The numbers, f in ms, r in tok/s:
+
+| log | box | cold: n → f → r (R²) | mid: n → f → r | warm: n → f → r (R²) | joint: f → r | ratio-est all / >500 |
+|---|---|---|---|---|---|---|
+| 1213a | jaguar | 208 → 405 → 5,038 (0.999) | 170 → 112 → 690 | 338 → 776 → 4,507 (0.844) | 546 → 5,041 | 311 / 1,129 |
+| 1213a | taddi-1 | 1 — unfittable | 0 — | 39 → 907 → 1,290 (0.999) | 953 → 1,294 | 235 / 543 |
+| 1213a | taddi-2 | 12 → 677 → 1,051 (0.987) | 5 → 111 → 345 (thin) | 148 → 1,145 → 1,243 (0.980) | 1,095 → 1,240 | 242 / 571 |
+| 1213a | taddi-3 | 17 → 699 → 946 (0.904) | 6 → 76 level-only | 0 — unfittable | 414 → 620 | 105 / 446 |
+| 1213b | jaguar | 402 → 345 → 5,082 (0.999) | 175 → 178 → 1,110 | 237 → 436 → 4,367 (0.844) | 364 → 5,075 | 269 / 944 |
+| 1213b | taddi-1 | 53 → 770 → 1,269 (0.860) | 93 → 112 → 272 | 6 → 531 → 592 (thin) | 294 → 601 | 105 / 469 |
+| 1213b | taddi-2 | 55 → 695 → 1,079 (0.951) | 108 → 123 → 270 | 2 — unfittable | 299 → 587 | 117 / 438 |
+| 1213b | taddi-3 | 48 → 748 → 1,192 (0.889) | 85 → 142 → 312 | 5 → 661 → 985 (thin) | 324 → 588 | 126 / 461 |
+| 1213c | jaguar | 19 → 856 → 4,995 (0.998) | 15 → 284 → 370 | 164 → 681 → 4,170 (0.910) | 744 → 4,855 | 877 / 1,538 |
+| 1213c | taddi-1 | 5 → **−2,467** → 1,167 (0.998, NEGATIVE, thin) | 0 — | 121 → 932 → 1,298 (0.994) | 800 → 1,202 | 243 / 611 |
+| 1213c | taddi-2 | 9 → 404 → 1,233 (0.996) | 2 — | 116 → 817 → 1,279 (0.990) | 761 → 1,241 | 242 / 935 |
+| 1213c | taddi-3 | 12 → 252 → 1,111 (0.998) | 7 → 264 → 276 (thin) | 101 → 1,022 → 1,228 (0.975) | 788 → 1,121 | 254 / 588 |
+| 1216b | jaguar | 3 → 965 → 4,968 (thin) | 0 — | 129 → 684 → 4,222 (0.935) | 722 → 4,608 | 553 / 1,488 |
+| 1216b | taddi-1/2/3 | ≤2 each — unfittable | 0 — | 39/21/20 → 883/808/696 → 1,132/1,158/895 | 956→1,204 / 808→1,158 / 786→1,183 | 233/104/118 / 810/748/627 |
+
+**Verdict: floor real.** Twenty-five of the twenty-six fittable cold/warm populations carry
+intercepts of 252–1,145 ms; every box shows hundreds of milliseconds of intercept in BOTH
+populations, jaguar's cold fits at R²≥0.997. The mix-artifact case (cold `f ≈ 0`, joint
+`f ≈ 0.3` only) is refuted, so **option A** — two parameters per backend, pooled by class —
+is what §3 recommends against, with B's gate still worth keeping for the frozen lower tiers.
+Findings that go into #41's text: the true rates (jaguar ~5,000, taddi clean-warm 1,228–1,298)
+exceed even the ratio estimator's `prompt_n>500` medians (944–1,538 and 438–935) — the floor
+contaminates those too; the three taddi siblings agree within ~10% on the solid fits (~15%
+where thin), so the floor dimension confirms `class=taddi` pooling; and the "~0.33 s" floor
+cited in `perf.md` §3 fits jaguar's cold low end but understates taddi, whose floor is a
+measured 0.53–1.15 s — an operator-set constant (option C) cannot be right for both boxes.
+
+Two things for whoever quotes this table next. `20261216b.jsonl` **was still growing while the
+analysis ran** — at 2026-12-17T04:46Z it held 6,878 lines with 215 prompt-pair-bearing `done`
+records: jaguar 132 (129 warm + 3 cold thin), taddi-mason-1 41 (39 warm), taddi-mason-2 21
+(all warm), taddi-mason-3 21 (20 warm); it gained records between the first read and the last,
+so that row is a snapshot and the fit moves with the log. Concretely: the FIRST 22 warm jaguar
+turns fit 356 ms / 1,961 tok/s (R² 0.83) — the earlier "~1,950 tok/s" reading — while the same
+warm population at n=129 fits 684 ms / 4,222, because the window only then held 11–17 k-token
+warm turns with real leverage. The reason it moved at all is the model's accepted limitation:
+**no k term** — a prefill that ran beside a sibling decode sits above its own line, so a
+window of mostly short concurrent turns reads the floor as slowness. That changes how the
+1216b row is read, not the verdict. And the header's warning stands: nothing above mixes the
+pre/post-14:04Z experiments — 20261216b is the only post-change log, and it is the one the
+k-term caveat was measured on.
+
 ## 3. The decision to write down as #41
 
 | option | shape | verdict |
