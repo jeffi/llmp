@@ -31,7 +31,7 @@ require a tier.
 
 See `src/perf/include/llmp/perf/perf.hpp` — the header is the normative
 contract: `Sample`, `PerfModel::{Config, ingest, tps_at, prefill_tps,
-gen_tokens, drift_suspect, snapshot_json}`, `Ewma`; M7 adds
+prefill_floor, gen_tokens, drift_suspect, snapshot_json}`, `Ewma`; M7 adds
 `{set_measured_hint, set_measured_class, observe_activity, observe_scoreboard,
 measured_rate}`; M7.1 adds the audit's four entry points —
 `{TunePlacement, note_tune_placement, note_tune_done_quote, note_tune_migrated,
@@ -42,7 +42,9 @@ reads** (`now` injected), ONE internal mutex, short critical sections, never
 calls out while holding it. `tps_at` is the placement read (M6c+); it runs
 under L3 via the app adapter — its short leaf lock is the sanctioned nesting
 (llmp-spec §4.4 leaf rule). `prefill_tps(name)` and `gen_tokens` (M6d load
-tier) are hot-gated exactly the same way. The M7 reads are the same shape:
+tier) are hot-gated exactly the same way; #41 adds `prefill_floor(name)` —
+false below `Config::measured` and gated harder at it, the contract the header
+spells. The M7 reads are the same shape:
 `measured_rate` is a short leaf read under L3; `observe_*` arrive from the
 app ticker (T3), which owns the clock the model never reads. The audit writes
 arrive from the app's status tap on WORKER threads (a placement stamp is
@@ -57,25 +59,54 @@ someone else was supposed to print.
   C8): `tps`, `ttft_ms`, `tokens`, upstream `prompt_n`/`prompt_ms`/`cache_n`
   (`-1` ⇒ not reported), `k_admit`/`k_end` (active-slot counts at admit —
   including self — and at completion).
-- **prefill_tps = prompt_n ÷ (prompt_ms/1000)** — `prompt_n` is already the
-  uncached tokens evaluated this turn (live-fleet validated; plan §3). THE RATIO IS
-  A RATE ONLY WHERE `prompt_n` IS LARGE. `prompt_ms` carries a per-turn floor — cache
-  lookup, batch admission, first token — measured near 0.33 s on a live box, so a turn
-  that reused its whole prefix and re-evaluated a handful of tokens reports the ratio
-  near 30 tok/s on the same box whose turns with real prefill work report 737.
-  `bp.prefill` is fed EVERY sample with `prompt_n > 0`, ungated (the decode bins have
-  `min_stream_tokens` for exactly this reason), so `prefill_tps` converges toward the
-  workload's prompt-length MIX — median 289 tok/s on that fleet — and core's
-  `t_pre = uncached_tok/pt` is overcharged by that factor, most where there is most to
-  re-prefill: it inflates the price of MOVING against staying warm, the very trade
-  §7.1's penalty was replaced to price honestly.
-  The floor cuts the same way from the other side: a full hit is charged `t_pre ≈ 0`
-  while the box still spends it. Both errors therefore bias toward cache glue. Not
-  fixed: what the score charges IS placement, so this needs its own decision and a
-  cold-box case measured against a real box's timings, not this log. The reader sees
-  the consequence without seeing the term — rows priced under the box's own rate, and
-  `score/turn` below 1 in TURN-LEVEL — which is why TURN-LEVEL says out loud that the
-  box's prefill report is the thing to doubt.
+- **prefill: the ratio was a MIX, so the measured tier fits two parameters
+  (decision #41).** The defect this bullet used to record as *not fixed*: `prompt_ms`
+  carries a per-turn floor — cache lookup, batch admission, first token — so the
+  ungated ratio `prompt_n ÷ (prompt_ms/1000)`, fed every sample with `prompt_n > 0`,
+  converged on the workload's prompt-length MIX (median 289 tok/s on the live fleet),
+  overcharging core's `t_pre` most where there is most to re-prefill, while a full hit
+  was charged `t_pre ≈ 0` for a floor the box spends anyway. Both errors biased toward
+  cache glue. THE MEASUREMENT, from the fleet's own JSONL and nothing else
+  (`scripts/prefill-fit.py`, an OLS of `prompt_ms ≈ f + prompt_n/r` WITH intercept, per
+  backend and population; the reader itself is pinned against known truth by
+  `--self-test`): 25 of the 26 fittable cold/warm populations across four logs carry
+  intercepts of **252–1,145 ms** — the floor is real, not a mix artifact. jaguar's cold
+  fits sit at R² ≥ 0.997 with rates ≈5,000 tok/s where the ratio estimator said 269–877
+  all-sample; taddi's clean warm fits reach 1,228–1,298 where the ratio said 104–254 —
+  and the true rates exceed even the ratio's `prompt_n > 500` medians (944–1,538 and
+  438–935), which is what KILLED the gate-only fix: gating the feed to long prompts
+  still learns from a floor-contaminated population, buying part of the overcharge
+  back and never the rate. A single operator constant died the same way: floors are
+  per-box — 0.34–0.86 s on jaguar against 0.53–1.15 s on taddi, so the "~0.33 s" this
+  paragraph once cited was jaguar's cold low end read as a law (and a single constant
+  cannot price a trade per box). The three `class=taddi` siblings agree within ~10% on
+  solid fits (~15% where thin): the floor dimension confirms class pooling. WHAT THE
+  TIER DOES NOW, measured tier only: `prefill_tps` answers the fitted rate (no ratio
+  fallback — an unfitted fit says false and the caller owns the fallback, because the
+  fallback's number IS the defect), `prefill_floor` answers the fitted intercept in
+  seconds, and the fit is five exponentially-discounted sufficient statistics fed from
+  the ratio Ewma's own guard (`feed_fit_locked`), derived at read by the normal
+  equations (`derive_fit_locked`) behind the gate ladder `min_samples` / ×2 / ×4
+  (`PerfModel` ctor; explicit config outranks). A fit with negative intercept,
+  non-positive slope or a zero-variance `prompt_n` cloud is DENIED, never
+  clamped-and-answered: the live logs produced a cold fit of −2,467 ms at n=5 (thin
+  leverage, reported negative by the fit tool on purpose) — a negative floor would
+  SUBSIDISE moving, so a score must never see one. Below `--tune=measured` everything
+  here is byte-frozen: `bp.prefill` keeps being fed at every tier, `prefill_tps` is
+  the ratio path verbatim, `prefill_floor` answers false, and no fit key renders. THE
+  FLOOR IS NOT: not a queue measure (it is what one turn pays inside `prompt_ms`, not
+  what waiting costs — mockllama's separate `--prefill-ms` is slot-OCCUPANCY
+  simulation, a name collision documented three times over in the mock), not
+  comparable across boxes with different `--cache-ram` (the intercept bundles THIS
+  box's cache lookup and admission economics — a floor is box-local evidence, never a
+  budget for a neighbour), and the estimator has NO k term: a prefill that ran beside
+  a sibling decode sits above its own line, so a busy window reads floor high and rate
+  low — measured, not theorised: 1216b's jaguar warm fit moved 356 ms/1,961 tok/s at
+  22 samples to 684 ms/4,222 at n=129 once 11–17 k-token concurrent turns gave it
+  leverage. Floor+rate cannot see k; that is an accepted limitation, recorded here so
+  the next residual plot is a confirmation and not a discovery. The reader sees what
+  the tier holds: `/stats` `perf.prefill` carries `floor_ms`/`n`/`fitted` and the five
+  sums at the measured tier, and TURN-LEVEL points there rather than at a constant.
 - **gen_tokens (M6d)**: deployment-WIDE mean generated length (every sample
   with `tokens > 0`), NOT per-backend — a per-backend mean would skew
   same-request comparisons (load tier's `tokens_est`). Snapshot: root-level
@@ -194,6 +225,11 @@ no belief is unseen, not "learning", and putting it in the denominator would let
 a tuner look trustworthy by measuring nothing. `avg_out`/`audit`/`tuning` ride
 into the state file because it is this same document, and are ignored on load
 (`ver:1`): the audit's durability is the JSONL stream, not the restart cache.
+#41's fit keys (`perf.prefill.{floor_ms,n,fitted,sx,sy,sxx,sxy}`, §3) follow the
+same doctrine the other way: emitted only at `--tune=measured`, and there they DO
+ride the state file — unlike the audit, the fit is evidence, and `load_json`
+discounts each sum by the age half-lives so the derived rate and floor survive a
+restart age-invariant while confidence decays.
 
 ## 5. Wiring (app layer, M6a–M6d)
 
@@ -262,7 +298,18 @@ requests; `/stats` byte-identical when no PerfTap is wired. Integration
 (M6b, test_state_file): shutdown-drain save only with `--state-save-interval
 0`; ticker-cadence save while running; restart seeds values + counters while
 weights age; URL-change and corrupt-file discard paths; no `.tmp` litter;
-stray-`.tmp` load survival.
+stray-`.tmp` load survival. Prefill fit (#41, test_prefill, fake clock): the
+derive is mirrored op-for-op on the decayed sums and demanded bit-identical; the
+denial rules get their own arithmetic (a −500 ms intercept denies BOTH reads, an
+exact-zero floor answers 0.0 s — no floor is a truth, not a defect); zero-variance
+and underflow guards; the gate ladder walked at one instant (30 answers the rate and
+denies the floor, 40 opens it, 19 answers neither with the ratio EWMA hot — the
+no-fallback rule visible in the row); the freeze as a substring scan; snapshot→load→
+snapshot byte-exact in the prefill area with one half-life of age halving every sum
+(the floor goes cold before the rate); and the defect's fix pinned — a live-fleet
+cold/warm mix lands the fit inside 10% of the truth while the ratio on the
+identical samples answers a few hundred tok/s for a box that prefills at 5,000
+(the /stats row renders both, because the gap between them IS the defect).
 Integration (M6f, test_persist_bindings): `--persist-bindings` writes the
 hash-only `bindings` array (ver stays 1) and restart REPLAYS a binding —
 proved against FLIPPED speed hints, so placement could only reach the
