@@ -59,9 +59,24 @@ backend from logs we already have (the JSONL `done` record carries `prompt_n`/`p
 turns separately, and print which case the fleet is in: real floor, or a prompt-length mix
 artifact. That answer picks the fix (two-parameter estimator vs a `prompt_n` gate like the
 decode bins' `min_stream_tokens`), and no fix may be proposed before it exists.
-`mockllama` cannot express the defect today — `timing_object()` computes `prompt_ms` with no
-floor (`tools/mockllama/main.cpp:498-533`) — so it needs `--prefill-floor MS` before the
-arithmetic is testable.
+
+**The testkit half is closed; the fit is still the first step.** `mockllama` could not express
+the defect — `timing_object()` computed `prompt_ms` with no floor term at all — so
+`--prefill-floor MS` and `--prefill-floor-after N=MS` now exist: the floor term is
+`tools/mockllama/main.cpp:580-594` (added to the REPORTED `prompt_ms`, and only where
+`prompt_n > 0`, under both key names), parsed at `:1516-1546`, documented in the file header and
+`usage()` against `--prefill-ms` (slot-occupancy simulation for `--slots-shape`, not a timing).
+Default 0 is bit-identical, so no pre-#41 golden moved. `tests/integration/test_prefill_floor_flag.cpp`
+pins the plumbing: one spec, one flag apart, and the same request shape differs by exactly the
+floor and by nothing else (`prompt_n`/`cache_n`/`predicted_ms`/`predicted_per_second` identical
+across the two boxes; manual smoke on the same binaries at speed 100 read `prompt_n` 52 ⇒ 520.0 ms
+unfloored against 850.0 ms at `--prefill-floor 330`, with a streamed request taking 0.055260 s
+against 0.055258 s — the floor is not on the wire). A full cache hit still reports 0, and the JSONL
+`done` record carries the inflated value verbatim. **What that leaves un-fixed, for the docs half
+of the workplan's §7:** the testkit's own flag list, `docs/spec/llmp/modules/app-integration.md:112-124`
+— the surface `--speed-after` and `--load-curve` are documented on — names neither new flag, and
+workplan §7 lists `llmp-spec` §9 but never that file. First step is one entry per flag in that
+list's shape, carrying the same `--prefill-ms` disambiguation the mock's `usage()` now does.
 
 **Decisions.** Gated to `--tune=measured` or applied at `load|cache` too (the lower tiers
 are byte-frozen below `Config::measured`, `src/perf/include/llmp/perf/perf.hpp:50-54`), and
