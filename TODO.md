@@ -24,8 +24,11 @@ written so a fresh session (or a fresh agent) can start from it without re-deriv
 
 Status words: `unmeasured` (needs a measurement before anyone may propose a fix) ·
 `open` (ready for a session) · `partial` (something exists; the gap is named) ·
-`shipped, default off` (built and correct; the work is a default and a decision) ·
-`blocked on operator` (needs the live fleet, a decision, or both).
+`shipped, default off` or `shipped, in use` (built and correct; the work left is a default, a
+window, or a decision) ·
+`blocked on operator` (needs the live fleet, a decision, or both) ·
+`answered, fence to write` (the mechanism is identified and measured; what remains is a test that
+pins the behaviour so a future change cannot regress it silently — not a fix).
 
 ---
 
@@ -63,6 +66,15 @@ arithmetic is testable.
 **Decisions.** Gated to `--tune=measured` or applied at `load|cache` too (the lower tiers
 are byte-frozen below `Config::measured`, `src/perf/include/llmp/perf/perf.hpp:50-54`), and
 a routing-behavior change is not a patch: this is `v0.6` work, not `v0.5.x`.
+
+**Workplan.** `docs/workplan-41-prefill-floor.md` is this entry written out seam by seam — the
+estimator design against the existing `Curve` precedent, the three options and why the gated
+two-parameter one is recommended *if* step 0 says the floor is real, the `PlacementOracle` read
+defaulted so the frozen tiers cannot move, persistence, the `mockllama --prefill-floor` testkit
+gap, the test matrix, the docs to change (including deleting `perf.md` §3's "Not fixed"
+paragraph), the gates and the `v0.6.0` ritual. It opens with the step-0 evidence that is already on
+disk. Step 0 still comes first: the plan branches on its answer, and a fix proposed without it is
+what the entry's `unmeasured` status exists to prevent.
 
 ### Pool same-spec machines into one model class · `partial`
 
@@ -105,7 +117,7 @@ appended to the `fp:` key at `main.cpp:1179-1181` — to separate twins that dif
 silicon? If (2): pin the parse in `tests/llamacpp/` and make a mockllama pair differing only in
 `hardware` land in different classes while identical fingerprints share one shape.
 
-### Store the performance model between runs · `shipped, default off`
+### Store the performance model between runs · `shipped, in use on the live fleet; default off`
 
 **Ask.** Do not relearn the fleet on every restart.
 
@@ -141,6 +153,50 @@ relaxing that at load means placing traffic on a belief the gate exists to refus
 "the discount can break a class fit" earns a sentence in `modules/perf.md` §5 (it deserves one
 either way).
 
+**Measured on the live fleet, 2026-12-16 (`~/.llmp/logs/20261216b.jsonl`) — the experiment above
+ran itself.** Kill at 08:58, relaunch at 09:04, so the doc was 312 s old at load, i.e. 12 s past
+`kTrustAgeS = 300`: `state: loaded 4 backend(s), 0 discarded (312 s old) → seeded` and
+`bindings restored 1, dropped 0` — so the *evidence* survives (it is governed by `--stat-ttl`,
+7 d) while *trust* does not, and all four boxes took one boot probe (`main.cpp:1200-1205`,
+deliberate: "a warm start is worth one controlled decode") and re-crossed the gate 4 s later. The
+seed is measurably not nothing: the first trust edge came at **`n_eff` 8.2-8.6**, against **5.24**
+on the cold-booted run the same morning. Two things for the test above, then: the practical window
+is "restart inside ~4 min of the last save" (`--state-save-interval 15` widens it), and the cost of
+missing it is four synthetic decodes, not a cold fleet — which is a real argument for keeping the
+gate strict.
+
+**The open question the restart raised, and it is the expensive one.** The first request of the
+restored session logged `bind reason:"load"` — **a fresh binding** (`src/core/src/affinity.cpp:95`),
+not the `"prefix"` refresh (`:81`) that every later request in the same run logged and that 471 of
+515 requests logged before the restart. `index()` looks the session up by id and the id printed
+identical, and the row was reported restored-not-dropped, so either the restored row was not
+visible to the first admit's `index()`/`resolve()`, or the `full`+`chain` pair in the document does
+not reproduce a checkpoint match for a conversation that grew while the proxy was down
+(`main.cpp:476-521` synthesizes a `PromptDigest` and rides the normal path; §6.3 replaces the chain
+on a re-index). Today it cost nothing — the scored placement agreed with the restored row (jaguar)
+and the first `done` reused 128 122 tokens, so the KV was where it should be — and that is exactly
+why it would stay invisible: **the case that hurts is the one where scoring picks a different box
+than the restored row, and on this fleet that is ~128 k tokens re-evaluated, ≈110 s at the
+measured 1162 tok/s.**
+
+**Correction to what I wrote here first, because the repo's own rule applies to me too.** I claimed
+`--persist-bindings` had no integration coverage. It has a dedicated file,
+`tests/integration/test_persist_bindings.cpp`, and its case A is close to the assertion I said was
+missing: boot 1 places prompt P on the better-hint box, boot 2 **flips the hints** so cold placement
+would move P, and the reloaded binding direct-admits the original box — "binding beats placement ⇒
+reload is live", with the hash-only document shape pinned too; case B is expiry-drops-at-load, case
+C is flag-off-ignores-the-array, plus `persist_bindings_corrupt_rows_are_dropped_not_fatal`
+(`:111`, `bindings restored 3, dropped 8`). So the reload is proven live. What case A replays is a
+**byte-identical prompt**, which is the easy digest: the stored chain is a prefix of itself. The gap
+this restart points at is the narrower one — **a conversation that grew during the outage**, whose
+incoming chain has checkpoints past the stored `full`, where §6.2's deepest→shallowest walk should
+still land on the stored deepest checkpoint at depth n−1. The test worth writing is case A with one
+extra turn appended between the two boots, asserting the second admit is a direct-admit to the
+stored backend (`reason:"prefix"` at worst, `keep:true` in the stamp) and NOT a scored placement
+that happens to agree — "happens to agree" is precisely the outcome that makes a 110-second
+mis-placement look like a pass in a two-box test, so the fixture must flip the hints while the
+conversation grows, or it proves nothing that case A did not already.
+
 ### Back the probes off as the model firms up · `partial`
 
 **Ask.** A probe is a real decode on a real box; a box that is well known should be asked less
@@ -157,18 +213,41 @@ trusted posterior is never probed at all** (`main.cpp:1189`, gate
 Its result is ingested honestly as a k=1 sample with `src=2` and its own audit counter, and
 discarded if the concurrency pair was not 0/0.
 
-**Gap.** Inside the untrusted state the cadence is a constant: `--probe-interval` forever, with
-no scaling by `σ_log`, `n_eff`, the age since the last real observation, or repeated failure — a
-box that times out is re-asked on schedule (only a 404 latches silence), and the σ and `n_eff`
-needed to do better are **read at `main.cpp:1187` and thrown away**. Worse, there is no
-fleet-wide budget: N idle untrusted boxes cost N × ≤5 s of serialized decode **inside one T3
-tick**, delaying `affinity.sweep`, the `EvictSink` drain and the state save behind them.
+**Gap — and the binding constraint is not the one the flag names.** Measured on the live fleet
+when it was restarted on 2026-12-16 (`~/.llmp/logs/20261216a.jsonl`, `--probe-interval 60`): a
+box's boot probe at 13:37:52 took it to `trusted` at `n_eff 5.24`, and with **no traffic at all**
+it was re-probed at 13:42:08 — **256 s later**. That is not the interval, it is the trust gate
+un-latching: `kTrustAgeS = 300` demotes a silent box outright (`src/perf/src/perf.cpp:57-59`) and
+σ-regrowth demotes it sooner when its evidence is thin, since
+`n_eff(t) = n₀ / (1 + n₀·t/1800)` (`kProcessQ = (ln 2)²/1800`, `perf.cpp:47`) crosses the
+Schmitt floor `kTrustLo = 3` at `t = 1800(n₀−3)/(3n₀)` — **256 s at the boot value `n₀ = 5.24`, to
+the second.** That σ arm's asymptote is 600 s as `n₀ → ∞`, but on the second boot, with the boxes
+seeded to `n₀` 8.2-8.6 (σ arm ≈ 390 s), the observed steady-state gap was **301-302 s on every
+box**: `kTrustAgeS = 300` fires first, and the 600 s asymptote is unreachable while the age cap
+stands. Either way an idle box is re-asked every ≤300 s whatever `--probe-interval` says, and
+`--probe-interval` only sets the floor once demoted and the re-ask rate of a box whose probes keep
+failing (only a 404 latches silence). The previous day's 1855 probes over 41 h — one per box per
+~320 s — *is* that ceiling, not the `10 s` the fleet was launched with. Two consequences for this
+entry: the ask "a well-known box should be measured less often" is **capped at 5 minutes of
+silence today, no matter how well known it is**, and the cost is not the emergency I first
+reported — a probe is ~1.0-1.2 s (`ms` median 1125 today; 519 jaguar / 1060 taddi on 2026-12-13),
+so one per 300 s is **~0.35% of a box's wall clock**; the "8-12%" figure is a share of *busy*
+decode-seconds on a fleet that was idle for most of those 41 h, which is the wrong denominator and
+I should not have led with it. What is still genuinely missing is the **fleet-wide budget** (the
+thing that bites at 40 boxes, not 4: N idle untrusted boxes cost N serialized decodes inside one
+T3 tick, delaying `affinity.sweep`, the `EvictSink` drain and the state save) and the fact that
+the σ and `n_eff` needed to do better are **read at `main.cpp:1187` and thrown away**.
 
 **Smallest honest change.** Extract the gate into a testable seam —
 `perf::PerfModel::probe_due(backend, now) → {due, why}` — called from the ticker block at
-`main.cpp:1184-1206`, fed the σ/`n_eff`/age it already reads, plus a per-tick token bucket.
-Knobs in the house style: `--probe-interval-max` (the σ→0 ceiling, e.g. 4× the interval) and
-`--probe-budget SEC` (fleet decode-seconds per interval).
+`main.cpp:1184-1206`, fed the σ/`n_eff`/age it already reads, plus a per-tick token bucket. The
+back-off has to move the **demote boundary**, not the cadence, or it changes nothing: let the age
+cap scale with evidence (`max(kTrustAgeS, t_demote(n₀))`, bounded by a `--probe-max-age`) so a
+heavily-observed box can go 10 silent minutes instead of 5. Moving only the σ path changes nothing
+for a box that is well known — that is exactly what the 301-302 s measurement says. A
+`--probe-interval-max` alone is inert for the same reason — write that down before anyone spends a
+session adding it.
+`--probe-budget SEC` (fleet decode-seconds per interval) remains the knob worth having.
 
 **Test to write.** `tests/perf/test_measured.cpp` fake clock: one fused observation ⇒ no probe
 for ≥ interval, and σ regrowth to the demote boundary re-arms it **exactly once**; a budget test
@@ -284,7 +363,7 @@ shifts **existing** conversations onto the rejoiner, and `probing.requests` rise
 paid full re-prefill against §6.3)? And may a rejoining box's retained posterior be thrown away —
 or is "I already measured that box this morning" exactly what the operator wants kept?
 
-### Two requests land on one box while its idle siblings wait · `blocked on operator`
+### Two requests land on one box while its idle siblings wait · `answered, fence to write`
 
 **Ask.** The operator's report: "2 requests get routed to taddi-mason-1 while
 taddi-mason-2 and -3 are idle. There is no way that is a better load balance than
@@ -318,6 +397,23 @@ observation, and only the third is a defect candidate:
    divisor, so a big `slots=` *permits* stacking and never *prefers* it; and the migration veto
    only moves a session **off** a box (`policy.cpp:262-302`), it cannot stack (though two
    sessions may each migrate *onto* a posterior-fast box).
+
+**Measured on the operator's own logs before anything else — and it changes the mix.** The
+2026-12-13 run (`audit-20261213c.jsonl`, 515 requests over 41 h) says the load-balancing tier
+barely gets a vote, so item 3's refuted mechanisms were never in play and item 1 is the fleet's
+actual shape:
+**bind reason `prefix` 471 vs `load` 45**, and **469 of 515 admits carried `keep:true`** — 91% of
+admissions rode an existing binding and were never scored. Scanning all 515 for the reported shape,
+two *distinct* sessions overlapping ≥2 s on one taddi box while another taddi box had nothing in
+flight, yields **exactly one event, and that admit was also `keep:true`** — affinity, not the warm
+discount: **hypothesis 2 has never actually fired on this fleet**, so its FAIL-able assertion below
+is a fence to write, not a bug to fix. Stacking on **jaguar** was common (73 such overlaps) and is
+correct arithmetic: jaguar measures 81 tok/s solo, 45.6 at k=2 and **40.6 at k=3**, against an idle
+taddi's 35, so a busy jaguar genuinely beats an idle sibling and "distribute anyway" would make the
+fleet slower. Two facts to carry into any real fix: the k=2/k=3 bins come **only** from real traffic,
+because probes run only when `active == 0` and can therefore never fill k>1 — and there is **no
+measurement of jaguar past k=3** while `slots=16` lets llmp put up to 16 streams there, so everything
+the tier believes about jaguar at high k is the fitted curve extrapolating.
 
 **Operator recipe — settle it in one request while it is happening** (`/stats` takes the API key
 or the dashboard token):
