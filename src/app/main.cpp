@@ -254,6 +254,16 @@ class PerfPlacementOracle final : public core::PlacementOracle {
     return m_->prefill_tps(std::string(name), out);
   }
   bool gen_tokens(double& out) const override { return m_->gen_tokens(out); }
+  // #41 (decision #41, workplan-41 §4.3): forward the fitted prefill FLOOR —
+  // this one line is where the estimator's intercept reaches the score's
+  // t_pre. No conversion: perf answers seconds on a trustworthy fit (its gate
+  // is separate from, and harder than, prefill_tps's) and false everywhere it
+  // denies — below the measured tier, unfitted, negative, or too thin. The
+  // policy owns the fallback (0.0 ⇒ pre-#41 arithmetic), exactly as it owns
+  // every other oracle fallback; the adapter adds no gate of its own.
+  bool prefill_floor(std::string_view name, double& out_s) const override {
+    return m_->prefill_floor(std::string(name), out_s);
+  }
   // M7 (decision #39): the measured tier's posterior read. The clock read
   // lives HERE (app layer owns util::now(); core stays clock-free) — a fresh
   // read at query time is exactly what the age projection wants.
