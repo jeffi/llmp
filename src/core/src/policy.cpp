@@ -135,7 +135,15 @@ double LoadPolicy::score(const Backend& b, const RouteRequest& req) const {
     const size_t len = req.digest->canonical.size();
     const double uncached_tok =
         static_cast<double>(len > hb ? len - hb : 0) / 4.0;  // §3 bytes÷4
-    t_pre = uncached_tok / pt;
+    // #41 (decision #41): the box's per-turn floor rides on t_pre — the hook
+    // is 0.0 below the measured tier, so `x + 0.0 == x` keeps this tier's
+    // doubles EXACT (IEEE round-to-nearest). Charged even at uncached_tok == 0:
+    // a FULL HIT still spends the box's floor (cache lookup, batch admission,
+    // first token), and pre-#41 charged it 0 — the error that made staying
+    // warm look free and moving look dearer than it is. The visible
+    // consequence, pinned by tests/core/test_measured_policy: a warm box keeps
+    // its conversation unless a rival beats it by more than one floor.
+    t_pre = uncached_tok / pt + prefill_floor_s(b, req);
   }
   // Bound-FIFO wait: each queued ticket ahead occupies a slot for roughly a
   // mean turn; slots drain them concurrently (v1 approximation, plan §15).
@@ -208,6 +216,36 @@ double MeasuredPolicy::tps_for(const Backend& b, int k_after) const {
       r.tps > 0.0)
     return r.tps;
   return b.cfg.speed / static_cast<double>(k_after);
+}
+
+// #41: the floor joins t_pre ONLY when the oracle vouches for it. Negative
+// answers cannot reach this — the estimator clamps a negative fit to 0 with
+// fitted=false and never answers true (§4.1) — the `>= 0.0` test is the fence:
+// a non-finite or negative floor means 0.0, i.e. pre-#41 arithmetic, never a
+// subsidy for moving. "Prefill rate cold ⇒ no floor either" needs no code
+// here: LoadPolicy calls this hook only inside its prefill_hot block.
+double MeasuredPolicy::prefill_floor_s(const Backend& b,
+                                       const RouteRequest&) const {
+  double fl = 0.0;
+  if (oracle() != nullptr && oracle()->prefill_floor(b.cfg.name, fl) &&
+      fl >= 0.0)
+    return fl;
+  return 0.0;
+}
+
+// #41: the measured tier prices the stay-warm/move trade away from the §7.1
+// penalty only when BOTH halves of the trade are measured — CachePolicy's
+// conditions AND a known floor. Unknown floor ⇒ the penalty stays VERBATIM
+// at this tier even when rate and prefill are hot: a half-known term is worse
+// than an unknown one (workplan-41 §4.4). No null-oracle guard needed: the
+// base returns true only after checking oracle() != nullptr, and `&&`
+// short-circuits otherwise. CachePolicy instances never reach this override —
+// the cache tier's covers answer is frozen.
+bool MeasuredPolicy::arithmetic_covers(const Backend& b,
+                                       const RouteRequest& req) const {
+  double fl = 0.0;
+  return CachePolicy::arithmetic_covers(b, req) &&
+         oracle()->prefill_floor(b.cfg.name, fl);
 }
 
 // Cache arithmetic untouched below the multiplier; the multiplier applies
