@@ -257,13 +257,15 @@ class MeasuredPolicy : public CachePolicy {
   double tps_for(const Backend&, int k_after) const override;
   // #41: the oracle's per-turn floor, when it is trustworthy (see
   // LoadPolicy::prefill_floor_s and PlacementOracle::prefill_floor for the
-  // contracts). Unknown, absent or negative ⇒ 0.0 = this tier's pre-#41
-  // arithmetic — the same "gate closed ⇒ answer nothing" doctrine as the rate.
+  // contracts). Unknown, absent, NEGATIVE or non-finite ⇒ 0.0 = this tier's
+  // pre-#41 arithmetic — the same "gate closed ⇒ answer nothing" doctrine as
+  // the rate; the fence lives here, not in the promise of every oracle.
   double prefill_floor_s(const Backend&, const RouteRequest&) const override;
   // #41: at the measured tier the penalty is priced away ONLY when the floor
   // is known as well as the rate (workplan-41 §4.4) — a half-known term is
-  // worse than an unknown one. CachePolicy's instances are untouched: the
-  // freeze lives in this override, not in the base.
+  // worse than an unknown one, and "known" means the SAME usable number the
+  // t_pre hook pays (one predicate, both doors). CachePolicy's instances are
+  // untouched: the freeze lives in this override, not in the base.
   bool arithmetic_covers(const Backend&, const RouteRequest&) const override;
 
   // Dwell/cooldown witness per session, mutated ONLY under L3 (the Router
