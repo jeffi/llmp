@@ -65,6 +65,24 @@ stays None), then extend `prefill_fit_attacks.py`'s strict-JSON assertion to cov
 finite-huge path. The `-inf` in the human table may well be right; changing what the value
 means is the semantics call this note exists to defer on purpose.
 
+### The spill-door retention of the floor gate has no e2e expression on a two-box fleet · `open`
+
+**Exists today.** The measured tier's tightening — `MeasuredPolicy::arithmetic_covers` = `CachePolicy`'s answer **and** a usable floor (`floor_known`, `src/core/src/policy.cpp`) — gates two relationship doors: the spill door (`bound_overflow`, `src/core/src/router.cpp:514-535`) and the migration seam's internal scores. The unit tier pins the tightening on both doors, including `measured_floor_gate_reaches_the_spill_door_too` (`tests/core/test_measured_policy.cpp`).
+**Gap.** No two-box boot can express it end-to-end: a spill candidate priced with the waiver must hold fitted-rate AND known floor while its flag-off twin lacks **only** the floor — but two boxes fed the same traffic learn the *same* floor state (both intercept ≈ 0 ± ulps ⇒ both fitted, or both denied), so the legs never separate. The flip suite's contrast (`tests/integration/test_prefill_floor_flip.cpp`) proves the *charge* differential, not the covers waiver.
+**First step.** A three-box topology (or a stamped-`price` ratio across boots, ×4 exactly): one spill case whose candidate is warm-held by a third session so the retained factor is observable. Until then §7.1's retention-with-unknown-floor is pinned at unit tier only. *(Carried out of the shipped #41 entry at its v0.6.0 prune, found-not-fixed by the adapter lane 2026-12-17.)*
+
+### mockllama same-length fresh prompts are not zero-variance — the LCP includes the role wrapper · `open`
+
+**Exists today.** `prompt_text()` concatenates `role + '\n' + content` (`tools/mockllama/main.cpp`), and the slot LCP of a fresh unique-first-char prompt covers exactly that header: a 512-char content reports `prompt_n` 518 on a box's FIRST turn and 513 on every later same-length turn (measured 2026-12-17).
+**Gap.** Any fixture that assumes same-length fresh prompts are a zero-variance population silently gets a ±5-token spread — enough to *engage* a prefill fit. The flip suite's flag-off leg was born flaky exactly this way before it switched to re-asked prompts (`prompt_n = 0`, unfeeding the fit on evidence count). Not a bug: real boxes charge template tokens too.
+**First step.** A header-doc sentence in the mock stating the +6/+5 (the fix's whole cost); future zero-variance fixtures re-ask or account for it. *(Carried out of the shipped #41 entry at its v0.6.0 prune.)*
+
+### tune-check's TURN-LEVEL table is unreachable on any mockllama fleet · `open`
+
+**Exists today.** TURN-LEVEL needs a recoverable belief — a priced turn with decode-side remainder `rem > 0` (`scripts/tune-check.py`, the `rem<=0` reject); since decision #41 its note names the two honest sources (`/stats perf.prefill` for what the tier charged, `scripts/prefill-fit.py` on the same JSONL for what the box spent).
+**Gap.** The mock's v1 endpoints generate a fixed `--tokens` regardless of the request (only the legacy `/completion` honors the override, `tools/mockllama/main.cpp:1202-1204` as measured 2026-12-17), while a `--prefill-floor`-charged prefill dominates the priced turn — so on any mock fleet every turn is ≳99% prefill, `rem<=0` everywhere, and the tool exits 1 cleanly ("no usable placement↔completion pair"). That is the tool being honest, not broken — but a rehearsal or CI job that asserts TURN-LEVEL *prints* will misfire, and the live fleet is the only place the note's new wording actually renders.
+**First step.** Decide: state it in the tool's help (cheap), or give the mock's v1 endpoints a token override (a testkit change worth having only when a test needs real TURN-LEVEL geometry). *(Found rehearsing v0.6.0 acceptance 2026-12-17; the rehearsal verified the wording statically instead.)*
+
 ### Pool same-spec machines into one model class · `partial`
 
 **Ask.** All `taddi-mason-*` machines are the same spec; treat them as one class so the
