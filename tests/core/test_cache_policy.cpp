@@ -11,6 +11,10 @@
 //   bit-identical to StaticWeightPolicy).
 // Gating is PER CANDIDATE: a measured box may escape while its unmeasured
 // neighbour keeps the penalty in the same selection pass.
+// #41 FREEZE: the measured tier tightens arithmetic_covers (the trade needs
+// a known floor too) by OVERRIDE, not here — CachePolicy's own answer is
+// frozen: it never reads prefill_floor, at this tier a hot prefill_tps and
+// a hot bin still price the trade exactly as decision #37 shipped them.
 #include "core_test.hpp"
 
 #include <llmp/core/policy.hpp>
@@ -54,6 +58,8 @@ Backend warm_held(unsigned id, std::string name, double speed) {
 struct FakeOracle final : PlacementOracle {
   std::map<std::string, std::map<int, double>> tps;
   std::map<std::string, double> prefill;
+  std::map<std::string, double> floor;  // #41: settable, but cache tier must
+                                        // NEVER consult it (freeze fence)
   double gen = 0.0;
   bool tps_at(std::string_view n, int k, double& out) const override {
     auto it = tps.find(std::string(n));
@@ -68,6 +74,12 @@ struct FakeOracle final : PlacementOracle {
     if (it == prefill.end()) return false;
     out = it->second;
     return out > 0.0;
+  }
+  bool prefill_floor(std::string_view n, double& out) const override {
+    auto it = floor.find(std::string(n));
+    if (it == floor.end()) return false;
+    out = it->second;
+    return true;
   }
   bool gen_tokens(double& out) const override {
     if (gen <= 0.0) return false;
@@ -213,6 +225,36 @@ TEST(gating_is_per_candidate_in_one_pass) {
   // The §7.1 result stands for b even against load's ranking: b's value is
   // 40×0.25 = 10 in BOTH tiers (b is genuinely unpriced, not forgiven).
   CHECK_EQ(cache.score(b, spill), 10.0);
+}
+
+// FREEZE FENCE — decision #41. The tightening "the §7.1 penalty is priced
+// away only when the floor is known too" is a MeasuredPolicy override;
+// CachePolicy's OWN answer (everything this file ever pinned) must not move
+// when the oracle gains prefill_floor — either way. If the tightening ever
+// moves into CachePolicy, or a floor charge ever enters this tier's t_pre,
+// these doubles fail.
+TEST(freeze_cache_tier_covers_answer_is_unchanged) {
+  Fixture f;
+  const PromptDigest dig = digest_of_len(4000, 4);
+  const RouteRequest hit = req_of(&dig, AffinityInfo{1U, 3, 3072});
+
+  FakeOracle src = priced_a();  // fully priced, floor UNKNOWN: pre-#41 surface
+  LoadPolicy load{f.idx, f.opts, &src};
+  CachePolicy cache{f.idx, f.opts, &src};
+  const Backend a = warm_held(1, "a", 100.0);
+  const double escaped = cache.score(a, hit);
+  CHECK(escaped > 0.0);
+  CHECK_EQ(escaped, load.score(a, hit) * 4.0);  // escape alive: penalty lifted
+  // An ANSWERED floor changes nothing here: same doubles (the cache tier
+  // never asks, so neither covers nor t_pre can move).
+  src.floor["a"] = 0.0625;
+  CHECK_EQ(cache.score(a, hit), escaped);
+  CHECK_EQ(load.score(a, hit) * 4.0, escaped);
+  // And the unpriced neighbour still carries its §7.1 value in both tiers,
+  // floor answered or not (per-candidate gating, bit-identical to #37):
+  const Backend b = warm_held(2, "b", 40.0);
+  CHECK_EQ(cache.score(b, hit), load.score(b, hit));
+  CHECK_EQ(cache.score(b, hit), 10.0);  // 40 × 0.25, the §7.1 value
 }
 
 TEST_MAIN()
