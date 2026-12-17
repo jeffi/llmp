@@ -31,6 +31,19 @@
 //   stdout line  "mockllama listening on 127.0.0.1:<port>"
 //   stdout line  "mockllama control on 127.0.0.1:<port>"   (with --control-port)
 // All logs go to stderr so stdout is a clean machine-readable handshake.
+//
+// Two flags share the word "prefill" and mean unrelated things (usage() and
+// the Cfg block carry the full text):
+//   --prefill-ms MS     SLOT-SHAPE simulation — synthetic busy-slot
+//                       occupancy: how long --slots-shape strata holds
+//                       is_processing true on a slot. Touches no timing.
+//   --prefill-floor MS  TIMINGS REPORTING ONLY (decision #41) — the per-turn
+//                       floor a real box spends inside the prompt_ms it
+//                       reports: added to prompt_ms on turns with
+//                       prompt_n > 0, leaving pacing, wall clock and
+//                       prompt_n/cache_n exactly as --speed made them.
+//                       --prefill-floor-after N=MS switches that floor at
+//                       generation N+1, as --speed-after switches rate.
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -98,6 +111,23 @@ struct Cfg {
   // that got faster/slower mid-life so the M6c drift witness can be pinned.
   int64_t speed_after = 0;        // 0 = disabled
   double speed_after_val = 0.0;
+  // --prefill-floor MS: the per-turn FLOOR a real box spends INSIDE the
+  // number it reports as prompt_ms — cache lookup, batch admission, first
+  // token — measured near 330 ms on a live box (decision #41, workplan-41
+  // §1/§5). Reported on turns with prompt_n > 0; a turn that re-evaluated
+  // nothing still reports 0, because that asymmetry IS the defect a fit has
+  // to see. TIMINGS REPORTING ONLY, exactly like --speed-after: pacing,
+  // wall-clock behavior and prompt_n/cache_n stay what --speed and the slot
+  // LCP already produce. NOT --prefill-ms (below), which is slot-shape
+  // simulation — synthetic busy-slot OCCUPANCY for --slots-shape strata —
+  // and not a queue measure. Default 0 ⇒ prompt_ms is exactly
+  // uncached_chars·1000/speed, i.e. every pre-#41 golden stands.
+  int64_t prefill_floor_ms = 0;
+  // --prefill-floor-after N=MS: generations 1..N report --prefill-floor,
+  // N+1.. report MS (TIMINGS REPORTING ONLY, same precedent as --speed-after
+  // and the same witness — a box whose floor appears or disappears mid-life).
+  int64_t prefill_floor_after = 0;       // 0 = disabled
+  int64_t prefill_floor_after_ms = 0;
   // --load-curve (M6d, decision #31; M7 generalized, decision #39): the
   // REPORTED per-stream tps falls with the number of streams sharing the box.
   // "flat" (default) = speed regardless of k (jaguar-class). "reciprocal" =
@@ -533,6 +563,10 @@ json::Value usage_object(int64_t prompt_chars, int64_t tokens) {
 // Also carries the REAL llama.cpp `timings` key names additively
 // (modules/perf.md §5, decision #33): prompt_n/prompt_ms/cache_n/predicted_n/
 // predicted_per_second — mock doctrine: 1 char = 1 token, speed is nominal.
+// --prefill-floor adds the box's per-turn floor to that prompt term, which is
+// what a real box's prompt_ms already contains (decision #41): the reported
+// number is `uncached/speed + floor`, so the ratio prompt_n ÷ prompt_ms goes
+// back to being a MIX of a floor and a rate rather than a rate.
 json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
                           int64_t tokens) {
   // --speed-after: one call == one reported generation (both completion
@@ -543,7 +577,22 @@ json::Value timing_object(int64_t uncached_chars, int64_t prompt_chars,
       reported.fetch_add(1, std::memory_order_relaxed) >=
           static_cast<uint64_t>(g_cfg.speed_after))
     es = g_cfg.speed_after_val;
-  const double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / es;
+  // --prefill-floor-after: the SAME switch-point counting, with its own
+  // counter — a box may be drifting in rate and in floor at once, and the
+  // two witnesses must not consume each other's generations. Off ⇒ no
+  // counter traffic at all, so the default path is byte-identical.
+  static std::atomic<uint64_t> floored{0};
+  double floor_ms = static_cast<double>(g_cfg.prefill_floor_ms);
+  if (g_cfg.prefill_floor_after > 0 &&
+      floored.fetch_add(1, std::memory_order_relaxed) >=
+          static_cast<uint64_t>(g_cfg.prefill_floor_after))
+    floor_ms = static_cast<double>(g_cfg.prefill_floor_after_ms);
+  double prompt_ms = static_cast<double>(uncached_chars) * 1000.0 / es;
+  // The floor is per TURN that prefills something. A full cache hit reports
+  // prompt_n = 0 and prompt_ms = 0 with the flag armed — the mock must not
+  // invent a prefill for a turn that did none (workplan-41 §1 names that
+  // asymmetry as half of the bias, and perf.md §3's fit reads it).
+  if (uncached_chars > 0 && floor_ms > 0.0) prompt_ms += floor_ms;
   // --load-curve (M6d decision #31; M7 pow-form generalization, decision
   // #39): the reported DECODE rate falls with the number of streams sharing
   // the box (self included — the slot gate has not released yet at timing
@@ -1347,6 +1396,23 @@ void usage() {
       "                  n_prompt_tokens; strata: same fields, is_processing only\n"
       "                  true for --prefill-ms per request = prompt-processing)\n"
       "                 [--prefill-ms MS]  prefill window for --slots-shape strata\n"
+      "                  (SLOT-SHAPE simulation: synthetic busy-slot\n"
+      "                  OCCUPANCY — how long is_processing stays true. Says\n"
+      "                  nothing about any reported timing)\n"
+      "                 [--prefill-floor MS]  a per-turn TIMING FLOOR the box\n"
+      "                  reports INSIDE prompt_ms: prompt_ms =\n"
+      "                  uncached·1000/speed + MS on turns with prompt_n > 0\n"
+      "                  (the #41 defect — cache lookup + batch admission +\n"
+      "                  first token, ~330 ms measured on a live box). A turn\n"
+      "                  that reused its whole prompt still reports 0. Like\n"
+      "                  --speed-after, TIMINGS REPORTING ONLY: stream pacing,\n"
+      "                  wall-clock behavior and prompt_n/cache_n untouched.\n"
+      "                  Default 0 = today's exact uncached·1000/speed.\n"
+      "                  A DIFFERENT thing from --prefill-ms above\n"
+      "                 [--prefill-floor-after N=MS]  generations 1..N report\n"
+      "                  --prefill-floor, N+1.. report MS (the --speed-after\n"
+      "                  precedent on the floor axis: a box whose floor changes\n"
+      "                  mid-life; MS may be 0)\n"
       "                 [--no-props-endpoint]  /props answers 404 (stock llama.cpp)\n"
       "                 [--props-shape modern|strata]  identity document shape\n"
       "                  (strata: model_alias, total_slots, nested n_ctx, vision,\n"
@@ -1445,6 +1511,37 @@ bool parse_args(int argc, char** argv) {
       g_cfg.speed_after_val = std::strtod(vstr.c_str(), &end2);
       if (errno != 0 || !end2 || *end2 != '\0' || !(g_cfg.speed_after_val > 0.0)) {
         std::fprintf(stderr, "mockllama: bad --speed-after VAL\n");
+        return false;
+      }
+    } else if (key == "--prefill-floor") {
+      // A per-turn floor INSIDE reported prompt_ms (decision #41, timings
+      // only). 0 is the default and means today: uncached/speed exactly.
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      if (!parse_i64(val, g_cfg.prefill_floor_ms) || g_cfg.prefill_floor_ms < 0) {
+        std::fprintf(stderr,
+                     "mockllama: --prefill-floor needs a non-negative integer\n");
+        return false;
+      }
+    } else if (key == "--prefill-floor-after") {
+      // N=MS — report --prefill-floor for generations 1..N, MS for N+1..
+      // (the --speed-after precedent, on the floor axis; MS may be 0 to
+      // model a floor that goes away).
+      if (!take_value(argc, argv, i, arg, val)) return false;
+      const size_t eqp = val.find('=');
+      if (eqp == std::string::npos) {
+        std::fprintf(stderr, "mockllama: --prefill-floor-after wants N=MS\n");
+        return false;
+      }
+      if (!parse_i64(val.substr(0, eqp), g_cfg.prefill_floor_after) ||
+          g_cfg.prefill_floor_after <= 0) {
+        std::fprintf(stderr, "mockllama: bad --prefill-floor-after N\n");
+        return false;
+      }
+      if (!parse_i64(val.substr(eqp + 1), g_cfg.prefill_floor_after_ms) ||
+          g_cfg.prefill_floor_after_ms < 0) {
+        std::fprintf(stderr,
+                     "mockllama: bad --prefill-floor-after MS (want a "
+                     "non-negative integer)\n");
         return false;
       }
     } else if (key == "--load-curve") {
