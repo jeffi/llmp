@@ -860,6 +860,37 @@ additive per-backend `measured` object (`level_tps`, `sigma_log`, `n_eff`,
 `curve{alpha1,alpha2,fitted}`) — `ver` stays 1 and both directions
 ignore the key when absent.
 
+**The prefill fit (#41).** Also measured-tier only: a per-backend two-parameter
+fit of the line the box's own timings describe,
+`prompt_ms = floor + prompt_n ÷ rate` — five exponentially-discounted sufficient
+statistics (`n, Σx, Σy, Σx², Σxy`; `x = prompt_n`, `y = prompt_ms`) fed ONLY from
+the ratio Ewma's own guard (`prompt_n > 0`, `prompt_ms/1000 > 0`) and discounted
+by the slow half-life's own `0.5^(dt/half_life)` — recency dominates without the
+history buffer the module's pure-logic contract forbids, and a sample whose sums
+would land non-finite is rejected without counting it (`Ewma::update`'s boundary
+doctrine; a NaN sum is permanent under decay). `prefill_tps` answers the derived
+rate `1000/slope` at this tier with NO ratio fallback — an unfitted fit says
+false and the caller owns the fallback, because the fallback's number is the
+defect itself (the mix-converged ratio, perf.md §3). `prefill_floor(name, out_s)`
+answers the derived intercept in seconds. Reads DENY rather than clamp: the fit
+needs slope > 0, intercept ≥ 0 and a real x-spread (`den = n·Σx² − (Σx)²` must
+clear a relative epsilon of its own scale, because constant `prompt_n` survives
+cancellation only as rounding dust) — a negative floor is denied, never clamped
+into a score, since a negative floor would SUBSIDISE moving. The gates are a
+ladder derived once in the constructor — fitted at `2·--tune-min-samples`, the
+floor read at `2·` that (a level the score CHARGES needs more evidence than a
+rate it divides by); an explicit `Config` value outranks. Below the measured
+tier everything is the frozen ratio path: `bp.prefill` is still fed there,
+`prefill_tps` stays the ratio EWMA verbatim, `prefill_floor` answers false, and
+no fit key renders. Persistence rides the existing `prefill` key additively
+(`ver` stays 1): the snapshot renders `floor_ms`/`n`/`fitted` and the five sums
+when measured, `load_json` discounts every sum by the same age factor the rows
+take — so the derived rate and floor are age-invariant while confidence decays
+(the floor goes cold before the rate, its gate being 2× the fit's) — and
+`fitted` is never seeded, only re-derived: a saved document cannot fabricate a
+fit. No CLI flag was added (§9); the decision, its measurement and its honest
+limits live in perf.md §3.
+
 **The tuning audit (M7.1, decision #40).** The measured tier keeps a ledger of
 its own performance, in the same snapshot under the same leaf lock, and it exists
 only at `--tune=measured` (`cfg_.measured` gates every key below, exactly like
@@ -1134,7 +1165,9 @@ never guessed), with observation weight proportional to the token mass in the
 delta. Placement reads: a HOT bin is still used VERBATIM (every pinned
 placement of the lower tiers survives at `measured`); a cold bin swaps the
 `speed/k` prior for the posterior mean carried through the curve ratio, and
-`warm_factor` keeps the cache tier's priced arithmetic untouched. Four commitments
+`warm_factor` keeps the cache tier's priced arithmetic — #41 later added a floor
+condition to WHERE that arithmetic counts as priced, not to what it is (floor
+paragraph below). Four commitments
 shape the tier:
 
 - **Sole-access premise.** llmp is its backends' only client, so every concurrency
@@ -1166,6 +1199,33 @@ shape the tier:
   tier starts from. Backends carrying the same explicit `class=` pool the shape
   AND the level prior (a class sibling's trusted mean centers a newcomer); a
   matching /props fingerprint (§5.3 `props`) pools the shape only.
+
+**The prefill floor (decision #41).** The tier's prefill term prices two measured
+parameters, not one: `prefill_tps` answers the fitted rate of the §5.6 prefill fit
+(no ratio fallback at this tier — the caller owns the fallback when the fit is
+not there), and the SAME prefill-hot block adds the fitted per-turn floor to the
+turn's price: `t_pre = uncached_tok ÷ prefill_tps + prefill_floor` — a hook on
+`LoadPolicy::score` defaulting to 0.0, which is what keeps the load|cache freeze
+IEEE-exact (`x + 0.0 == x`). A FULL HIT therefore costs the box's floor instead
+of ≈ 0: cache lookup, batch admission and the first token run even when not one
+token is re-prefilled. And the §7.1 warm penalty is priced away by decision #37's
+escape only when the floor is known too — at this tier `arithmetic_covers` is the
+cache tier's conditions AND a trustworthy `prefill_floor` answer, on the doctrine
+that a half-known term is worse than an unknown one; while the floor is unknown
+the penalty stays VERBATIM and the escape does not fire (the spill door of covers
+rides the same gate; the cache tier's own answer is untouched — the tightening is
+an override, not an edit). What defends a warm conversation then depends on which
+side knows its floor, and both phases are pinned in floor units
+(`test_measured_policy`'s `warm_rival_must_beat_the_incumbent_by_more_than_a_floor`):
+when BOTH candidates' floors are known and equal, the floor CANCELS in the `T`
+comparison — the incumbent is defended by exactly the move's re-prefill cost, and
+a rival that clears that cost by LESS than one floor still wins, because honest
+pricing is honesty, not protection. The defense of one floor is the ASYMMETRY:
+while the incumbent's floor is unknown, the charge drops out of its own price
+only, and the rival must beat the move cost by MORE than one floor to win — and
+must NOT win by less (the test walks both directions, and the phase boundary is
+exactly one floor wide: the same rival rate that wins with the incumbent honestly
+priced loses while its floor is silently uncharged).
 
 **Probing.** Silence alone re-probes only as fast as optimism can drag traffic to a
 stale box, which for a genuinely fast box under a lying hint can be arbitrarily
@@ -1603,6 +1663,16 @@ Dashboard (browser status page + JSON/SSE stats):
   -h, --help                      show this help
   -V, --version                   show version
 ```
+
+Decision #41 added NO flag: the prefill fit's two extra gates (§5.6) derive from
+`--tune-min-samples` (×2 to fit, ×4 to charge the floor; an explicit `Config`
+value outranks the ladder), and the fit is wired only at `--tune=measured` — an
+operator moving the sample gate moves the fit's gates with it. The
+`--prefill-min-tokens` gate and the operator-set floor constant the pre-work plan
+listed as options B and C were both REJECTED on the measurement (perf.md §3: a
+gate learns from the floor-contaminated population it exists to escape, and no
+single constant is right for boxes whose floors differ by 3×), so nothing in this
+block changed and nothing new appears in `--help`.
 
 Exit codes: 0 clean shutdown; 2 usage/config error; 3 listen failure.
 Runtime aborts/crashes terminate by signal (OS-default codes; no custom crash
