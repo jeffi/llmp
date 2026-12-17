@@ -127,6 +127,42 @@ post-restart jaguar warm fit opened at 356 ms / 1,961 tok/s over its first 22 sa
 684 ms / 4,222 once long warm turns gave it leverage. Accepted limitation of a two-parameter
 estimate, recorded so the next session does not re-derive it from a residual plot.
 
+**Shipped on the v0.6 branch 2026-12-17 — the wire is closed and the flip is pinned.** The
+estimator (`PerfModel::prefill_floor`, gated 2×/4× off `min_samples`), the core seam
+(`t_pre = uncached/pt + prefill_floor_s`, `MeasuredPolicy::arithmetic_covers` demanding both
+halves), the mock flags, and now the app adapter (`PerfPlacementOracle` forwards the read,
+`src/app/main.cpp:264-266` — one line, no gate of its own) are merged end to end; `--tune-min-samples`
+drives the ladder because `main.cpp:752` feeds `pcfg.min_samples` and the ctor derives 2×/4×
+(`perf.cpp:86-92`). `tests/integration/test_prefill_floor_flip.cpp` proves the behavior
+change: equal-spec boxes `aaa`(--prefill-floor 330)/`zzz`, gates crossed at `--tune-min-samples 3`,
+four fresh-session probes ALL leaving the floored box against an LRU+name tie direction that
+favors it — and the flag-off leg resolving the identical probe sequence to `[aaa,zzz,aaa,zzz]`
+with start-record `ratio == 1.0` exactly. Full `-L integration` ran 22/22: **no pre-existing
+golden shifted**, and the mechanism is now known, not hoped — measured-tier suites keep the
+floor unknown (second-scale fleets do not cross the default 4×20=80 gate), and warm-session
+traffic is admitted by KEEP, which is priced but never scored (§7.2 affinity outranks
+scoring), so the covers tightening cannot reach it. Two things this lane found and did NOT fix:
+
+* **The covers-with-floor tightening has no spill-door e2e expression on two boxes.** The
+  scored paths where `arithmetic_covers` reads the floor are the spill door
+  (`bound_overflow`, `src/core/src/router.cpp:514-535`) and the migration seam's internal
+  scores; a spill candidate priced with the waiver must hold fitted-rate AND known floor while
+  its flag-off twin lacks ONLY the floor — but both boxes learn the same intercept ≈ 0
+  (fitted, known) or ≈ −ulp (denied) state from identical traffic, so no 2-box boot separates
+  the legs. A 3-box topology (or a stamped-`price` ratio across boots, ×4 exactly) is the
+  shape that can. Until then §7.1-retention-with-unknown-floor is pinned only at unit tier
+  (`tests/core/test_measured_policy.cpp`), first step: one spill-door case whose candidate is
+  warm-held by a third session so the factor is observable.
+* **The mock's LCP includes the chat role wrapper, so same-length fresh prompts are NOT
+  zero-variance.** `prompt_text()` concatenates `role + '\n' + content`
+  (`tools/mockllama/main.cpp:370-385`), and the slot LCP of a fresh-first-char prompt covers
+  exactly that header: a 512-char content reports `prompt_n` 518 on a box's FIRST turn and
+  513 on every later same-length turn (measured). A fit engages on that ±5-token spread — the
+  flag-off leg of the flip suite was born flaky for exactly this reason before it switched to
+  re-asked prompts (`prompt_n = 0`, unfeeding the fit on evidence count). Not a bug (real
+  boxes charge template tokens too), but any future zero-variance fixture must re-ask or
+  account for the +6/+5, and a docs sentence in the mock's header is the fix's whole cost.
+
 ### Pool same-spec machines into one model class · `partial`
 
 **Ask.** All `taddi-mason-*` machines are the same spec; treat them as one class so the
