@@ -1,5 +1,14 @@
 # llmp workplan — decision #41: price the prefill term honestly (the `prompt_ms` floor)
 
+> **SHIPPED — `v0.6.0` (2026-12-17).** The line landed as planned and the gate held: step 0 ran first
+> and said *floor real*; option A shipped gated to `--tune=measured`; the lower tiers never moved a
+> double. Two prose truths the plan did not carry got earned on the way and live in the spec, not
+> here: the one-floor defense is an ASYMMETRY (a KNOWN floor cancels in the rival-vs-incumbent
+> comparison), and a zero-floor box's fitted intercept is 0 ± ulps — the flip suite's contrast leg
+> now decides that sign by construction, after the gate landed its coin tails twice. The binding
+> record is `docs/spec/llmp/llmp-spec.md` §7.1/§5.6 and `docs/spec/llmp/modules/perf.md` §3, where
+> the "Not fixed" paragraph used to be; what remains open survives in `TODO.md` as its own entry.
+
 **Repo** `/Users/jeffi/agents/llmp`. As of the `v0.5.9` tag (2026-12-16), everything on this line
 after `v0.5.8` is documentation — **no C++ changed**, and `docs/spec/` is untouched, so the binding
 contract is exactly what v0.5.8 shipped.
