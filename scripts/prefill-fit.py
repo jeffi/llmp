@@ -89,7 +89,13 @@ def load(path):
                 continue
             try:
                 rec = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                # ValueError: the usual torn/noise line. RecursionError: the
+                # C scanner dives a Python frame per nesting level, so one
+                # adversarial line of "[[[… hits the recursion limit and —
+                # uncaught — took the whole analysis down with it (QA lane:
+                # 60 000 brackets, exit 1 with a traceback; a loader that
+                # dies on noise is useless exactly when it is wanted).
                 torn += 1
                 continue
             if not isinstance(rec, dict):
@@ -125,8 +131,15 @@ def ols_fit(points):
     ys = [p[1] for p in points]
     xbar = sum(xs) / out["n"]
     ybar = sum(ys) / out["n"]
-    sxx = sum((x - xbar) ** 2 for x in xs)
-    syy = sum((y - ybar) ** 2 for y in ys)
+    # SQUARING BY MULTIPLICATION, on purpose: float ** 2 RAISES OverflowError
+    # where float * returns inf, and an adversarial (or merely corrupt) log
+    # with prompt_n in the 1e154 range took the whole analysis down with a
+    # traceback (QA lane: prompt_n {1e154, 3e154, 5e154} → exit 1,
+    # "Result too large"). The inf then lands in the honest isfinite(sxx)
+    # answer below — an absurd population gets an honest non-answer, never
+    # a crash. Keep this property if you refactor.
+    sxx = sum((x - xbar) * (x - xbar) for x in xs)
+    syy = sum((y - ybar) * (y - ybar) for y in ys)
     sxy = sum((x - xbar) * (y - ybar) for x, y in zip(xs, ys))
     if sxx <= 0.0 or not math.isfinite(sxx):
         # Every prompt_n identical: no slope exists. The mean y is still the box's
@@ -139,7 +152,7 @@ def ols_fit(points):
         return out
     slope = sxy / sxx
     f = ybar - slope * xbar
-    ssres = sum((y - (f + slope * x)) ** 2 for x, y in zip(xs, ys))
+    ssres = sum((y - (f + slope * x)) * (y - (f + slope * x)) for x, y in zip(xs, ys))
     # R²: 1 − SSres/SStot. A flat y-cloud has no variance to explain, so the
     # correlation is undefined, not 1.0 — say so with None rather than flattering
     # the fit with a perfect score for predicting a constant nobody argued about.
