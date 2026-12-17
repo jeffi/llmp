@@ -1050,8 +1050,12 @@ def main():
     honest = [p for p in pairs if p.dur_ms > 0]
     print("\nTURN-LEVEL — the cross-check that needs no inversion: the score (reservation")
     print("factor divided out, same as DECODE-LEVEL) against tokens÷dur_ms, both the whole")
-    print("turn. If DECODE-LEVEL and this disagree, the inversion's remaining invisible")
-    print("term — queue wait — or the box's own prefill report is the thing to doubt.")
+    print("turn. If DECODE-LEVEL and this disagree, what remains invisible to the inversion")
+    print("is queue wait and the prefill charge — and since decision #41 the measured tier")
+    print("holds a FITTED floor and rate there, not a constant to doubt: /stats perf.prefill")
+    print("(floor_ms/n/fitted) is what the tier charged, and scripts/prefill-fit.py run on")
+    print("this same JSONL is what the box spent. Neither is stamped per turn, so no table")
+    print("here quotes either — and a constant the tier did not hold is not evidence.")
     if len(honest) >= 2:
         rows = []
         for be in sorted({p.backend for p in honest}):
