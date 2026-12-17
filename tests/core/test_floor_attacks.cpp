@@ -274,4 +274,193 @@ TEST(a_known_floor_behind_a_cold_rate_stays_entirely_unspent) {
   CHECK_EQ(pol.score(a, hit), load.score(a, hit));
 }
 
+// ---------------------------------------------------------------------------
+// Absurd-but-finite floors: 1e18 s per turn is not a number a box could
+// earn, but it is a number the oracle may answer (estimator gate failure,
+// future adapter bug) and the tier must merely stay ARITHMETIC — score in
+// (0, tps], no inf, no NaN, and the migration veto behaving as the same
+// scores it always was: a box whose floor says "every turn is a geological
+// era" loses, and loses THROUGH the margin/dwell discipline, not around it.
+TEST(absurd_finite_floors_stay_bounded_through_score_and_the_veto) {
+  Fixture f;
+  FakeOracle src;
+  src.tps["a"][1] = 100.0;
+  src.prefill["a"] = 1024.0;
+  src.floor["a"] = 1e18;
+  const MeasuredPolicy pol{f.idx, f.opts, &src, MigrationConfig{}};
+  const PromptDigest dig = digest_of_len(4096, 4);
+
+  Backend a = bare(1, "a", 100.0, 4);
+  a.warm_holder = std::string("OTHER");
+  a.warm_since = t_at(0);
+  const RouteRequest hit = req_of("S", t_at(0), &dig, AffinityInfo{1U, 4, 3072});
+  const RouteRequest full = req_of("S", t_at(0), &dig, AffinityInfo{1U, 4, 4096});
+
+  // Escape fires (the floor is KNOWN — absurd is not invalid) and T carries
+  // the era: the doubles below are score()'s own, mirrored. Score collapses
+  // toward 0 but stays strictly positive and finite: the MAX law and the
+  // candidate filter (s < 0 = not-a-candidate) keep their meanings.
+  CHECK_EQ(pol.score(a, hit), 128.0 / (128.0 / 100.0 + (256.0 / 1024.0 + 1e18) + 0.0));
+  CHECK_EQ(pol.score(a, full), 128.0 / (128.0 / 100.0 + (0.0 / 1024.0 + 1e18) + 0.0));
+  const double s = pol.score(a, full);
+  CHECK(s > 0.0 && std::isfinite(s));
+
+  // The veto, both directions. Incumbent floor 1e18, clean rival: the rival
+  // beats the bound box by an astronomical margin, so the ONLY protections
+  // left are the ones §7.1 names — dwell (45 s here, the Options default) —
+  // and they hold: no move before the dwell matures, then the move.
+  std::vector<Backend> bs{bare(1, "a", 100.0, 2), bare(2, "rival", 100.0, 2)};
+  std::vector<Backend*> ptrs{&bs[0], &bs[1]};
+  MeasuredPolicy mig{f.idx, f.opts, &src, MigrationConfig{}};
+  int moved_at = -1;
+  for (int t = 0; t <= 60; t += 2) {
+    RouteRequest r = req_of("S", t_at(t * 1000), &dig, AffinityInfo{1U, 4, 4096});
+    if (mig.migration_target(r, ptrs, 1U) != 1U) {  moved_at = t; break; }
+  }
+  CHECK(moved_at >= 45);  // never before the dwell…
+  CHECK(moved_at > 0);    // …and eventually a move (the veto is not a veto wall)
+
+  // Rival carries the era instead: it never clears the margin, and the
+  // dwell restarts under it every ask (w.better resets — the witness never
+  // even starts). The incumbent keeps the session for a full minute of
+  // asks, floor-blind.
+  src.floor.erase("a");
+  src.prefill["rival"] = 1024.0;
+  src.tps["rival"][1] = 100.0;
+  src.floor["rival"] = 1e18;
+  MeasuredPolicy mig2{f.idx, f.opts, &src, MigrationConfig{}};
+  for (int t = 0; t <= 600; t += 2) {
+    RouteRequest r = req_of("S2", t_at(t * 1000), &dig, AffinityInfo{1U, 4, 4096});
+    CHECK_EQ(mig2.migration_target(r, ptrs, 1U), 1U);  // always stay
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The covers gate walked over its RELATION doors × floor validity, with the
+// cache tier held alongside as the control: the cache tier's answers must be
+// BIT-IDENTICAL across the whole floor spectrum {absent, usable, 0, ±inf,
+// NaN, negative} — its body is floor-blind by freeze — while the measured
+// tier's escape opens exactly for (usable floor) ∧ (own hit ∨ spill).
+TEST(covers_doors_and_the_cache_freeze_across_the_floor_spectrum) {
+  Fixture f;
+  FakeOracle src;
+  src.tps["a"][1] = 100.0;
+  src.prefill["a"] = 1024.0;
+  const MeasuredPolicy pol{f.idx, f.opts, &src, MigrationConfig{}};
+  const CachePolicy cache{f.idx, f.opts, &src};
+  const PromptDigest dig = digest_of_len(4096, 4);
+
+  Backend a = bare(1, "a", 100.0, 4);
+  a.warm_holder = std::string("OTHER");
+  a.warm_since = t_at(0);
+
+  struct Rel {
+    const char* what;
+    AffinityInfo aff;
+    bool overflow;
+    bool want_escape;  // at the measured tier WITH a usable floor
+  };
+  const Rel rels[] = {
+      {"own hit", AffinityInfo{1U, 4, 3072}, false, true},
+      {"own backend, zero depth", AffinityInfo{1U, 0, 0}, false, false},
+      {"stranger + spill", AffinityInfo{7U, 4, 3072}, true, true},
+      {"stranger alone", AffinityInfo{7U, 4, 3072}, false, false},
+  };
+  const double floors[] = {kNaN, kInf, -kInf, -5.0};  // all UNUSABLE
+  for (const Rel& r : rels) {
+    RouteRequest rq = req_of("S", t_at(0), &dig, r.aff);
+    rq.bound_overflow = r.overflow;
+    // Usable floor: the gate answers the relation, and the escape is the
+    // penalty removed and nothing else (floor-charged T either way).
+    src.floor["a"] = 0.0625;
+    const double hb = r.aff.backend == 1U ? static_cast<double>(r.aff.hit_bytes) : 0.0;
+    const double t_pre = ((4096.0 - hb) / 4.0) / 1024.0 + 0.0625;
+    const double t = 128.0 / 100.0 + t_pre + 0.0;
+    if (r.want_escape) CHECK_EQ_MSG(pol.score(a, rq), 128.0 / t, r.what);
+    else CHECK_EQ_MSG(pol.score(a, rq), (128.0 / t) * 0.25, r.what);
+    // Unusable floor: the hook prices 0.0, so T drops the 0.0625 AND the
+    // relation buys nothing — measured falls to the penalty on EVERY
+    // relation (the relation alone is no longer enough at this tier).
+    const double t_bare = 128.0 / 100.0 + ((4096.0 - hb) / 4.0) / 1024.0 + 0.0;
+    for (double fl : floors) {
+      src.floor["a"] = fl;
+      CHECK_EQ_MSG(pol.score(a, rq), (128.0 / t_bare) * 0.25,
+                   std::string("measured, unusable floor, ") + r.what);
+    }
+    // …while the CACHE tier keeps its own pre-#41 answer untouched across
+    // the same spectrum — the freeze, re-pinned from the attacking side:
+    // escape on the relation, floor values invisible (its T charges no
+    // floor even when the oracle answers one).
+    const double t_cache =
+        128.0 / 100.0 + ((4096.0 - hb) / 4.0) / 1024.0 + 0.0;
+    const double want_cache =
+        r.want_escape ? 128.0 / t_cache : (128.0 / t_cache) * 0.25;
+    src.floor.erase("a");
+    CHECK_EQ_MSG(cache.score(a, rq), want_cache, r.what);
+    src.floor["a"] = 0.0625;
+    CHECK_EQ(cache.score(a, rq), want_cache);
+    for (double fl : floors) {
+      src.floor["a"] = fl;
+      CHECK_EQ_MSG(cache.score(a, rq), want_cache,
+                   std::string("cache tier must not see the floor: ") + r.what);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The strict-> boundary at nonzero floors, from the rival pair the
+// incumbent's defence is computed against: two rivals with IDENTICAL decode
+// and prefill terms differing ONLY in floor must score strictly ordered
+// (the floor is a price, monotone in T), and identical floors must score
+// BIT-IDENTICALLY (the kernel's tie law, not fp noise, decides — a floor
+// that perturbed an exact tie would smuggle a per-box constant into the
+// ordering; test_measured_policy's 0.0625 pair pins the incumbent side,
+// this pins the rival side and the equal-floor tie at the same time).
+TEST(floor_prices_rivals_monotonically_and_ties_exactly) {
+  Fixture f;
+  FakeOracle src;
+  src.tps["w"][1] = 100.0;
+  src.prefill["w"] = 1024.0;
+  src.prefill["r1"] = 1024.0;
+  src.prefill["r2"] = 1024.0;
+  src.prefill["r3"] = 1024.0;
+  src.floor["r1"] = 0.03125;  // 2⁻⁵: exact binaries all through
+  src.floor["r2"] = 0.0625;
+  src.floor["r3"] = 0.03125;
+  const MeasuredPolicy pol{f.idx, f.opts, &src, MigrationConfig{}};
+  const PromptDigest dig = digest_of_len(4096, 4);
+  const RouteRequest hit_w =
+      req_of("S", t_at(0), &dig, AffinityInfo{1U, 4, 4096});  // FULL hit on w
+
+  Backend w = bare(1, "w", 100.0, 4);
+  Backend r1 = bare(2, "r1", 100.0, 4);
+  Backend r2 = bare(3, "r2", 100.0, 4);
+  Backend r3 = bare(4, "r3", 100.0, 4);
+
+  // Rivals re-prefill the whole prompt (no affinity credit): T =
+  // 128/100 + (1024/1024 + F) — smaller F ⇒ smaller T ⇒ STRICTLY bigger
+  // score, no epsilon anywhere:
+  const double t1 = 128.0 / 100.0 + (1024.0 / 1024.0 + 0.03125) + 0.0;
+  const double t2 = 128.0 / 100.0 + (1024.0 / 1024.0 + 0.0625) + 0.0;
+  CHECK_EQ(pol.score(r1, hit_w), 128.0 / t1);
+  CHECK_EQ(pol.score(r2, hit_w), 128.0 / t2);
+  CHECK(pol.score(r1, hit_w) > pol.score(r2, hit_w));
+  // Identical boxes with identical floors score bit-identically: the
+  // strict-> law the kernel applies gets an EXACT equality to chew on,
+  // not a 1-ulp difference introduced by the floor's path through T:
+  CHECK_EQ(pol.score(r1, hit_w), pol.score(r3, hit_w));
+  CHECK(!(pol.score(r3, hit_w) > pol.score(r1, hit_w)));
+  // And the incumbent w, floor UNKNOWN, full hit: its price carries NO
+  // floor while every rival pays one — the one-floor defence the
+  // warm_rival test measures (here: does the unknown-floor incumbent beat
+  // the cheapest rival? T_w = 1.28 + 0 = shortcut ⇒ 100 > 55.2 yes — and
+  // with w's floor KNOWN (0.0625) it is 128/1.3425 = 95.3, still beating
+  // both: the defence this pair isolates is worth exactly one floor, no
+  // more, no less.
+  CHECK(pol.score(w, hit_w) > pol.score(r1, hit_w));
+  src.floor["w"] = 0.0625;
+  CHECK_EQ(pol.score(w, hit_w), 128.0 / (128.0 / 100.0 + (0.0 / 1024.0 + 0.0625) + 0.0));
+  CHECK(pol.score(w, hit_w) > pol.score(r1, hit_w));
+}
+
 TEST_MAIN()
