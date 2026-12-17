@@ -163,6 +163,37 @@ scoring), so the covers tightening cannot reach it. Two things this lane found a
   boxes charge template tokens too), but any future zero-variance fixture must re-ask or
   account for the +6/+5, and a docs sentence in the mock's header is the fix's whole cost.
 
+### The `prefill-fit` reader can print `-Infinity` in `--json` from a hostile-but-finite log · `open`
+
+**Exists today.** `scripts/prefill-fit.py`'s `ols_fit` (`scripts/prefill-fit.py:115`) treats
+every degenerate path as an answer, not a crash: the loader's `num()` (:110-112) refuses
+non-finite *inputs*, the squares multiply (:136-141, `** 2` raises OverflowError where `*`
+returns inf), and an `sxx` that overflows lands in the honest level-only branch (:144-152).
+`--self-test` and the attack battery — `tests/attacks/prefill_fit_attacks.py`, now the ctest
+`prefill_fit_attacks` — are green across that space, and the ordinary path's `--json` is
+verified strict-JSON-clean by the battery's rejecting parser.
+
+**Gap (QA residual — recorded, not rewritten).** The gates stand on the *sums*, so a derived
+value still slips: measured on the current script, a log of five records with
+`prompt_n ∈ {1e-160…5e-160}` against `prompt_ms ∈ {1e160…5e160}` — every value finite, every
+value passes `num()` — keeps `sxx` finite (denormal, > 0, the :144 gate passes), and then
+`slope = sxy / sxx` (:153) returns `inf` and `f = ybar − slope·xbar` (:154) is `−inf`:
+`--json` (:509) prints `"f_ms": -Infinity` — **not strict JSON** (RFC 8259 has no such
+token; a strict parser rejects the document; `r2` leaks as `NaN` too) — while the human
+table renders `-inf` honestly, exit stays 0, and `--self-test` stays green. No C++ reader
+consumes this output anywhere in the tree, which is exactly why it survived: the battery's
+strict-JSON check rides the ordinary path, and its crash-regression cases are the 1e154
+class where `sxx` itself goes inf and :144 answers level-only. Recorded 2026-12-17 by the
+flip-suite QA lane and deliberately NOT folded into the #41 entry, whose release-commit
+pruning would otherwise take this residual down with it.
+
+**First step.** Decide the semantics, do not sand them: an infinite DERIVED value is the
+same honest answer as an infinite sum — "this population does not support a line" — so gate
+`slope`/`f` on `isfinite` exactly as :144 gates the sums (level-only verdict, `r_tok_s`
+stays None), then extend `prefill_fit_attacks.py`'s strict-JSON assertion to cover the
+finite-huge path. The `-inf` in the human table may well be right; changing what the value
+means is the semantics call this note exists to defer on purpose.
+
 ### Pool same-spec machines into one model class · `partial`
 
 **Ask.** All `taddi-mason-*` machines are the same spec; treat them as one class so the
