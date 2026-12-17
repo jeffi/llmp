@@ -249,6 +249,18 @@ if(TEST test_prefill_floor_flag)
   set_tests_properties(test_prefill_floor_flag PROPERTIES RUN_SERIAL TRUE)
 endif()
 
+# test_prefill_floor_flip choreographs two full measured-tier fleets (park
+# walls on --hold mocks, gate-crossing harvest, four probes read against
+# EXACT-tie start-record ratios) and its flag-off leg asserts IEEE-exact
+# comparisons — ratio == 1.0 to the bit, alternating placement bit-identical
+# across boxes. A sibling suite's boot storm on the same 2-core runner is
+# exactly the thing that makes an honest 30 s completion budget lie; the
+# fix is measurement isolation, not a wider bound (the doctrine spelled out
+# for the tune suites above).
+if(TEST test_prefill_floor_flip)
+  set_tests_properties(test_prefill_floor_flip PROPERTIES RUN_SERIAL TRUE)
+endif()
+
 # test_concurrency_sweep releases ONE parked request at a time and requires that
 # exact client's socket to show the completion inside latency(kSlackMs)=64 s at CI
 # slack. Nothing in that window is its own work — mockllama is HELD, so all of the
